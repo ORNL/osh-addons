@@ -13,8 +13,10 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -1275,5 +1277,359 @@ public class TestArchiveLifecycleInvariants {
         Path copied = ArchiveExporter.stageToLocalDirectory(regular, opDir, "copied.parquet");
         assertEquals(opDir.resolve("copied.parquet"), copied);
         assertTrue(java.util.Arrays.equals(content, Files.readAllBytes(copied)));
+    }
+
+    @Test
+    public void archiveCatalogMigrateAtV5SkipsDestructiveIndexRebuildsAndLegacyBackfills() {
+        List<String> executedSql = new ArrayList<>();
+        java.util.concurrent.atomic.AtomicBoolean autoCommit = new java.util.concurrent.atomic.AtomicBoolean(true);
+
+        Connection connection = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[]{Connection.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getAutoCommit" -> autoCommit.get();
+                    case "setAutoCommit" -> {
+                        autoCommit.set((Boolean) args[0]);
+                        yield null;
+                    }
+                    case "commit", "rollback", "close" -> null;
+                    case "createStatement" -> (java.sql.Statement) Proxy.newProxyInstance(
+                            java.sql.Statement.class.getClassLoader(),
+                            new Class<?>[]{java.sql.Statement.class},
+                            (stProxy, stMethod, stArgs) -> {
+                                String name = stMethod.getName();
+                                if ("execute".equals(name)) {
+                                    executedSql.add((String) stArgs[0]);
+                                    return false;
+                                }
+                                if ("executeQuery".equals(name)) {
+                                    String sql = (String) stArgs[0];
+                                    executedSql.add(sql);
+                                    java.util.concurrent.atomic.AtomicBoolean single =
+                                            new java.util.concurrent.atomic.AtomicBoolean(true);
+                                    return (ResultSet) Proxy.newProxyInstance(
+                                            ResultSet.class.getClassLoader(),
+                                            new Class<?>[]{ResultSet.class},
+                                            (rsProxy, rsMethod, rsArgs) -> switch (rsMethod.getName()) {
+                                                case "next" -> single.getAndSet(false);
+                                                case "wasNull" -> false;
+                                                case "getInt" -> sql.toLowerCase(java.util.Locale.ROOT).contains("max(version)") ? 5 : 0;
+                                                case "getLong" -> 0L;
+                                                case "getBoolean" -> sql.contains("oscar_obs_overlay_schema_present_chk");
+                                                case "getString" -> sql.contains("reloptions")
+                                                        ? "autovacuum_vacuum_scale_factor=0.02,autovacuum_vacuum_scale_factor=0.05,autovacuum_vacuum_threshold=50"
+                                                        : "";
+                                                case "close" -> null;
+                                                default -> null;
+                                            });
+                                }
+                                return null;
+                            });
+                    case "prepareStatement" -> {
+                        String sql = (String) args[0];
+                        executedSql.add(sql);
+                        java.util.concurrent.atomic.AtomicInteger boundInt =
+                                new java.util.concurrent.atomic.AtomicInteger(5);
+                        yield (PreparedStatement) Proxy.newProxyInstance(
+                                PreparedStatement.class.getClassLoader(),
+                                new Class<?>[]{PreparedStatement.class},
+                                (psProxy, psMethod, psArgs) -> switch (psMethod.getName()) {
+                                    case "setInt" -> {
+                                        boundInt.set((Integer) psArgs[1]);
+                                        yield null;
+                                    }
+                                    case "executeQuery" -> {
+                                        java.util.concurrent.atomic.AtomicBoolean single =
+                                                new java.util.concurrent.atomic.AtomicBoolean(true);
+                                        yield (ResultSet) Proxy.newProxyInstance(
+                                                ResultSet.class.getClassLoader(),
+                                                new Class<?>[]{ResultSet.class},
+                                                (rsProxy, rsMethod, rsArgs) -> switch (rsMethod.getName()) {
+                                                    case "next" -> {
+                                                        if (sql.contains("SELECT checksum FROM oscar_storage_schema_version"))
+                                                            yield boundInt.get() == ArchiveCatalog.SCHEMA_VERSION && single.getAndSet(false);
+                                                        if (sql.contains("SELECT attnotnull FROM pg_attribute"))
+                                                            yield single.getAndSet(false);
+                                                        yield false;
+                                                    }
+                                                    case "getString" -> ArchiveCatalog.SCHEMA_CHECKSUM;
+                                                    case "getBoolean" -> false;
+                                                    case "close" -> null;
+                                                    default -> null;
+                                                });
+                                    }
+                                    case "execute", "close" -> false;
+                                    case "executeUpdate" -> 0;
+                                    default -> null;
+                                });
+                    }
+                    default -> null;
+                });
+
+        ArchiveCatalog catalog = new ArchiveCatalog(() -> connection, "obs_v5_noop", 77);
+        catalog.migrate();
+
+        assertFalse("Already-v5 migrate() must not emit DROP INDEX",
+                executedSql.stream().anyMatch(s -> s.toUpperCase(java.util.Locale.ROOT).contains("DROP INDEX")));
+        assertFalse("Already-v5 migrate() must not emit DROP CONSTRAINT",
+                executedSql.stream().anyMatch(s -> s.toUpperCase(java.util.Locale.ROOT).contains("DROP CONSTRAINT")));
+        assertFalse("Already-v5 migrate() must not emit DROP DEFAULT",
+                executedSql.stream().anyMatch(s -> s.toUpperCase(java.util.Locale.ROOT).contains("DROP DEFAULT")));
+        assertFalse("Already-v5 migrate() must not scan for store_key='legacy'",
+                executedSql.stream().anyMatch(s -> s.contains("store_key='legacy'")));
+        assertTrue("migrate() must add oscar_obs_latest.schema_sha256",
+                executedSql.stream().anyMatch(s -> s.contains("ALTER TABLE oscar_obs_latest ADD COLUMN IF NOT EXISTS schema_sha256")));
+    }
+
+    @Test
+    public void catalogCachesLatestWindowEndAndMutationBreakdownWithCrossInstanceInvalidation() {
+        java.util.concurrent.atomic.AtomicInteger windowEndStreamQueries = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger windowEndGlobalQueries = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger mutationBreakdownQueries = new java.util.concurrent.atomic.AtomicInteger();
+        Instant winEnd = Instant.parse("2026-11-28T12:30:00Z");
+
+        Connection connection = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[]{Connection.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "close" -> null;
+                    case "createArrayOf" -> Proxy.newProxyInstance(
+                            java.sql.Array.class.getClassLoader(),
+                            new Class<?>[]{java.sql.Array.class},
+                            (arrProxy, arrMethod, arrArgs) -> null);
+                    case "prepareStatement" -> {
+                        String sql = (String) args[0];
+                        yield (PreparedStatement) Proxy.newProxyInstance(
+                                PreparedStatement.class.getClassLoader(),
+                                new Class<?>[]{PreparedStatement.class},
+                                (psProxy, psMethod, psArgs) -> switch (psMethod.getName()) {
+                                    case "executeQuery" -> {
+                                        if (sql.contains("JOIN oscar_archive_schema")) {
+                                            windowEndStreamQueries.incrementAndGet();
+                                        } else if (sql.contains("SELECT max(window_end)")) {
+                                            windowEndGlobalQueries.incrementAndGet();
+                                        } else if (sql.contains("FROM oscar_obs_overlay")) {
+                                            mutationBreakdownQueries.incrementAndGet();
+                                        }
+                                        java.util.concurrent.atomic.AtomicBoolean single =
+                                                new java.util.concurrent.atomic.AtomicBoolean(true);
+                                        yield (ResultSet) Proxy.newProxyInstance(
+                                                ResultSet.class.getClassLoader(),
+                                                new Class<?>[]{ResultSet.class},
+                                                (rsProxy, rsMethod, rsArgs) -> switch (rsMethod.getName()) {
+                                                    case "next" -> single.getAndSet(false);
+                                                    case "getTimestamp" -> java.sql.Timestamp.from(winEnd);
+                                                    case "getLong" -> ((Integer) rsArgs[0]) == 1 ? 3L : 1L;
+                                                    case "close" -> null;
+                                                    default -> null;
+                                                });
+                                    }
+                                    case "close" -> null;
+                                    default -> null;
+                                });
+                    }
+                    default -> null;
+                });
+
+        ArchiveCatalog catalogA = new ArchiveCatalog(() -> connection, "obs_cache_test", 91);
+        ArchiveCatalog catalogB = new ArchiveCatalog(() -> connection, "obs_cache_test", 91);
+
+        assertEquals(Optional.of(winEnd), catalogA.latestWindowEnd(42L));
+        assertEquals(Optional.of(winEnd), catalogA.latestWindowEnd(42L));
+        assertEquals("Per-stream latestWindowEnd must hit TTL cache", 1, windowEndStreamQueries.get());
+
+        assertEquals(Optional.of(winEnd), catalogA.latestWindowEnd());
+        assertEquals(Optional.of(winEnd), catalogA.latestWindowEnd());
+        assertEquals("Global latestWindowEnd must hit TTL cache", 1, windowEndGlobalQueries.get());
+
+        ArchiveCatalog.MutationCounts cachedCounts = catalogA.countObservationMutationBreakdownCached(Set.of(42L));
+        assertEquals(3L, cachedCounts.overlayCount());
+        assertEquals(1L, cachedCounts.tombstoneCount());
+        assertEquals(cachedCounts, catalogA.countObservationMutationBreakdownCached(Set.of(42L)));
+        assertEquals("Cached mutation breakdown must hit TTL cache", 1, mutationBreakdownQueries.get());
+
+        // Direct uncached countObservationMutationBreakdown always queries PostgreSQL.
+        catalogA.countObservationMutationBreakdown(Set.of(42L));
+        assertEquals(2, mutationBreakdownQueries.get());
+
+        // Cross-instance invalidation on catalogB immediately invalidates catalogA's caches.
+        catalogB.invalidateGenerationCaches();
+        catalogB.invalidateMutationBreakdownCache();
+        assertEquals(Optional.of(winEnd), catalogA.latestWindowEnd(42L));
+        assertEquals(Optional.of(winEnd), catalogA.latestWindowEnd());
+        catalogA.countObservationMutationBreakdownCached(Set.of(42L));
+        assertEquals(2, windowEndStreamQueries.get());
+        assertEquals(2, windowEndGlobalQueries.get());
+        assertEquals(3, mutationBreakdownQueries.get());
+    }
+
+    @Test
+    public void immutableStageCachesConfirmedRoutesBuildsBatchRewritableChildUpsertAndLatchesLegacyDrain() throws Exception {
+        TieredArchiveConfig config = new TieredArchiveConfig();
+        config.storageMode = TieredArchiveConfig.StorageMode.PARQUET_PRIMARY;
+        config.deleteHotAfterArchive = true;
+        config.rootDirectory = temporary.newFolder("stage-opt-root").toPath().toString();
+        config.duckDbTemporaryDirectory = temporary.newFolder("stage-opt-tmp").toPath().toString();
+
+        List<String> executedSql = new ArrayList<>();
+        List<Long> insertedRouteStreamIds = new ArrayList<>();
+        java.util.concurrent.atomic.AtomicInteger connectionsOpened = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicBoolean autoCommit = new java.util.concurrent.atomic.AtomicBoolean(true);
+        Instant now = Instant.parse("2026-11-28T16:10:00Z");
+
+        Connection mockConnection = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[]{Connection.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getAutoCommit" -> autoCommit.get();
+                    case "setAutoCommit" -> {
+                        autoCommit.set((Boolean) args[0]);
+                        yield null;
+                    }
+                    case "commit", "rollback", "close" -> null;
+                    case "createArrayOf" -> Proxy.newProxyInstance(
+                            java.sql.Array.class.getClassLoader(),
+                            new Class<?>[]{java.sql.Array.class},
+                            (arrProxy, arrMethod, arrArgs) -> null);
+                    case "createStatement" -> (java.sql.Statement) Proxy.newProxyInstance(
+                            java.sql.Statement.class.getClassLoader(),
+                            new Class<?>[]{java.sql.Statement.class},
+                            (stProxy, stMethod, stArgs) -> {
+                                if ("execute".equals(stMethod.getName())) {
+                                    executedSql.add((String) stArgs[0]);
+                                    return false;
+                                }
+                                if ("executeQuery".equals(stMethod.getName())) {
+                                    executedSql.add((String) stArgs[0]);
+                                    java.util.concurrent.atomic.AtomicBoolean single =
+                                            new java.util.concurrent.atomic.AtomicBoolean(true);
+                                    return (ResultSet) Proxy.newProxyInstance(
+                                            ResultSet.class.getClassLoader(),
+                                            new Class<?>[]{ResultSet.class},
+                                            (rsProxy, rsMethod, rsArgs) -> switch (rsMethod.getName()) {
+                                                case "next" -> single.getAndSet(false);
+                                                case "getTimestamp" -> java.sql.Timestamp.from(now);
+                                                case "close" -> null;
+                                                default -> null;
+                                            });
+                                }
+                                return null;
+                            });
+                    case "prepareStatement" -> {
+                        String sql = (String) args[0];
+                        executedSql.add(sql);
+                        Object[] bound = new Object[8];
+                        yield (PreparedStatement) Proxy.newProxyInstance(
+                                PreparedStatement.class.getClassLoader(),
+                                new Class<?>[]{PreparedStatement.class},
+                                (psProxy, psMethod, psArgs) -> {
+                                    String name = psMethod.getName();
+                                    if (name.startsWith("set") && psArgs != null && psArgs.length >= 2 &&
+                                            psArgs[0] instanceof Integer idx && idx < bound.length) {
+                                        bound[idx] = psArgs[1];
+                                        return null;
+                                    }
+                                    if ("executeUpdate".equals(name)) {
+                                        if (sql.startsWith("INSERT INTO oscar_obs_storage_route")) {
+                                            insertedRouteStreamIds.add((Long) bound[3]);
+                                        }
+                                        return 1;
+                                    }
+                                    if ("execute".equals(name))
+                                        return false;
+                                    if ("executeQuery".equals(name)) {
+                                        java.util.concurrent.atomic.AtomicBoolean single =
+                                                new java.util.concurrent.atomic.AtomicBoolean(true);
+                                        return (ResultSet) Proxy.newProxyInstance(
+                                                ResultSet.class.getClassLoader(),
+                                                new Class<?>[]{ResultSet.class},
+                                                (rsProxy, rsMethod, rsArgs) -> switch (rsMethod.getName()) {
+                                                    case "next" -> {
+                                                        if (sql.startsWith("SELECT EXISTS (SELECT 1 FROM oscar_obs_storage_route") ||
+                                                                sql.startsWith("SELECT datastream_id, immutable FROM oscar_obs_storage_route") ||
+                                                                sql.startsWith("SELECT datastream_id FROM oscar_obs_storage_route") ||
+                                                                sql.startsWith("SELECT to_regclass(?)::oid::bigint") ||
+                                                                sql.startsWith("SELECT table_oid::bigint FROM oscar_mutable_stream_counts_state") ||
+                                                                sql.startsWith("SELECT pg_try_advisory_xact_lock") ||
+                                                                sql.startsWith("SELECT child_table FROM oscar_obs_stage_partition") ||
+                                                                sql.startsWith("SELECT count(*)::integer FROM oscar_obs_stage_partition")) {
+                                                            yield single.getAndSet(false);
+                                                        }
+                                                        yield false;
+                                                    }
+                                                    case "getBoolean" -> true;
+                                                    case "getLong" -> sql.contains("oscar_obs_storage_route") ? 101L : 42L;
+                                                    case "getInt" -> 1;
+                                                    case "getObject" -> 42L;
+                                                    case "getString" -> "osg_existing_1600";
+                                                    case "getTimestamp" -> null;
+                                                    case "close" -> null;
+                                                    default -> null;
+                                                });
+                                    }
+                                    return null;
+                                });
+                    }
+                    default -> null;
+                });
+
+        SqlConnectionProvider provider = () -> {
+            connectionsOpened.incrementAndGet();
+            return mockConnection;
+        };
+        ArchiveCatalog catalog = new ArchiveCatalog(provider, "obs", 5, config);
+        ImmutableObservationStageManager stage = new ImmutableObservationStageManager(
+                provider, catalog, config, "obs", "obs_datastreams", 5);
+        stage.initialize();
+
+        // Stream 101 was pre-seeded during initialize(); stream 102 is new.
+        autoCommit.set(false);
+        ImmutableObservationStageManager.PreparedWriteBatch batch = stage.prepareWriteBatch(
+                mockConnection,
+                List.of(
+                        new ImmutableObservationStageManager.Route(101L, now, true),
+                        new ImmutableObservationStageManager.Route(102L, now, true)));
+        assertEquals("Only newly seen stream 102 should insert into oscar_obs_storage_route",
+                List.of(102L), insertedRouteStreamIds);
+        assertEquals("osg_existing_1600", batch.childTableFor(now));
+
+        // Before confirmCommitted(), stream 102 is not yet cached (rollback safety).
+        insertedRouteStreamIds.clear();
+        stage.prepareWriteBatch(mockConnection,
+                List.of(new ImmutableObservationStageManager.Route(102L, now, true)));
+        assertEquals(List.of(102L), insertedRouteStreamIds);
+
+        // After confirmCommitted(), stream 102 is cached -> zero route INSERTs on subsequent flushes.
+        batch.confirmCommitted();
+        insertedRouteStreamIds.clear();
+        stage.prepareWriteBatch(mockConnection,
+                List.of(
+                        new ImmutableObservationStageManager.Route(101L, now, true),
+                        new ImmutableObservationStageManager.Route(102L, now, true)));
+        assertTrue("Confirmed routes must skip INSERT INTO oscar_obs_storage_route",
+                insertedRouteStreamIds.isEmpty());
+
+        // Direct child upsert query must keep all 6 '?' strictly inside VALUES (...) for pgJDBC batch rewrite.
+        String childSql = stage.directChildUpsertQuery("osg_existing_1600");
+        assertTrue(childSql.startsWith("INSERT INTO osg_existing_1600 "));
+        int valuesIdx = childSql.indexOf("VALUES (?::int8,?::int8,?::int8,?::timestamp,?::timestamp,?::jsonb)");
+        assertTrue("Direct child upsert must contain 6-param VALUES clause", valuesIdx > 0);
+        String tailAfterValues = childSql.substring(
+                valuesIdx + "VALUES (?::int8,?::int8,?::int8,?::timestamp,?::timestamp,?::jsonb)".length());
+        assertFalse("No '?' placeholder may appear after VALUES (...) so pgJDBC reWriteBatchedInserts activates",
+                tailAfterValues.contains("?"));
+        assertTrue(tailAfterValues.contains("oscar_obs_stage_owner"));
+        assertTrue(tailAfterValues.contains("owner.store_key='obs' AND owner.id_scope=5"));
+
+        // stageLegacyAllowlistedRowsBatch latches after confirming 0 remaining legacy rows.
+        autoCommit.set(true);
+        int connsBeforeFirstDrain = connectionsOpened.get();
+        assertFalse(stage.stageLegacyAllowlistedRowsBatch());
+        int connsAfterFirstDrain = connectionsOpened.get();
+        assertTrue("First legacy drain check must inspect PostgreSQL", connsAfterFirstDrain > connsBeforeFirstDrain);
+        assertFalse(stage.stageLegacyAllowlistedRowsBatch());
+        assertEquals("Subsequent legacy drain checks must short-circuit with zero DB connections",
+                connsAfterFirstDrain, connectionsOpened.get());
     }
 }

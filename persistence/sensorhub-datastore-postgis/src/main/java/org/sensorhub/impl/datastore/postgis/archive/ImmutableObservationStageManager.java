@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Owns the short-lived PostgreSQL landing partitions used by
@@ -77,6 +78,8 @@ public final class ImmutableObservationStageManager {
     private final String mutableCountTruncateTrigger;
     private final String mutableCountTruncateFunction;
     private final Path archiveRoot;
+    private final ConcurrentHashMap<Long, Boolean> confirmedRoutes = new ConcurrentHashMap<>();
+    private volatile boolean legacyParentAllowlistedDrained = false;
 
     public ImmutableObservationStageManager(SqlConnectionProvider connections,
                                             ArchiveCatalog archiveCatalog,
@@ -112,6 +115,37 @@ public final class ImmutableObservationStageManager {
     /** Operator-facing physical staging state. */
     public record PartitionState(String childTable, Instant windowStart,
                                  Instant windowEnd, String state) {
+    }
+
+    /**
+     * Transaction-scoped routing metadata returned by {@link #prepareWriteBatch}.
+     * Holds the exact attached {@code osg_*} child relation for each UTC staging
+     * window (already locked {@code FOR SHARE} in the current transaction) and
+     * any newly inserted {@code oscar_obs_storage_route} entries awaiting commit.
+     */
+    public final class PreparedWriteBatch {
+        private final Map<Instant, String> childTableByWindowStart;
+        private final Map<Long, Boolean> newlyRegisteredRoutes;
+
+        PreparedWriteBatch(Map<Instant, String> childTableByWindowStart,
+                           Map<Long, Boolean> newlyRegisteredRoutes) {
+            this.childTableByWindowStart = childTableByWindowStart;
+            this.newlyRegisteredRoutes = newlyRegisteredRoutes;
+        }
+
+        public String childTableFor(Instant phenomenonTime) {
+            if (phenomenonTime == null || childTableByWindowStart.isEmpty())
+                return null;
+            Instant windowStart = TieredArchiveConfig.utcWindowStart(
+                    phenomenonTime, config.immutableStageWindowMinutes);
+            return childTableByWindowStart.get(windowStart);
+        }
+
+        public void confirmCommitted() {
+            if (!newlyRegisteredRoutes.isEmpty()) {
+                confirmedRoutes.putAll(newlyRegisteredRoutes);
+            }
+        }
     }
 
     /** Creates/reconciles the durable routing schema and parent trigger. */
@@ -152,10 +186,14 @@ public final class ImmutableObservationStageManager {
                             observationTable + " FOR EACH ROW EXECUTE FUNCTION " + triggerFunction + "()");
                 }
                 boolean existingParquetPrimary = upgradeAllowlistedImmutableRoutes(connection);
+                Map<Long, Boolean> loadedRoutes = loadConfirmedRoutes(connection);
                 initializeMutableStreamCounts(connection);
                 reconcileCatalog(connection);
                 rejectLegacyRawRows(connection, existingParquetPrimary);
                 connection.commit();
+                confirmedRoutes.clear();
+                confirmedRoutes.putAll(loadedRoutes);
+                legacyParentAllowlistedDrained = false;
             } catch (Exception error) {
                 connection.rollback();
                 throw error;
@@ -167,6 +205,22 @@ public final class ImmutableObservationStageManager {
         }
     }
 
+    private Map<Long, Boolean> loadConfirmedRoutes(Connection connection) throws SQLException {
+        Map<Long, Boolean> loaded = new HashMap<>();
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT datastream_id, immutable FROM " + ROUTE_TABLE +
+                        " WHERE store_key=? AND id_scope=?")) {
+            statement.setString(1, storeKey);
+            statement.setInt(2, idScope);
+            try (ResultSet result = statement.executeQuery()) {
+                while (result.next()) {
+                    loaded.put(result.getLong(1), result.getBoolean(2));
+                }
+            }
+        }
+        return loaded;
+    }
+
     /**
      * Registers stable datastream classifications and creates every event-time
      * child needed by this transaction before the parent trigger executes.
@@ -174,12 +228,24 @@ public final class ImmutableObservationStageManager {
      * defeating the bounded staging residence objective.
      */
     public void prepare(Connection connection, Collection<Route> routes) throws SQLException {
+        prepareWriteBatch(connection, routes);
+    }
+
+    /**
+     * Prepares datastream route classifications and staging child partitions for
+     * an ingestion transaction, returning a {@link PreparedWriteBatch} that maps
+     * each UTC staging window to its attached {@code osg_*} child table (already
+     * locked {@code FOR SHARE} in this transaction) so immutable rows can be
+     * batch-inserted directly into their target child relation without executing
+     * the per-row PL/pgSQL parent trigger.
+     */
+    public PreparedWriteBatch prepareWriteBatch(Connection connection,
+                                                Collection<Route> routes) throws SQLException {
         requireTransaction(connection);
         Map<Long, Boolean> classifications = new HashMap<>();
         Set<Instant> windows = new LinkedHashSet<>();
-        Instant receivedAt = databaseTransactionTime(connection);
-        Instant maximumAcceptedPhenomenonTime = receivedAt.plus(
-                config.maximumFuturePhenomenonSkewMinutes, ChronoUnit.MINUTES);
+        Instant receivedAt = null;
+        Instant maximumAcceptedPhenomenonTime = null;
         for (Route route : routes) {
             Boolean prior = classifications.putIfAbsent(route.dataStreamId(), route.immutable());
             if (prior != null && prior != route.immutable())
@@ -187,6 +253,11 @@ public final class ImmutableObservationStageManager {
             if (route.immutable()) {
                 if (route.phenomenonTime() == null)
                     throw new SQLException("Immutable detector observations require a phenomenon time");
+                if (receivedAt == null) {
+                    receivedAt = databaseTransactionTime(connection);
+                    maximumAcceptedPhenomenonTime = receivedAt.plus(
+                            config.maximumFuturePhenomenonSkewMinutes, ChronoUnit.MINUTES);
+                }
                 if (route.phenomenonTime().isAfter(maximumAcceptedPhenomenonTime))
                     throw new SQLException("Immutable detector phenomenon time " +
                             route.phenomenonTime() + " exceeds the PostgreSQL receipt clock " +
@@ -196,12 +267,44 @@ public final class ImmutableObservationStageManager {
                         route.phenomenonTime(), config.immutableStageWindowMinutes));
             }
         }
-        for (Map.Entry<Long, Boolean> route : classifications.entrySet())
-            registerRoute(connection, route.getKey(), route.getValue());
-        for (Instant start : windows)
-            ensurePartition(connection, start,
+        Map<Long, Boolean> newlyRegisteredRoutes = new HashMap<>();
+        for (Map.Entry<Long, Boolean> route : classifications.entrySet()) {
+            if (registerRoute(connection, route.getKey(), route.getValue())) {
+                newlyRegisteredRoutes.put(route.getKey(), route.getValue());
+            }
+        }
+        Map<Instant, String> childTablesByWindow = new HashMap<>(Math.max(4, windows.size() * 2));
+        for (Instant start : windows) {
+            String child = ensurePartition(connection, start,
                     start.plusSeconds(Math.multiplyExact(
                             (long) config.immutableStageWindowMinutes, 60L)));
+            childTablesByWindow.put(start, child);
+        }
+        return new PreparedWriteBatch(childTablesByWindow, newlyRegisteredRoutes);
+    }
+
+    /**
+     * Builds the direct child-table batch upsert statement for immutable
+     * staging partitions. All JDBC {@code ?} placeholders appear strictly inside
+     * {@code VALUES (...)} so pgJDBC {@code reWriteBatchedInserts=true} rewrites
+     * each flush into multi-row {@code VALUES}, bypassing the per-row PL/pgSQL
+     * parent routing trigger while preserving identical natural-key conflict and
+     * {@code oscar_obs_stage_owner} immutability guards.
+     */
+    public String directChildUpsertQuery(String childTable) {
+        String safeChild = safeIdentifier(childTable);
+        String store = sqlLiteral(storeKey);
+        return "INSERT INTO " + safeChild +
+                " (id,datastreamid,foiid,phenomenontime,resulttime,result) " +
+                "VALUES (?::int8,?::int8,?::int8,?::timestamp,?::timestamp,?::jsonb) " +
+                "ON CONFLICT (datastreamid,COALESCE(foiid,-1::bigint)," +
+                "phenomenontime,COALESCE(resulttime,'-infinity'::timestamp)) " +
+                "DO UPDATE SET result=EXCLUDED.result " +
+                "WHERE " + safeChild + ".archivegenerationid IS NULL " +
+                "AND " + safeChild + ".result IS DISTINCT FROM EXCLUDED.result " +
+                "AND NOT EXISTS (SELECT 1 FROM " + OWNER_TABLE + " owner " +
+                "WHERE owner.store_key='" + store + "' AND owner.id_scope=" + idScope +
+                " AND owner.observation_id=" + safeChild + ".id)";
     }
 
     /** Verifies and reclaims a bounded number of complete physical children. */
@@ -266,8 +369,21 @@ public final class ImmutableObservationStageManager {
         }
     }
 
-    private void registerRoute(Connection connection, long dataStreamId,
-                               boolean immutable) throws SQLException {
+    /**
+     * Registers a datastream's immutable/mutable route classification if not yet
+     * confirmed in this JVM. Returns {@code true} only when a brand-new row was
+     * inserted in the current uncommitted transaction (caller must promote to
+     * {@link #confirmedRoutes} only after transaction commit).
+     */
+    private boolean registerRoute(Connection connection, long dataStreamId,
+                                  boolean immutable) throws SQLException {
+        Boolean cached = confirmedRoutes.get(dataStreamId);
+        if (cached != null) {
+            if (cached == immutable)
+                return false;
+            throw new SQLException("Datastream " + dataStreamId +
+                    " cannot change between mutable and immutable storage classes");
+        }
         String sql = "INSERT INTO " + ROUTE_TABLE +
                 "(store_key,id_scope,datastream_id,immutable) VALUES (?,?,?,?) " +
                 "ON CONFLICT(store_key,id_scope,datastream_id) DO NOTHING";
@@ -277,7 +393,7 @@ public final class ImmutableObservationStageManager {
             statement.setLong(3, dataStreamId);
             statement.setBoolean(4, immutable);
             if (statement.executeUpdate() == 1)
-                return;
+                return true;
         }
         try (PreparedStatement existing = connection.prepareStatement(
                 "SELECT immutable FROM " + ROUTE_TABLE +
@@ -286,8 +402,10 @@ public final class ImmutableObservationStageManager {
             existing.setInt(2, idScope);
             existing.setLong(3, dataStreamId);
             try (ResultSet result = existing.executeQuery()) {
-                if (result.next() && result.getBoolean(1) == immutable)
-                    return;
+                if (result.next() && result.getBoolean(1) == immutable) {
+                    confirmedRoutes.put(dataStreamId, immutable);
+                    return false;
+                }
             }
         }
         // Changing an established storage class would make a datastream span
@@ -297,15 +415,21 @@ public final class ImmutableObservationStageManager {
                 " cannot change between mutable and immutable storage classes");
     }
 
-    private void ensurePartition(Connection connection, Instant start,
-                                 Instant end) throws SQLException {
+    private String ensurePartition(Connection connection, Instant start,
+                                   Instant end) throws SQLException {
+        // Fast path: if the window's ATTACHED child already exists, acquire
+        // FOR SHARE directly without serializing behind the creation advisory lock.
+        String existing = attachedPartition(connection, start, end);
+        if (existing != null)
+            return safeIdentifier(existing);
         try (PreparedStatement lock = connection.prepareStatement(
                 "SELECT pg_advisory_xact_lock(hashtextextended(?,0))")) {
             lock.setString(1, "oscar-stage-window:" + storeKey + ":" + idScope + ":" + start);
             lock.execute();
         }
-        if (attachedPartition(connection, start, end) != null)
-            return;
+        existing = attachedPartition(connection, start, end);
+        if (existing != null)
+            return safeIdentifier(existing);
 
         String child = safeIdentifier("osg_" + identifierHash + "_" +
                 Math.floorDiv(start.getEpochSecond(), 60L) + "_" +
@@ -348,6 +472,7 @@ public final class ImmutableObservationStageManager {
             UtcJdbcTime.setInstant(insert, 6, end);
             insert.executeUpdate();
         }
+        return child;
     }
 
     private String attachedPartition(Connection connection, Instant start,
@@ -735,6 +860,8 @@ public final class ImmutableObservationStageManager {
      * ZSTD Parquet, verified for parity, and dropped via {@code DROP TABLE}.
      */
     public boolean stageLegacyAllowlistedRowsBatch() {
+        if (legacyParentAllowlistedDrained)
+            return false;
         final int batchLimit = 100_000;
         final int maxWindowsPerCycle = Math.max(
                 16,
@@ -790,6 +917,7 @@ public final class ImmutableObservationStageManager {
                     if (oldestPhenomenonTime == null) {
                         streamArray.free();
                         connection.rollback();
+                        legacyParentAllowlistedDrained = true;
                         return movedAny;
                     }
 
@@ -803,8 +931,7 @@ public final class ImmutableObservationStageManager {
                         connection.rollback();
                         return movedAny;
                     }
-                    ensurePartition(connection, windowStart, windowEnd);
-                    String child = attachedPartition(connection, windowStart, windowEnd);
+                    String child = ensurePartition(connection, windowStart, windowEnd);
                     if (child == null) {
                         streamArray.free();
                         connection.rollback();
@@ -1136,6 +1263,9 @@ public final class ImmutableObservationStageManager {
         for (int batch = 0; batch < MUTABLE_COUNTS_DELTA_MAX_BATCHES_PER_CYCLE; batch++) {
             int drained;
             try (Connection connection = connections.open()) {
+                if (batch == 0 && !hasPendingMutableCountDeltas(connection)) {
+                    return 0;
+                }
                 boolean oldAutoCommit = connection.getAutoCommit();
                 connection.setAutoCommit(false);
                 try {
@@ -1156,6 +1286,18 @@ public final class ImmutableObservationStageManager {
                 break;
         }
         return totalDrained;
+    }
+
+    private boolean hasPendingMutableCountDeltas(Connection connection) throws SQLException {
+        try (PreparedStatement probe = connection.prepareStatement(
+                "SELECT 1 FROM " + MUTABLE_COUNTS_DELTA_TABLE +
+                        " WHERE store_key=? AND id_scope=? LIMIT 1")) {
+            probe.setString(1, storeKey);
+            probe.setInt(2, idScope);
+            try (ResultSet rs = probe.executeQuery()) {
+                return rs.next();
+            }
+        }
     }
 
     private int compactMutableStreamCountDeltasInTx(Connection connection, int limit) throws SQLException {

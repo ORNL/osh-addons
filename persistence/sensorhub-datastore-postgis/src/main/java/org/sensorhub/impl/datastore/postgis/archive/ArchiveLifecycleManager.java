@@ -1,6 +1,5 @@
 package org.sensorhub.impl.datastore.postgis.archive;
 
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -70,24 +69,39 @@ public final class ArchiveLifecycleManager {
 
             MessageDigest archiveDigest = MessageDigest.getInstance("SHA-256");
             MessageDigest hotDigest = MessageDigest.getInstance("SHA-256");
+            byte[] fieldLengthBuffer = new byte[4];
             try (DuckDbResourcePolicy.Session duckSession = DuckDbResourcePolicy.open(config, "parity-verify")) {
                 Path localParquet = ArchiveExporter.stageIfNeeded(
                         parquet, duckSession.operationDirectory(), "parity-verify.parquet");
-                try (PreparedStatement archived = duckSession.connection().prepareStatement(
-                        "SELECT id_value, datastream_id, foi_id, phenomenon_time, result_time, result_json " +
-                                "FROM read_parquet('" + sqlLiteral(localParquet.toString()) + "') ORDER BY id_value");
-                     ResultSet rows = archived.executeQuery()) {
-                    List<RowFingerprint> batch = new ArrayList<>(VERIFY_BATCH);
-                    while (rows.next()) {
-                        batch.add(fromResult(rows));
-                        actualRows++;
-                        if (batch.size() == VERIFY_BATCH) {
-                            compareBatch(generation, batch, archiveDigest, hotDigest);
-                            batch.clear();
+                try (Connection pgConnection = postgres.open()) {
+                    List<String> attachedChildren = config.isParquetPrimary()
+                            ? ArchiveCatalog.attachedStageChildTablesOverlapping(
+                                    pgConnection, catalog.storeKey(), catalog.idScope(),
+                                    generation.start(), generation.end())
+                            : List.of();
+                    String fromClause = (config.isParquetPrimary() && !attachedChildren.isEmpty())
+                            ? ArchiveCatalog.stageChildrenFromClause(
+                                    attachedChildren, "id, datastreamid, foiid, phenomenontime, resulttime, result")
+                            : observationTable + " o";
+                    String pgSql = "SELECT o.id, o.datastreamid, o.foiid, o.phenomenontime, o.resulttime, o.result::text FROM " +
+                            fromClause + " WHERE o.id = ANY (?) ORDER BY o.id";
+                    try (PreparedStatement pgStatement = pgConnection.prepareStatement(pgSql);
+                         PreparedStatement archived = duckSession.connection().prepareStatement(
+                                 "SELECT id_value, datastream_id, foi_id, phenomenon_time, result_time, result_json " +
+                                         "FROM read_parquet('" + sqlLiteral(localParquet.toString()) + "') ORDER BY id_value");
+                         ResultSet rows = archived.executeQuery()) {
+                        List<RowFingerprint> batch = new ArrayList<>(VERIFY_BATCH);
+                        while (rows.next()) {
+                            batch.add(fromResult(rows));
+                            actualRows++;
+                            if (batch.size() == VERIFY_BATCH) {
+                                compareBatch(pgConnection, pgStatement, batch, archiveDigest, hotDigest, fieldLengthBuffer);
+                                batch.clear();
+                            }
                         }
+                        if (!batch.isEmpty())
+                            compareBatch(pgConnection, pgStatement, batch, archiveDigest, hotDigest, fieldLengthBuffer);
                     }
-                    if (!batch.isEmpty())
-                        compareBatch(generation, batch, archiveDigest, hotDigest);
                 }
             }
             boolean success = actualRows == generation.rowCount() &&
@@ -102,38 +116,34 @@ public final class ArchiveLifecycleManager {
         }
     }
 
-    private void compareBatch(ArchiveGeneration generation, List<RowFingerprint> archivedRows,
-                              MessageDigest archiveDigest, MessageDigest hotDigest) throws Exception {
-        List<Long> ids = archivedRows.stream().map(RowFingerprint::id).toList();
-        Map<Long, RowFingerprint> hotById = new HashMap<>();
-        try (Connection connection = postgres.open()) {
-            List<String> attachedChildren = config.isParquetPrimary()
-                    ? ArchiveCatalog.attachedStageChildTablesOverlapping(
-                            connection, catalog.storeKey(), catalog.idScope(),
-                            generation.start(), generation.end())
-                    : List.of();
-            String fromClause = (config.isParquetPrimary() && !attachedChildren.isEmpty())
-                    ? ArchiveCatalog.stageChildrenFromClause(
-                    attachedChildren, "id, datastreamid, foiid, phenomenontime, resulttime, result")
-                    : observationTable + " o";
-            String sql = "SELECT o.id, o.datastreamid, o.foiid, o.phenomenontime, o.resulttime, o.result::text FROM " +
-                    fromClause + " WHERE o.id = ANY (?) ORDER BY o.id";
-            try (PreparedStatement statement = connection.prepareStatement(sql)) {
-                statement.setArray(1, connection.createArrayOf("bigint", ids.toArray()));
-                try (ResultSet result = statement.executeQuery()) {
-                    while (result.next()) {
-                        RowFingerprint row = fromResult(result);
-                        hotById.put(row.id(), row);
-                    }
+    private void compareBatch(Connection pgConnection, PreparedStatement pgStatement,
+                              List<RowFingerprint> archivedRows, MessageDigest archiveDigest,
+                              MessageDigest hotDigest, byte[] fieldLengthBuffer) throws Exception {
+        Long[] ids = new Long[archivedRows.size()];
+        for (int i = 0; i < archivedRows.size(); i++)
+            ids[i] = archivedRows.get(i).id();
+        Map<Long, RowFingerprint> hotById = new HashMap<>(archivedRows.size() * 2);
+        java.sql.Array idArray = pgConnection.createArrayOf("bigint", ids);
+        try {
+            pgStatement.setArray(1, idArray);
+            try (ResultSet result = pgStatement.executeQuery()) {
+                while (result.next()) {
+                    RowFingerprint row = fromResult(result);
+                    hotById.put(row.id(), row);
                 }
+            }
+        } finally {
+            try {
+                idArray.free();
+            } catch (Exception ignored) {
             }
         }
         for (RowFingerprint archived : archivedRows) {
-            update(archiveDigest, archived);
+            update(archiveDigest, archived, fieldLengthBuffer);
             RowFingerprint hot = hotById.get(archived.id());
             if (hot == null)
                 throw new IllegalStateException("Hot row missing before parity receipt: " + archived.id());
-            update(hotDigest, hot);
+            update(hotDigest, hot, fieldLengthBuffer);
         }
     }
 
@@ -317,22 +327,31 @@ public final class ArchiveLifecycleManager {
                 phenomenon, resultTime, result.getString(6));
     }
 
-    private static void update(MessageDigest digest, RowFingerprint row) {
-        field(digest, Long.toString(row.id()));
-        field(digest, Long.toString(row.dataStreamId()));
-        field(digest, row.foiId() == null ? null : Long.toString(row.foiId()));
-        field(digest, row.phenomenonTime() == null ? null : row.phenomenonTime().toString());
-        field(digest, row.resultTime() == null ? null : row.resultTime().toString());
-        field(digest, row.resultJson());
+    private static void update(MessageDigest digest, RowFingerprint row, byte[] lenBuf) {
+        field(digest, Long.toString(row.id()), lenBuf);
+        field(digest, Long.toString(row.dataStreamId()), lenBuf);
+        field(digest, row.foiId() == null ? null : Long.toString(row.foiId()), lenBuf);
+        field(digest, row.phenomenonTime() == null ? null : row.phenomenonTime().toString(), lenBuf);
+        field(digest, row.resultTime() == null ? null : row.resultTime().toString(), lenBuf);
+        field(digest, row.resultJson(), lenBuf);
     }
 
-    private static void field(MessageDigest digest, String value) {
+    private static void field(MessageDigest digest, String value, byte[] lenBuf) {
         if (value == null) {
-            digest.update(ByteBuffer.allocate(4).putInt(-1).array());
+            lenBuf[0] = (byte) 0xFF;
+            lenBuf[1] = (byte) 0xFF;
+            lenBuf[2] = (byte) 0xFF;
+            lenBuf[3] = (byte) 0xFF;
+            digest.update(lenBuf, 0, 4);
             return;
         }
         byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-        digest.update(ByteBuffer.allocate(4).putInt(bytes.length).array());
+        int len = bytes.length;
+        lenBuf[0] = (byte) (len >>> 24);
+        lenBuf[1] = (byte) (len >>> 16);
+        lenBuf[2] = (byte) (len >>> 8);
+        lenBuf[3] = (byte) len;
+        digest.update(lenBuf, 0, 4);
         digest.update(bytes);
     }
 

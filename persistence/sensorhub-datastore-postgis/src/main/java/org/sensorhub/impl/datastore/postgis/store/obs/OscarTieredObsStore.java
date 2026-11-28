@@ -59,6 +59,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.sql.Types;
 import java.time.Duration;
 import java.time.Instant;
@@ -106,6 +107,7 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
     private static final Instant MIN_ARCHIVE_TIME = Instant.parse("1000-01-01T00:00:00Z");
     private static final Instant MAX_ARCHIVE_TIME = Instant.parse("3000-01-01T00:00:00Z");
     private static final Duration MINIMUM_ARCHIVE_WINDOW = Duration.ofSeconds(1);
+    private static final Duration IMMUTABLE_RANGE_THROTTLE_WINDOW = Duration.ofSeconds(55);
     private static final Duration MUTABLE_INDEX_REINDEX_INTERVAL = Duration.ofDays(7);
     private static final int INITIAL_CANDIDATE_CLUSTER_BATCH = 64;
     private static final int REMOVE_BATCH_SIZE = 512;
@@ -155,6 +157,8 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
     private final ColdPointReadCoalescer coldPointReadCoalescer = new ColdPointReadCoalescer();
     private final OverlayWriteCoalescer overlayWriteCoalescer = new OverlayWriteCoalescer();
     private final Map<Long, Boolean> immutableDataStreamCache = new ConcurrentHashMap<>();
+    private final Map<Long, PersistedStreamRange> persistedImmutableRanges = new ConcurrentHashMap<>();
+    private final ThreadLocal<PendingWriteContext> activeWriteContext = new ThreadLocal<>();
     private final Map<Long, Boolean> eventOnlyProfileStreamCache = new ConcurrentHashMap<>();
     private final ThreadLocal<Map<Long, IDataStreamInfo>> pinnedDataStreamSchemas =
             new ThreadLocal<>();
@@ -492,16 +496,117 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                                     ignored -> new DataStreamRange())
                             .include(observation.phenomenonTime, observation.resultTime);
             }
-            immutableStage.prepare(connection, routes);
-            updateImmutableDataStreamRanges(connection, immutableRanges);
+            ImmutableObservationStageManager.PreparedWriteBatch stageBatch =
+                    immutableStage.prepareWriteBatch(connection, routes);
+            Map<Long, DataStreamRange> appliedRangeUpdates =
+                    updateImmutableDataStreamRanges(connection, immutableRanges);
+            activeWriteContext.set(new PendingWriteContext(
+                    stageBatch, immutableByDataStream, appliedRangeUpdates));
+        } else if (archiveConfig.enabled) {
+            activeWriteContext.set(new PendingWriteContext(null, Map.of(), Map.of()));
         }
     }
 
-    private void updateImmutableDataStreamRanges(Connection connection,
-                                                 Map<Long, DataStreamRange> ranges)
-            throws SQLException {
-        if (ranges.isEmpty())
+    @Override
+    protected void executeObservationUpsertBatch(Connection connection,
+                                                 Collection<PreparedObservation> observations,
+                                                 boolean singleRow) throws SQLException {
+        if (observations.isEmpty())
             return;
+        PendingWriteContext ctx = activeWriteContext.get();
+        if (immutableStage == null || ctx == null || ctx.stageBatch == null) {
+            super.executeObservationUpsertBatch(connection, observations, singleRow);
+            return;
+        }
+        Map<String, List<PreparedObservation>> byChildTable = null;
+        List<PreparedObservation> parentObservations = null;
+        for (PreparedObservation observation : observations) {
+            Boolean immutable = ctx.immutableByDataStream.get(observation.dataStreamId);
+            String childTable = Boolean.TRUE.equals(immutable)
+                    ? ctx.stageBatch.childTableFor(observation.phenomenonTime)
+                    : null;
+            if (childTable != null) {
+                if (byChildTable == null)
+                    byChildTable = new LinkedHashMap<>();
+                byChildTable.computeIfAbsent(childTable, ignored -> new ArrayList<>())
+                        .add(observation);
+            } else {
+                if (parentObservations == null)
+                    parentObservations = new ArrayList<>();
+                parentObservations.add(observation);
+            }
+        }
+        if (byChildTable != null) {
+            for (Map.Entry<String, List<PreparedObservation>> entry : byChildTable.entrySet()) {
+                String sql = immutableStage.directChildUpsertQuery(entry.getKey());
+                try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                    if (singleRow) {
+                        for (PreparedObservation observation : entry.getValue()) {
+                            bindPreparedObservation(statement, observation);
+                            statement.executeUpdate();
+                        }
+                    } else {
+                        for (PreparedObservation observation : entry.getValue()) {
+                            bindPreparedObservation(statement, observation);
+                            statement.addBatch();
+                        }
+                        statement.executeBatch();
+                    }
+                }
+            }
+        }
+        if (parentObservations != null) {
+            super.executeObservationUpsertBatch(connection, parentObservations, singleRow);
+        }
+    }
+
+    @Override
+    protected void afterObservationWriteCommitted() {
+        PendingWriteContext ctx = activeWriteContext.get();
+        if (ctx == null)
+            return;
+        if (ctx.stageBatch != null) {
+            ctx.stageBatch.confirmCommitted();
+        }
+        if (ctx.appliedRangeUpdates != null && !ctx.appliedRangeUpdates.isEmpty()) {
+            for (Map.Entry<Long, DataStreamRange> entry : ctx.appliedRangeUpdates.entrySet()) {
+                persistedImmutableRanges.compute(entry.getKey(), (id, existing) ->
+                        existing == null
+                                ? new PersistedStreamRange(
+                                        entry.getValue().minimumPhenomenon,
+                                        entry.getValue().maximumPhenomenon,
+                                        entry.getValue().minimumResult,
+                                        entry.getValue().maximumResult)
+                                : existing.merge(entry.getValue()));
+            }
+        }
+        if (ctx.appliedOverlayCorrections) {
+            archiveCatalog.invalidateMutationBreakdownCache();
+        }
+    }
+
+    @Override
+    protected void clearPreparedObservationWriteState() {
+        activeWriteContext.remove();
+    }
+
+    private Map<Long, DataStreamRange> updateImmutableDataStreamRanges(
+            Connection connection,
+            Map<Long, DataStreamRange> ranges) throws SQLException {
+        if (ranges.isEmpty())
+            return Map.of();
+        List<Map.Entry<Long, DataStreamRange>> toUpdate = null;
+        for (Map.Entry<Long, DataStreamRange> entry : ranges.entrySet()) {
+            PersistedStreamRange cached = persistedImmutableRanges.get(entry.getKey());
+            if (cached == null || cached.needsUpdate(entry.getValue())) {
+                if (toUpdate == null)
+                    toUpdate = new ArrayList<>(ranges.size());
+                toUpdate.add(entry);
+            }
+        }
+        if (toUpdate == null || toUpdate.isEmpty())
+            return Map.of();
+
         String sql = "UPDATE " + getDataStreams().getDatastoreName() + " SET " +
                 "min_phenomenon_time=LEAST(COALESCE(min_phenomenon_time,?),?)," +
                 "max_phenomenon_time=GREATEST(COALESCE(max_phenomenon_time,?),?)," +
@@ -515,8 +620,9 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                 "(?::timestamp IS NOT NULL AND (min_result_time IS NULL OR ?::timestamp < min_result_time)) OR " +
                 "(?::timestamp IS NOT NULL AND (max_result_time IS NULL OR ?::timestamp >= max_result_time + interval '60 seconds'))" +
                 ")";
+        int[] counts;
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
-            for (Map.Entry<Long, DataStreamRange> entry : ranges.entrySet()) {
+            for (Map.Entry<Long, DataStreamRange> entry : toUpdate) {
                 DataStreamRange range = entry.getValue();
                 UtcJdbcTime.setInstant(statement, 1, range.minimumPhenomenon);
                 UtcJdbcTime.setInstant(statement, 2, range.minimumPhenomenon);
@@ -537,7 +643,71 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                 bindNullableInstant(statement, 17, range.maximumResult);
                 statement.addBatch();
             }
-            statement.executeBatch();
+            counts = statement.executeBatch();
+        }
+        Map<Long, DataStreamRange> applied = null;
+        for (int i = 0; i < toUpdate.size(); i++) {
+            int updated = i < counts.length ? counts[i] : 0;
+            if (updated > 0 || updated == Statement.SUCCESS_NO_INFO) {
+                if (applied == null)
+                    applied = new HashMap<>(toUpdate.size() * 2);
+                Map.Entry<Long, DataStreamRange> entry = toUpdate.get(i);
+                applied.put(entry.getKey(), entry.getValue());
+            }
+        }
+        return applied == null ? Map.of() : applied;
+    }
+
+    private record PersistedStreamRange(
+            Instant minPhenomenon,
+            Instant maxPhenomenon,
+            Instant minResult,
+            Instant maxResult) {
+        boolean needsUpdate(DataStreamRange candidate) {
+            if (minPhenomenon == null || candidate.minimumPhenomenon.isBefore(minPhenomenon))
+                return true;
+            if (maxPhenomenon == null ||
+                    !candidate.maximumPhenomenon.isBefore(maxPhenomenon.plus(IMMUTABLE_RANGE_THROTTLE_WINDOW)))
+                return true;
+            if (candidate.minimumResult != null &&
+                    (minResult == null || candidate.minimumResult.isBefore(minResult)))
+                return true;
+            if (candidate.maximumResult != null &&
+                    (maxResult == null ||
+                            !candidate.maximumResult.isBefore(maxResult.plus(IMMUTABLE_RANGE_THROTTLE_WINDOW))))
+                return true;
+            return false;
+        }
+
+        PersistedStreamRange merge(DataStreamRange applied) {
+            Instant nextMinPhen = minPhenomenon == null || applied.minimumPhenomenon.isBefore(minPhenomenon)
+                    ? applied.minimumPhenomenon : minPhenomenon;
+            Instant nextMaxPhen = maxPhenomenon == null || applied.maximumPhenomenon.isAfter(maxPhenomenon)
+                    ? applied.maximumPhenomenon : maxPhenomenon;
+            Instant nextMinRes = minResult;
+            if (applied.minimumResult != null && (nextMinRes == null || applied.minimumResult.isBefore(nextMinRes))) {
+                nextMinRes = applied.minimumResult;
+            }
+            Instant nextMaxRes = maxResult;
+            if (applied.maximumResult != null && (nextMaxRes == null || applied.maximumResult.isAfter(nextMaxRes))) {
+                nextMaxRes = applied.maximumResult;
+            }
+            return new PersistedStreamRange(nextMinPhen, nextMaxPhen, nextMinRes, nextMaxRes);
+        }
+    }
+
+    private static final class PendingWriteContext {
+        final ImmutableObservationStageManager.PreparedWriteBatch stageBatch;
+        final Map<Long, Boolean> immutableByDataStream;
+        final Map<Long, DataStreamRange> appliedRangeUpdates;
+        boolean appliedOverlayCorrections;
+
+        PendingWriteContext(ImmutableObservationStageManager.PreparedWriteBatch stageBatch,
+                            Map<Long, Boolean> immutableByDataStream,
+                            Map<Long, DataStreamRange> appliedRangeUpdates) {
+            this.stageBatch = stageBatch;
+            this.immutableByDataStream = immutableByDataStream;
+            this.appliedRangeUpdates = appliedRangeUpdates;
         }
     }
 
@@ -613,12 +783,35 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
             return Set.of();
 
         Map<Long, PreparedObservation> expectedById = new HashMap<>();
+        Instant minImmutablePhenomenonTime = null;
+        boolean allImmutableHavePhenomenonTime = true;
         for (PreparedObservation observation : observations) {
-            if (isImmutableDataStream(observation.dataStreamId))
+            if (isImmutableDataStream(observation.dataStreamId)) {
                 expectedById.put(observation.id, observation);
+                if (observation.phenomenonTime == null) {
+                    allImmutableHavePhenomenonTime = false;
+                } else if (minImmutablePhenomenonTime == null ||
+                        observation.phenomenonTime.isBefore(minImmutablePhenomenonTime)) {
+                    minImmutablePhenomenonTime = observation.phenomenonTime;
+                }
+            }
         }
         if (expectedById.isEmpty())
             return Set.of();
+
+        // Fast path for strictly-new live ingestion: when every observation in
+        // this batch strictly advanced its datastream's high-water mark (no
+        // potential stored replay) and its phenomenonTime is strictly after the
+        // conservative maximum window_end across all activated/sealed archive
+        // generations, no row in this batch can collide with an archived row.
+        if (!isCurrentBatchMayContainStoredReplay() &&
+                allImmutableHavePhenomenonTime &&
+                minImmutablePhenomenonTime != null) {
+            Instant maxActivated = archiveCatalog.cachedMaxActivatedWindowEnd();
+            if (maxActivated != null && minImmutablePhenomenonTime.isAfter(maxActivated)) {
+                return Set.of();
+            }
+        }
 
         List<ProtectedCorrection> corrections = new ArrayList<>();
         Set<Long> protectedHotIds = new HashSet<>();
@@ -750,6 +943,11 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                             observation.foiId == null ? null : idScope, observation.foiId,
                             observation.phenomenonTime, observation.resultTime,
                             observation.resultJson, "OVERLAY"), schemaJson);
+        }
+        if (!corrections.isEmpty()) {
+            PendingWriteContext ctx = activeWriteContext.get();
+            if (ctx != null)
+                ctx.appliedOverlayCorrections = true;
         }
         return protectedHotIds;
     }
@@ -1140,7 +1338,7 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
         }
 
         ArchiveCatalog.MutationCounts mutationCounts = hasMutations
-                ? archiveCatalog.countObservationMutationBreakdown(dataStreams)
+                ? archiveCatalog.countObservationMutationBreakdownCached(dataStreams)
                 : new ArchiveCatalog.MutationCounts(0L, 0L);
         long mutationCount = mutationCounts.total();
         boolean effectiveHasMutations = mutationCount > 0L;
@@ -1359,7 +1557,7 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
         Set<Long> fois = related.fois();
         ObsFilter resolvedFilter = related.filter();
         ArchiveCatalog.MutationCounts mutationCounts = hasMutations
-                ? archiveCatalog.countObservationMutationBreakdown(dataStreams)
+                ? archiveCatalog.countObservationMutationBreakdownCached(dataStreams)
                 : new ArchiveCatalog.MutationCounts(0L, 0L);
         long mutationCount = mutationCounts.total();
         boolean effectiveHasMutations = mutationCount > 0L;
@@ -3440,6 +3638,8 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                             overlay.observation().resultJson());
                 }
                 connection.commit();
+                if (previous.generationId() != null)
+                    archiveCatalog.invalidateMutationBreakdownCache();
                 archiveCatalog.recordPersistedSchemaBlobHashes(List.of(overlay.schemaSha256()));
                 recentColdBaseById.invalidate(id);
                 return previous.observation();
@@ -3615,6 +3815,8 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                     archiveCatalog.upsertOverlaysBatch(connection, overlayBatchItems);
 
                 connection.commit();
+                if (!overlayBatchItems.isEmpty())
+                    archiveCatalog.invalidateMutationBreakdownCache();
                 archiveCatalog.recordPersistedSchemaBlobHashes(schemaJsonByHash.keySet());
                 recentColdBaseById.invalidateAll(sortedIds);
                 return returnValues;
@@ -3858,6 +4060,8 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                     }
                 }
                 connection.commit();
+                if (previous.generationId() != null)
+                    archiveCatalog.invalidateMutationBreakdownCache();
                 recentColdBaseById.invalidate(observationId);
                 return previous.observation();
             } catch (Exception error) {
@@ -4364,6 +4568,8 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                     removed = Math.addExact(removed, deleted);
                 }
                 connection.commit();
+                if (removed > 0L)
+                    archiveCatalog.invalidateMutationBreakdownCache();
                 recentColdBaseById.invalidateAll(
                         ordered.stream().map(BigId::getIdAsLong).toList());
                 return new RemovalBatchResult(removed, Set.copyOf(heldObservationIds));
@@ -5023,7 +5229,7 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
         Set<Long> dataStreams = related.dataStreams();
         Set<Long> fois = related.fois();
         if (hasMutations)
-            hasMutations = archiveCatalog.countObservationMutations(dataStreams) > 0L;
+            hasMutations = archiveCatalog.countObservationMutationBreakdownCached(dataStreams).total() > 0L;
         boolean parentTableOnly = isAllMutableOnlyDataStreams(dataStreams);
 
         if (!hasVisibleCold && !hasMutations) {

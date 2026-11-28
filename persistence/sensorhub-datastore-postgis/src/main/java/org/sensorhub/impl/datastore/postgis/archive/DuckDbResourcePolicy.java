@@ -1,5 +1,7 @@
 package org.sensorhub.impl.datastore.postgis.archive;
 
+import org.sensorhub.impl.datastore.postgis.connection.ConnectionManager;
+
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
@@ -18,15 +20,22 @@ import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.ResultSet;
 import java.sql.SQLTransientException;
 import java.sql.Statement;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -40,11 +49,15 @@ final class DuckDbResourcePolicy {
     private static final Set<PosixFilePermission> PRIVATE_LOCK_FILE_PERMISSIONS =
             PosixFilePermissions.fromString("rw-------");
     static final String ROOT_LOCK_FILE_NAME = ".oscar-duckdb.lock";
+    static final int MAX_IDLE_READ_CONNECTIONS = 2;
+    static final long IDLE_READ_CONNECTION_TTL_NANOS = TimeUnit.SECONDS.toNanos(90);
+    private static final long IDLE_REAPER_PERIOD_SECONDS = 30L;
     private static final Pattern SAFE_OPERATION = Pattern.compile("[a-z][a-z0-9-]{0,31}");
     private static final int CANONICAL_UUID_LENGTH = 36;
     private static final Object TEMPORARY_ROOT_INITIALIZATION_LOCK = new Object();
     private static final Map<Path, RootLock> LOCKED_TEMPORARY_ROOTS = new HashMap<>();
     private static final AdmissionController ADMISSION = new AdmissionController();
+    private static final ReadConnectionPool READ_POOL = new ReadConnectionPool();
 
     private DuckDbResourcePolicy() {
     }
@@ -122,29 +135,94 @@ final class DuckDbResourcePolicy {
             initializeTemporaryRoot(realTemporaryRoot);
             operationDirectory = createOperationDirectory(realTemporaryRoot, operation);
 
-            String jdbcUrl = fileBacked
-                    ? "jdbc:duckdb:" + operationDirectory.resolve("work.duckdb")
-                    : "jdbc:duckdb:";
-            connection = DriverManager.getConnection(jdbcUrl);
-            try (Statement statement = connection.createStatement()) {
-                statement.execute("SET memory_limit='" + config.duckDbMemoryLimitMegabytes + "MB'");
-                statement.execute("SET threads=" + config.duckDbThreads);
-                statement.execute("SET temp_directory='" + sqlLiteral(operationDirectory.toString()) + "'");
-                statement.execute("SET max_temp_directory_size='" +
-                        config.duckDbMaximumTemporaryMegabytes + "MB'");
-                // Global insertion-order preservation is unnecessary for the
-                // archive's explicitly ordered writes/reads and can retain a
-                // large extra buffer during near-cap operations.
-                statement.execute("SET preserve_insertion_order=false");
-                statement.execute("SET parquet_metadata_cache=true");
+            ReadPoolKey poolKey = null;
+            if (fileBacked) {
+                READ_POOL.trimToMaxIdle(Math.max(0, config.duckDbMaximumConcurrentSessions - 1));
+                connection = openFreshConnection(
+                        "jdbc:duckdb:" + operationDirectory.resolve("work.duckdb"),
+                        config, operationDirectory);
+            } else {
+                poolKey = new ReadPoolKey(
+                        config.duckDbMemoryLimitMegabytes,
+                        config.duckDbThreads,
+                        config.duckDbMaximumTemporaryMegabytes);
+                Connection reused = READ_POOL.borrow(poolKey);
+                if (reused != null) {
+                    try (Statement statement = reused.createStatement()) {
+                        statement.execute("SET temp_directory='" + sqlLiteral(operationDirectory.toString()) + "'");
+                        connection = reused;
+                    } catch (Throwable reuseFailure) {
+                        closeQuietly(reused, reuseFailure);
+                        connection = openFreshConnection("jdbc:duckdb:", config, operationDirectory);
+                    }
+                } else {
+                    connection = openFreshConnection("jdbc:duckdb:", config, operationDirectory);
+                }
             }
-            return new Session(connection, realTemporaryRoot, operationDirectory, permit);
+            return new Session(connection, realTemporaryRoot, operationDirectory, permit, poolKey);
         } catch (Exception | Error error) {
             closeQuietly(connection, error);
             if (realTemporaryRoot != null && operationDirectory != null)
                 deleteOperationDirectory(realTemporaryRoot, operationDirectory, error);
             permit.close();
             throw error;
+        }
+    }
+
+    private static Connection openFreshConnection(String jdbcUrl, TieredArchiveConfig config,
+                                                  Path operationDirectory) throws Exception {
+        Connection connection = DriverManager.getConnection(jdbcUrl);
+        try (Statement statement = connection.createStatement()) {
+            statement.execute("SET memory_limit='" + config.duckDbMemoryLimitMegabytes + "MB'");
+            statement.execute("SET threads=" + config.duckDbThreads);
+            statement.execute("SET temp_directory='" + sqlLiteral(operationDirectory.toString()) + "'");
+            statement.execute("SET max_temp_directory_size='" +
+                    config.duckDbMaximumTemporaryMegabytes + "MB'");
+            // Global insertion-order preservation is unnecessary for the
+            // archive's explicitly ordered writes/reads and can retain a
+            // large extra buffer during near-cap operations.
+            statement.execute("SET preserve_insertion_order=false");
+            statement.execute("SET parquet_metadata_cache=true");
+            return connection;
+        } catch (Throwable error) {
+            closeQuietly(connection, error);
+            throw error;
+        }
+    }
+
+    static void closeIdlePoolForTesting() {
+        READ_POOL.closeAll();
+    }
+
+    static int idlePoolSizeForTesting() {
+        return READ_POOL.size();
+    }
+
+    private static boolean isCurrentOperationCancelled() {
+        try {
+            ConnectionManager.throwIfCancellableOperationCancelled();
+            return false;
+        } catch (CancellationException cancelled) {
+            return true;
+        }
+    }
+
+    private static boolean prepareConnectionForPool(Connection connection) {
+        try {
+            if (connection.isClosed() || !connection.isValid(1))
+                return false;
+            try (Statement statement = connection.createStatement()) {
+                try (ResultSet rs = statement.executeQuery(
+                        "SELECT (SELECT count(*) FROM duckdb_tables() WHERE NOT internal) + " +
+                                "(SELECT count(*) FROM duckdb_views() WHERE NOT internal)")) {
+                    if (!rs.next() || rs.getLong(1) != 0L)
+                        return false;
+                }
+                statement.execute("SET temp_directory=''");
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -446,19 +524,158 @@ final class DuckDbResourcePolicy {
         }
     }
 
+    private record ReadPoolKey(int memoryLimitMegabytes, int threads, long maxTempMegabytes) {}
+
+    private record PooledReadConnection(ReadPoolKey key, Connection connection, long idleSinceNanos) {}
+
+    /**
+     * Bounded process-wide idle pool for non-file-backed DuckDB read connections.
+     * Reuses at most {@link #MAX_IDLE_READ_CONNECTIONS} connections (strictly inside
+     * the 2-session admission envelope) so {@code parquet_metadata_cache} survives
+     * across consecutive queries, and evicts idle entries after 90 seconds.
+     */
+    private static final class ReadConnectionPool {
+        private final Deque<PooledReadConnection> idle = new ArrayDeque<>(MAX_IDLE_READ_CONNECTIONS);
+        private ScheduledExecutorService reaper;
+
+        Connection borrow(ReadPoolKey key) {
+            List<Connection> toClose = new ArrayList<>();
+            Connection candidate = null;
+            long now = System.nanoTime();
+            synchronized (this) {
+                evictExpiredLocked(now, toClose);
+                Iterator<PooledReadConnection> it = idle.iterator();
+                while (it.hasNext()) {
+                    PooledReadConnection entry = it.next();
+                    if (entry.key().equals(key)) {
+                        it.remove();
+                        candidate = entry.connection();
+                        break;
+                    }
+                }
+                if (candidate == null && idle.size() >= MAX_IDLE_READ_CONNECTIONS) {
+                    PooledReadConnection evicted = idle.pollLast();
+                    if (evicted != null)
+                        toClose.add(evicted.connection());
+                }
+            }
+            closeConnectionsQuietly(toClose);
+            if (candidate != null) {
+                try {
+                    if (!candidate.isClosed() && candidate.isValid(1))
+                        return candidate;
+                } catch (Throwable ignored) {
+                }
+                closeConnectionsQuietly(List.of(candidate));
+            }
+            return null;
+        }
+
+        void offer(ReadPoolKey key, Connection connection) {
+            List<Connection> toClose = new ArrayList<>();
+            long now = System.nanoTime();
+            synchronized (this) {
+                evictExpiredLocked(now, toClose);
+                while (idle.size() >= MAX_IDLE_READ_CONNECTIONS) {
+                    PooledReadConnection evicted = idle.pollLast();
+                    if (evicted != null)
+                        toClose.add(evicted.connection());
+                }
+                idle.addFirst(new PooledReadConnection(key, connection, now));
+                ensureReaperLocked();
+            }
+            closeConnectionsQuietly(toClose);
+        }
+
+        void trimToMaxIdle(int maxAllowed) {
+            List<Connection> toClose = new ArrayList<>();
+            long now = System.nanoTime();
+            synchronized (this) {
+                evictExpiredLocked(now, toClose);
+                while (idle.size() > maxAllowed) {
+                    PooledReadConnection evicted = idle.pollLast();
+                    if (evicted != null)
+                        toClose.add(evicted.connection());
+                }
+            }
+            closeConnectionsQuietly(toClose);
+        }
+
+        void closeAll() {
+            List<Connection> toClose = new ArrayList<>();
+            synchronized (this) {
+                while (!idle.isEmpty()) {
+                    toClose.add(idle.removeFirst().connection());
+                }
+            }
+            closeConnectionsQuietly(toClose);
+        }
+
+        int size() {
+            List<Connection> toClose = new ArrayList<>();
+            int remaining;
+            synchronized (this) {
+                evictExpiredLocked(System.nanoTime(), toClose);
+                remaining = idle.size();
+            }
+            closeConnectionsQuietly(toClose);
+            return remaining;
+        }
+
+        private void evictExpiredLocked(long now, List<Connection> toClose) {
+            Iterator<PooledReadConnection> it = idle.iterator();
+            while (it.hasNext()) {
+                PooledReadConnection entry = it.next();
+                if (now - entry.idleSinceNanos() >= IDLE_READ_CONNECTION_TTL_NANOS) {
+                    it.remove();
+                    toClose.add(entry.connection());
+                }
+            }
+        }
+
+        private void ensureReaperLocked() {
+            if (reaper != null)
+                return;
+            reaper = Executors.newSingleThreadScheduledExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "oscar-duckdb-pool-reaper");
+                thread.setDaemon(true);
+                return thread;
+            });
+            reaper.scheduleWithFixedDelay(() -> {
+                List<Connection> expired = new ArrayList<>();
+                synchronized (this) {
+                    evictExpiredLocked(System.nanoTime(), expired);
+                }
+                closeConnectionsQuietly(expired);
+            }, IDLE_REAPER_PERIOD_SECONDS, IDLE_REAPER_PERIOD_SECONDS, TimeUnit.SECONDS);
+        }
+
+        private static void closeConnectionsQuietly(List<Connection> connections) {
+            for (Connection conn : connections) {
+                try {
+                    conn.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
     static final class Session implements AutoCloseable {
         private final Connection connection;
         private final Path temporaryRoot;
         private final Path operationDirectory;
         private final AdmissionPermit permit;
+        private final ReadPoolKey poolKey;
+        private volatile boolean discardOnClose;
         private boolean closed;
 
         private Session(Connection connection, Path temporaryRoot, Path operationDirectory,
-                        AdmissionPermit permit) {
+                        AdmissionPermit permit, ReadPoolKey poolKey) {
             this.connection = connection;
             this.temporaryRoot = temporaryRoot;
             this.operationDirectory = operationDirectory;
             this.permit = permit;
+            this.poolKey = poolKey;
         }
 
         Connection connection() {
@@ -467,6 +684,10 @@ final class DuckDbResourcePolicy {
 
         Path operationDirectory() {
             return operationDirectory;
+        }
+
+        void markUnhealthy() {
+            this.discardOnClose = true;
         }
 
         boolean shouldYield() {
@@ -484,17 +705,29 @@ final class DuckDbResourcePolicy {
             closed = true;
             Throwable failure = null;
             boolean connectionFailed = false;
-            try {
-                connection.close();
-            } catch (Throwable error) {
-                failure = error;
-                connectionFailed = true;
+            boolean returnToPool = poolKey != null && !discardOnClose &&
+                    !Thread.currentThread().isInterrupted() && !isCurrentOperationCancelled() &&
+                    prepareConnectionForPool(connection);
+            if (!returnToPool) {
+                try {
+                    connection.close();
+                } catch (Throwable error) {
+                    failure = error;
+                    connectionFailed = true;
+                }
             }
             if (failure == null)
                 failure = new IllegalStateException("DuckDB temporary cleanup failed");
             int priorSuppressed = failure.getSuppressed().length;
             deleteOperationDirectory(temporaryRoot, operationDirectory, failure);
             boolean cleanupFailed = failure.getSuppressed().length != priorSuppressed;
+            if (returnToPool) {
+                if (cleanupFailed) {
+                    closeQuietly(connection, failure);
+                } else {
+                    READ_POOL.offer(poolKey, connection);
+                }
+            }
             try {
                 if (cleanupFailed || connectionFailed)
                     throw new IllegalStateException("Cannot close bounded DuckDB session", failure);
