@@ -71,7 +71,7 @@ public final class ArchiveLifecycleManager {
             MessageDigest archiveDigest = MessageDigest.getInstance("SHA-256");
             MessageDigest hotDigest = MessageDigest.getInstance("SHA-256");
             try (DuckDbResourcePolicy.Session duckSession = DuckDbResourcePolicy.open(config, "parity-verify")) {
-                Path localParquet = ArchiveExporter.stageToLocalDirectory(
+                Path localParquet = ArchiveExporter.stageIfNeeded(
                         parquet, duckSession.operationDirectory(), "parity-verify.parquet");
                 try (PreparedStatement archived = duckSession.connection().prepareStatement(
                         "SELECT id_value, datastream_id, foi_id, phenomenon_time, result_time, result_json " +
@@ -82,12 +82,12 @@ public final class ArchiveLifecycleManager {
                         batch.add(fromResult(rows));
                         actualRows++;
                         if (batch.size() == VERIFY_BATCH) {
-                            compareBatch(batch, archiveDigest, hotDigest);
+                            compareBatch(generation, batch, archiveDigest, hotDigest);
                             batch.clear();
                         }
                     }
                     if (!batch.isEmpty())
-                        compareBatch(batch, archiveDigest, hotDigest);
+                        compareBatch(generation, batch, archiveDigest, hotDigest);
                 }
             }
             boolean success = actualRows == generation.rowCount() &&
@@ -102,13 +102,15 @@ public final class ArchiveLifecycleManager {
         }
     }
 
-    private void compareBatch(List<RowFingerprint> archivedRows, MessageDigest archiveDigest,
-                              MessageDigest hotDigest) throws Exception {
+    private void compareBatch(ArchiveGeneration generation, List<RowFingerprint> archivedRows,
+                              MessageDigest archiveDigest, MessageDigest hotDigest) throws Exception {
         List<Long> ids = archivedRows.stream().map(RowFingerprint::id).toList();
         Map<Long, RowFingerprint> hotById = new HashMap<>();
         try (Connection connection = postgres.open()) {
             List<String> attachedChildren = config.isParquetPrimary()
-                    ? ArchiveCatalog.attachedStageChildTables(connection, catalog.storeKey(), catalog.idScope())
+                    ? ArchiveCatalog.attachedStageChildTablesOverlapping(
+                            connection, catalog.storeKey(), catalog.idScope(),
+                            generation.start(), generation.end())
                     : List.of();
             String fromClause = (config.isParquetPrimary() && !attachedChildren.isEmpty())
                     ? ArchiveCatalog.stageChildrenFromClause(
@@ -149,7 +151,7 @@ public final class ArchiveLifecycleManager {
         long deleted = 0;
         long deferredHolds = 0;
         try (DuckDbResourcePolicy.Session duckSession = DuckDbResourcePolicy.open(config, "hot-delete")) {
-            Path localParquet = ArchiveExporter.stageToLocalDirectory(
+            Path localParquet = ArchiveExporter.stageIfNeeded(
                     parquet, duckSession.operationDirectory(), "hot-delete.parquet");
             try (PreparedStatement archived = duckSession.connection().prepareStatement(
                     "SELECT id_value FROM read_parquet('" + sqlLiteral(localParquet.toString()) + "') ORDER BY id_value");

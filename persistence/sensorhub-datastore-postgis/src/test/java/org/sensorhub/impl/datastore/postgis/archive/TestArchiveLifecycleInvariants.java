@@ -1110,4 +1110,170 @@ public class TestArchiveLifecycleInvariants {
         assertEquals("Compacted event profiles stay on interactive cold-query tier",
                 "cold-query", ParquetArchiveReader.queryOperationName(wideColdFilter, hundredDailyEvents));
     }
+
+    @Test
+    public void attachedStageChildTablesOverlappingPrunesDisjointPartitionsAndHandlesNullOrEmptyWindows() throws Exception {
+        record FakePartition(String child, java.time.Instant start, java.time.Instant end) {}
+        java.time.Instant t0930 = java.time.Instant.parse("2026-11-28T09:30:00Z");
+        java.time.Instant t1000 = java.time.Instant.parse("2026-11-28T10:00:00Z");
+        java.time.Instant t1015 = java.time.Instant.parse("2026-11-28T10:15:00Z");
+        java.time.Instant t1030 = java.time.Instant.parse("2026-11-28T10:30:00Z");
+        java.time.Instant t1045 = java.time.Instant.parse("2026-11-28T10:45:00Z");
+        java.time.Instant t1100 = java.time.Instant.parse("2026-11-28T11:00:00Z");
+        List<FakePartition> catalog = List.of(
+                new FakePartition("osg_0930", t0930, t1000),
+                new FakePartition("osg_1000", t1000, t1030),
+                new FakePartition("osg_1030", t1030, t1100));
+
+        List<String> capturedSql = new ArrayList<>();
+        List<List<Object>> capturedBinds = new ArrayList<>();
+
+        Connection connection = (Connection) Proxy.newProxyInstance(
+                getClass().getClassLoader(),
+                new Class<?>[]{Connection.class},
+                (proxy, method, args) -> {
+                    if (!"prepareStatement".equals(method.getName()))
+                        return defaultValue(method.getReturnType());
+                    String sql = (String) args[0];
+                    capturedSql.add(sql);
+                    List<Object> binds = new ArrayList<>();
+                    capturedBinds.add(binds);
+                    return Proxy.newProxyInstance(
+                            getClass().getClassLoader(),
+                            new Class<?>[]{PreparedStatement.class},
+                            (stmtProxy, stmtMethod, stmtArgs) -> switch (stmtMethod.getName()) {
+                                case "setString", "setInt", "setTimestamp" -> {
+                                    int idx = (int) stmtArgs[0];
+                                    while (binds.size() < idx)
+                                        binds.add(null);
+                                    binds.set(idx - 1, stmtArgs[1]);
+                                    yield null;
+                                }
+                                case "executeQuery" -> {
+                                    boolean hasUpper = sql.contains("window_start < ?");
+                                    boolean hasLower = sql.contains("window_end > ?");
+                                    int nextBind = 2;
+                                    java.time.Instant boundEnd = hasUpper
+                                            ? ((java.sql.Timestamp) binds.get(nextBind++)).toInstant() : null;
+                                    java.time.Instant boundStart = hasLower
+                                            ? ((java.sql.Timestamp) binds.get(nextBind)).toInstant() : null;
+                                    List<FakePartition> matching = catalog.stream()
+                                            .filter(p -> boundEnd == null || p.start().isBefore(boundEnd))
+                                            .filter(p -> boundStart == null || p.end().isAfter(boundStart))
+                                            .toList();
+                                    AtomicInteger cursor = new AtomicInteger(-1);
+                                    yield Proxy.newProxyInstance(
+                                            getClass().getClassLoader(),
+                                            new Class<?>[]{ResultSet.class},
+                                            (rsProxy, rsMethod, rsArgs) -> switch (rsMethod.getName()) {
+                                                case "next" -> cursor.incrementAndGet() < matching.size();
+                                                case "getString" -> matching.get(cursor.get()).child();
+                                                case "getTimestamp" -> {
+                                                    FakePartition row = matching.get(cursor.get());
+                                                    int col = (int) rsArgs[0];
+                                                    yield java.sql.Timestamp.from(col == 2 ? row.start() : row.end());
+                                                }
+                                                default -> defaultValue(rsMethod.getReturnType());
+                                            });
+                                }
+                                default -> defaultValue(stmtMethod.getReturnType());
+                            });
+                });
+
+        // 1. Exact single-partition window [10:00, 10:30) prunes disjoint neighbors and avoids UNION ALL.
+        List<String> exact = ArchiveCatalog.attachedStageChildTablesOverlapping(
+                connection, "observations", 2, t1000, t1030);
+        assertEquals(List.of("osg_1000"), exact);
+        assertEquals("ONLY osg_1000 o", ArchiveCatalog.stageChildrenFromClause(exact, "id"));
+        assertTrue(capturedSql.get(0).contains("AND window_start < ? AND window_end > ?"));
+        assertTrue(capturedSql.get(0).contains("state='ATTACHED'"));
+        assertTrue(capturedSql.get(0).contains("to_regclass(child_table) IS NOT NULL"));
+        assertEquals(t1030, ((java.sql.Timestamp) capturedBinds.get(0).get(2)).toInstant());
+        assertEquals(t1000, ((java.sql.Timestamp) capturedBinds.get(0).get(3)).toInstant());
+
+        // 2. Straddling window [10:15, 10:45) includes only the two overlapping partitions.
+        assertEquals(List.of("osg_1000", "osg_1030"),
+                ArchiveCatalog.attachedStageChildTablesOverlapping(connection, "observations", 2, t1015, t1045));
+
+        // 3. Upper-bounded cutoff (null, 10:30) omits window_end > ? and prunes the active 10:30 partition.
+        List<ArchiveCatalog.AttachedStagePartition> beforeCutoff =
+                ArchiveCatalog.attachedStagePartitionsOverlapping(connection, "observations", 2, null, t1030);
+        assertEquals(List.of("osg_0930", "osg_1000"),
+                beforeCutoff.stream().map(ArchiveCatalog.AttachedStagePartition::childTable).toList());
+        assertEquals(t0930, beforeCutoff.get(0).windowStart());
+        assertEquals(t1000, beforeCutoff.get(0).windowEnd());
+        assertTrue(capturedSql.get(2).contains("AND window_start < ?"));
+        assertFalse(capturedSql.get(2).contains("window_end > ?"));
+
+        // 4. Lower-bounded window (10:00, null) omits window_start < ? and prunes 09:30.
+        assertEquals(List.of("osg_1000", "osg_1030"),
+                ArchiveCatalog.attachedStageChildTablesOverlapping(connection, "observations", 2, t1000, null));
+        assertFalse(capturedSql.get(3).contains("window_start < ?"));
+        assertTrue(capturedSql.get(3).contains("AND window_end > ?"));
+
+        // 5. Unbounded fallback (null, null) matches attachedStageChildTables and returns all partitions.
+        assertEquals(List.of("osg_0930", "osg_1000", "osg_1030"),
+                ArchiveCatalog.attachedStageChildTables(connection, "observations", 2));
+        assertFalse(capturedSql.get(4).contains("window_start < ?"));
+        assertFalse(capturedSql.get(4).contains("window_end > ?"));
+
+        // 6. Empty or inverted windows short-circuit with zero SQL queries.
+        int queriesBeforeEmpty = capturedSql.size();
+        assertTrue(ArchiveCatalog.attachedStageChildTablesOverlapping(
+                connection, "observations", 2, t1000, t1000).isEmpty());
+        assertTrue(ArchiveCatalog.attachedStageChildTablesOverlapping(
+                connection, "observations", 2, t1030, t1000).isEmpty());
+        assertEquals(queriesBeforeEmpty, capturedSql.size());
+    }
+
+    @Test
+    public void stageIfNeededSkipsCopyOnNativeFilesystemAndRejectsSymlinksAndEscapes() throws Exception {
+        Path root = temporary.newFolder("stage-if-needed-src").toPath().toAbsolutePath().normalize();
+        Path opDir = temporary.newFolder("stage-if-needed-op").toPath().toAbsolutePath().normalize();
+        Path regular = root.resolve("gen-1.parquet");
+        byte[] content = "PAR1-sample-payload-PAR1".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        Files.write(regular, content);
+
+        // Non-9p native filesystem returns the source path directly without copying into opDir.
+        Path staged = ArchiveExporter.stageIfNeeded(regular, opDir, "verify.parquet");
+        if (!ParquetArchiveReader.isPathOn9pMount(regular)) {
+            assertEquals(regular, staged);
+            try (var entries = Files.list(opDir)) {
+                assertEquals("Native local filesystem must not create a redundant copy in opDir",
+                        0L, entries.count());
+            }
+        } else {
+            assertEquals(opDir.resolve("verify.parquet"), staged);
+        }
+
+        // Filename traversal outside operationDirectory is always rejected.
+        assertThrows(IllegalArgumentException.class,
+                () -> ArchiveExporter.stageIfNeeded(regular, opDir, "../escape.parquet"));
+
+        // Non-regular files (directories) are always rejected.
+        assertThrows(IllegalStateException.class,
+                () -> ArchiveExporter.stageIfNeeded(root, opDir, "dir.parquet"));
+
+        // Symbolic links must be rejected even when skipping copy on non-9p mounts.
+        Path link = root.resolve("symlink.parquet");
+        try {
+            Files.createSymbolicLink(link, regular);
+        } catch (UnsupportedOperationException | java.nio.file.FileSystemException unsupported) {
+            link = null;
+        }
+        if (link != null) {
+            Path symlinkPath = link;
+            assertThrows(IllegalStateException.class,
+                    () -> ArchiveExporter.stageIfNeeded(symlinkPath, opDir, "symlink.parquet"));
+            try (var entries = Files.list(opDir)) {
+                assertFalse("Rejected symlink must not be copied into opDir",
+                        entries.anyMatch(p -> p.getFileName().toString().equals("symlink.parquet")));
+            }
+        }
+
+        // Always-copy stageToLocalDirectory remains intact for explicit 9p staging.
+        Path copied = ArchiveExporter.stageToLocalDirectory(regular, opDir, "copied.parquet");
+        assertEquals(opDir.resolve("copied.parquet"), copied);
+        assertTrue(java.util.Arrays.equals(content, Files.readAllBytes(copied)));
+    }
 }

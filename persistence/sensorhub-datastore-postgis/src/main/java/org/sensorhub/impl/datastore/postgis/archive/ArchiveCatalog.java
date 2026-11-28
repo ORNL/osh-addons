@@ -1300,7 +1300,8 @@ public final class ArchiveCatalog {
                                               ActivationRowBuffer rows) throws SQLException {
         if (rows == null || rows.size() == 0)
             return 0;
-        List<String> attachedChildren = attachedStageChildTables(connection, observations, idScope);
+        List<String> attachedChildren = attachedStageChildTablesOverlapping(
+                connection, observations, idScope, generation.start(), generation.end());
         int marked = 0;
         for (String child : attachedChildren) {
             if (marked >= generation.rowCount())
@@ -1505,6 +1506,9 @@ public final class ArchiveCatalog {
         }
     }
 
+    /** Attached staging child relation paired with its half-open UTC phenomenon window. */
+    public record AttachedStagePartition(String childTable, Instant windowStart, Instant windowEnd) {}
+
     /**
      * Lists attached immutable staging partitions so stage-only queries can scan
      * {@code ONLY child} relations directly instead of scanning the mutable parent
@@ -1512,18 +1516,62 @@ public final class ArchiveCatalog {
      */
     public static List<String> attachedStageChildTables(Connection connection, String observations,
                                                         int idScope) throws SQLException {
+        return attachedStageChildTablesOverlapping(connection, observations, idScope, null, null);
+    }
+
+    /**
+     * Lists attached immutable staging partitions whose {@code [window_start, window_end)}
+     * interval overlaps {@code [windowStart, windowEnd)}. Null bounds leave the
+     * corresponding side unbounded; an empty interval ({@code windowStart >= windowEnd})
+     * returns an empty list without querying PostgreSQL.
+     */
+    public static List<String> attachedStageChildTablesOverlapping(Connection connection, String observations,
+                                                                   int idScope, Instant windowStart,
+                                                                   Instant windowEnd) throws SQLException {
+        List<AttachedStagePartition> partitions = attachedStagePartitionsOverlapping(
+                connection, observations, idScope, windowStart, windowEnd);
+        List<String> children = new ArrayList<>(partitions.size());
+        for (AttachedStagePartition partition : partitions)
+            children.add(partition.childTable());
+        return children;
+    }
+
+    /**
+     * Lists attached immutable staging partitions overlapping {@code [windowStart, windowEnd)}
+     * in chronological {@code window_start ASC, child_table ASC} order, including their
+     * cataloged window bounds so callers can short-circuit partition scans cleanly.
+     */
+    public static List<AttachedStagePartition> attachedStagePartitionsOverlapping(
+            Connection connection, String observations, int idScope,
+            Instant windowStart, Instant windowEnd) throws SQLException {
         String store = safeIdentifier(observations);
-        String sql = "SELECT child_table FROM oscar_obs_stage_partition " +
-                "WHERE store_key=? AND id_scope=? AND state='ATTACHED' " +
-                "AND to_regclass(child_table) IS NOT NULL " +
-                "ORDER BY window_start, child_table";
-        List<String> children = new ArrayList<>();
-        try (PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setString(1, store);
-            statement.setInt(2, idScope);
+        if (windowStart != null && windowEnd != null && !windowStart.isBefore(windowEnd))
+            return List.of();
+        StringBuilder sql = new StringBuilder(
+                "SELECT child_table, window_start, window_end FROM oscar_obs_stage_partition " +
+                        "WHERE store_key=? AND id_scope=? AND state='ATTACHED' " +
+                        "AND to_regclass(child_table) IS NOT NULL ");
+        if (windowEnd != null)
+            sql.append("AND window_start < ? ");
+        if (windowStart != null)
+            sql.append("AND window_end > ? ");
+        sql.append("ORDER BY window_start, child_table");
+        List<AttachedStagePartition> children = new ArrayList<>();
+        try (PreparedStatement statement = connection.prepareStatement(sql.toString())) {
+            int param = 1;
+            statement.setString(param++, store);
+            statement.setInt(param++, idScope);
+            if (windowEnd != null)
+                UtcJdbcTime.setInstant(statement, param++, windowEnd);
+            if (windowStart != null)
+                UtcJdbcTime.setInstant(statement, param++, windowStart);
             try (ResultSet result = statement.executeQuery()) {
-                while (result.next())
-                    children.add(safeIdentifier(result.getString(1)));
+                while (result.next()) {
+                    children.add(new AttachedStagePartition(
+                            safeIdentifier(result.getString(1)),
+                            UtcJdbcTime.getInstant(result, 2),
+                            UtcJdbcTime.getInstant(result, 3)));
+                }
             }
         }
         return children;
@@ -1587,7 +1635,7 @@ public final class ArchiveCatalog {
         Map<String, Long> eventLocatorMap = new HashMap<>();
         try (DuckDbResourcePolicy.Session duckSession = DuckDbResourcePolicy.open(
                 resourceConfig, "activation-stage")) {
-            Path localParquet = ArchiveExporter.stageToLocalDirectory(
+            Path localParquet = ArchiveExporter.stageIfNeeded(
                     parquetPath, duckSession.operationDirectory(), "activation-stage.parquet");
             String parquet = localParquet.toAbsolutePath().normalize().toString().replace("'", "''");
             String select = "SELECT id_scope, id_value, datastream_scope, datastream_id, foi_scope, foi_id, " +

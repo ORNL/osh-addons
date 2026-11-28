@@ -82,9 +82,9 @@ public class ConnectionManager {
         config.setKeepaliveTime(KEEPALIVE_TIME_MS);
         config.setIdleTimeout(IDLE_TIMEOUT_MS);
 
-        config.addDataSourceProperty("cachePrepStmts", "true");
-        config.addDataSourceProperty("prepStmtCacheSize", "250");
-        config.addDataSourceProperty("prepStmtCacheSqlLimit", "2048");
+        config.addDataSourceProperty("prepareThreshold", "3");
+        config.addDataSourceProperty("preparedStatementCacheQueries", "256");
+        config.addDataSourceProperty("preparedStatementCacheSizeMiB", "5");
         // Allow the PostgreSQL driver to turn a PreparedStatement batch into
         // a bounded multi-values INSERT.  Besides reducing protocol overhead,
         // this lets statement-level range maintenance run once per batch
@@ -92,7 +92,6 @@ public class ConnectionManager {
         config.addDataSourceProperty("reWriteBatchedInserts", "true");
         config.addDataSourceProperty("tcpKeepAlive", "true");
         config.addDataSourceProperty("socketTimeout", "300");
-        config.addDataSourceProperty("networkTimeout", "60");
         // Bounds only PostgreSQL's separate query-cancellation signal. It does
         // not impose a statement timeout on normal application queries.
         config.addDataSourceProperty("cancelSignalTimeout", "2");

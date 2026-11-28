@@ -11,9 +11,11 @@ import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.sql.Array;
 import java.sql.Connection;
@@ -224,7 +226,8 @@ public final class ArchiveExporter {
             }
 
             List<String> attachedChildren = config.isParquetPrimary()
-                    ? ArchiveCatalog.attachedStageChildTables(source, observationTable, idScope)
+                    ? ArchiveCatalog.attachedStageChildTablesOverlapping(
+                            source, observationTable, idScope, start, end)
                     : List.of();
             if (config.isParquetPrimary() && attachedChildren.isEmpty()) {
                 source.rollback();
@@ -242,7 +245,7 @@ public final class ArchiveExporter {
                             "WHERE owner.store_key=? AND owner.id_scope=? AND owner.observation_id=o.id) " +
                             "AND o.phenomenontime >= ? AND o.phenomenontime < ? " +
                             "AND COALESCE(d.data->>'outputName', '') = ANY (?) " +
-                            "ORDER BY o.phenomenontime, o.id LIMIT ?";
+                            "ORDER BY o.phenomenontime ASC NULLS FIRST, o.id ASC LIMIT ?";
                 } else if (rawTelemetry) {
                     query = "SELECT o.id, o.datastreamid, o.foiid, o.phenomenontime, o.resulttime, o.result::text " +
                             "FROM " + fromClause +
@@ -251,14 +254,14 @@ public final class ArchiveExporter {
                             "WHERE owner.store_key=? AND owner.id_scope=? AND owner.observation_id=o.id) " +
                             "AND o.phenomenontime >= ? AND o.phenomenontime < ? " +
                             "AND NOT (COALESCE(d.data->>'outputName', '') = ANY (?)) " +
-                            "ORDER BY o.phenomenontime, o.id LIMIT ?";
+                            "ORDER BY o.phenomenontime ASC NULLS FIRST, o.id ASC LIMIT ?";
                 } else {
                     query = "SELECT o.id, o.datastreamid, o.foiid, o.phenomenontime, o.resulttime, o.result::text " +
                             "FROM " + fromClause +
                             " WHERE NOT EXISTS (SELECT 1 FROM oscar_obs_stage_owner owner " +
                             "WHERE owner.store_key=? AND owner.id_scope=? AND owner.observation_id=o.id) " +
                             "AND o.phenomenontime >= ? AND o.phenomenontime < ? " +
-                            "ORDER BY o.phenomenontime, o.id LIMIT ?";
+                            "ORDER BY o.phenomenontime ASC NULLS FIRST, o.id ASC LIMIT ?";
                 }
             } else {
                 query = "SELECT o.id, o.datastreamid, o.foiid, o.phenomenontime, o.resulttime, o.result::text " +
@@ -358,8 +361,14 @@ public final class ArchiveExporter {
             }
 
             if (count > 0) {
-                Path stagedParquet = duckSession.operationDirectory().resolve("export.parquet");
-                String path = sqlLiteral(stagedParquet.toString());
+                Path normalizedTarget = target.toAbsolutePath().normalize();
+                Path targetParent = normalizedTarget.getParent();
+                boolean stageWriteFor9p = targetParent != null &&
+                        ParquetArchiveReader.isPathOn9pMount(targetParent);
+                Path writeTarget = stageWriteFor9p
+                        ? duckSession.operationDirectory().resolve("export.parquet")
+                        : normalizedTarget;
+                String path = sqlLiteral(writeTarget.toString());
                 String copyOptions;
                 if (projectedEvents) {
                     copyOptions = "FORMAT PARQUET, PARQUET_VERSION V2, COMPRESSION ZSTD, COMPRESSION_LEVEL " +
@@ -376,7 +385,9 @@ public final class ArchiveExporter {
                     copy.execute("COPY (SELECT * FROM archive_rows ORDER BY datastream_id, phenomenon_time, result_time, id_value) " +
                             "TO '" + path + "' (" + copyOptions + ")");
                 }
-                copyBounded(stagedParquet, target);
+                if (stageWriteFor9p) {
+                    copyBounded(writeTarget, normalizedTarget);
+                }
             }
         }
         return new ExportStats(count, minId, maxId, schemas);
@@ -394,7 +405,7 @@ public final class ArchiveExporter {
 
     private void verifyParquet(Path parquet, ExportStats expected, String profile) throws Exception {
         try (DuckDbResourcePolicy.Session duckSession = DuckDbResourcePolicy.open(config, "export-verify")) {
-            Path localParquet = stageToLocalDirectory(parquet, duckSession.operationDirectory(), "verify.parquet");
+            Path localParquet = stageIfNeeded(parquet, duckSession.operationDirectory(), "verify.parquet");
             if (TieredArchiveConfig.isProjectedEventProfile(profile)) {
                 Set<String> cols = new HashSet<>();
                 try (java.sql.Statement stmt = duckSession.connection().createStatement();
@@ -536,6 +547,28 @@ public final class ArchiveExporter {
                 Thread.sleep(20L * attempt);
             }
         }
+    }
+
+    /**
+     * Returns {@code source} directly on native local filesystems after
+     * verifying it is a non-symlink regular file, and stages a bounded copy
+     * into {@code operationDirectory} only when {@code source} resides on a
+     * Windows WSL 2 {@code 9p}/{@code drvfs} mount where DuckDB C++
+     * {@code pread} syscalls can trigger kernel order-4 {@code ENOMEM}.
+     */
+    static Path stageIfNeeded(Path source, Path operationDirectory, String fileName) throws Exception {
+        Path normalizedOpDir = operationDirectory.normalize();
+        Path staged = normalizedOpDir.resolve(fileName).normalize();
+        if (!normalizedOpDir.equals(staged.getParent()))
+            throw new IllegalArgumentException("Staged Parquet filename escaped operation directory");
+        Path normalized = source.toAbsolutePath().normalize();
+        BasicFileAttributes attrs = Files.readAttributes(
+                normalized, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (attrs.isSymbolicLink() || !attrs.isRegularFile())
+            throw new IllegalStateException("Archive Parquet object is not a regular file: " + normalized);
+        if (ParquetArchiveReader.isPathOn9pMount(normalized))
+            return stageToLocalDirectory(normalized, operationDirectory, fileName);
+        return normalized;
     }
 
     /**

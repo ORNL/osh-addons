@@ -824,56 +824,86 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
     /** Returns the oldest unarchived eligible row, including late arrivals. */
     public java.util.Optional<Instant> nextArchiveWindowStart(Instant cutoff, String profile) {
         try (java.sql.Connection connection = connectionManager.getConnection()) {
-            List<String> attachedChildren = archiveConfig.isParquetPrimary()
-                    ? ArchiveCatalog.attachedStageChildTables(connection, getDatastoreName(), idScope)
-                    : List.of();
-            if (archiveConfig.isParquetPrimary() && attachedChildren.isEmpty())
-                return java.util.Optional.empty();
             boolean rawEvents = TieredArchiveConfig.PROFILE_RAW_EVENTS.equals(profile);
             boolean rawTelemetry = TieredArchiveConfig.PROFILE_RAW_TELEMETRY.equals(profile);
-            String sql;
             if (archiveConfig.isParquetPrimary()) {
-                String fromClause = ArchiveCatalog.stageChildrenFromClause(
-                        attachedChildren, "id, datastreamid, phenomenontime");
-                if (rawEvents) {
-                    sql = "SELECT min(o.phenomenontime) FROM " + fromClause +
-                            " JOIN " + getDataStreams().getDatastoreName() + " d ON d.id=o.datastreamid " +
-                            "WHERE NOT EXISTS (SELECT 1 FROM oscar_obs_stage_owner owner " +
-                            "WHERE owner.store_key=? AND owner.id_scope=? AND owner.observation_id=o.id) " +
-                            "AND o.phenomenontime < ? " +
-                            "AND COALESCE(d.data->>'outputName', '') = ANY (?)";
-                } else if (rawTelemetry) {
-                    sql = "SELECT min(o.phenomenontime) FROM " + fromClause +
-                            " LEFT JOIN " + getDataStreams().getDatastoreName() + " d ON d.id=o.datastreamid " +
-                            "WHERE NOT EXISTS (SELECT 1 FROM oscar_obs_stage_owner owner " +
-                            "WHERE owner.store_key=? AND owner.id_scope=? AND owner.observation_id=o.id) " +
-                            "AND o.phenomenontime < ? " +
-                            "AND NOT (COALESCE(d.data->>'outputName', '') = ANY (?))";
-                } else {
-                    sql = "SELECT min(o.phenomenontime) FROM " + fromClause +
-                            " WHERE NOT EXISTS (SELECT 1 FROM oscar_obs_stage_owner owner " +
-                            "WHERE owner.store_key=? AND owner.id_scope=? AND owner.observation_id=o.id) " +
-                            "AND o.phenomenontime < ?";
+                List<ArchiveCatalog.AttachedStagePartition> attachedPartitions =
+                        ArchiveCatalog.attachedStagePartitionsOverlapping(
+                                connection, getDatastoreName(), idScope, null, cutoff);
+                if (attachedPartitions.isEmpty())
+                    return java.util.Optional.empty();
+                java.sql.Array eventNamesArray = (rawEvents || rawTelemetry)
+                        ? connection.createArrayOf("text",
+                                TieredArchiveConfig.EVENT_OUTPUT_NAMES.toArray(String[]::new))
+                        : null;
+                try {
+                    Instant oldest = null;
+                    for (ArchiveCatalog.AttachedStagePartition partition : attachedPartitions) {
+                        if (oldest != null && partition.windowStart() != null &&
+                                !partition.windowStart().isBefore(oldest)) {
+                            break;
+                        }
+                        Instant effectiveCutoff = (oldest != null && oldest.isBefore(cutoff))
+                                ? oldest : cutoff;
+                        String fromClause = ArchiveCatalog.stageChildrenFromClause(
+                                List.of(partition.childTable()), "id, datastreamid, phenomenontime");
+                        String sql;
+                        if (rawEvents) {
+                            sql = "SELECT o.phenomenontime FROM " + fromClause +
+                                    " JOIN " + getDataStreams().getDatastoreName() + " d ON d.id=o.datastreamid " +
+                                    "WHERE NOT EXISTS (SELECT 1 FROM oscar_obs_stage_owner owner " +
+                                    "WHERE owner.store_key=? AND owner.id_scope=? AND owner.observation_id=o.id) " +
+                                    "AND o.phenomenontime < ? " +
+                                    "AND COALESCE(d.data->>'outputName', '') = ANY (?) " +
+                                    "ORDER BY o.phenomenontime ASC NULLS FIRST, o.id ASC LIMIT 1";
+                        } else if (rawTelemetry) {
+                            sql = "SELECT o.phenomenontime FROM " + fromClause +
+                                    " LEFT JOIN " + getDataStreams().getDatastoreName() + " d ON d.id=o.datastreamid " +
+                                    "WHERE NOT EXISTS (SELECT 1 FROM oscar_obs_stage_owner owner " +
+                                    "WHERE owner.store_key=? AND owner.id_scope=? AND owner.observation_id=o.id) " +
+                                    "AND o.phenomenontime < ? " +
+                                    "AND NOT (COALESCE(d.data->>'outputName', '') = ANY (?)) " +
+                                    "ORDER BY o.phenomenontime ASC NULLS FIRST, o.id ASC LIMIT 1";
+                        } else {
+                            sql = "SELECT o.phenomenontime FROM " + fromClause +
+                                    " WHERE NOT EXISTS (SELECT 1 FROM oscar_obs_stage_owner owner " +
+                                    "WHERE owner.store_key=? AND owner.id_scope=? AND owner.observation_id=o.id) " +
+                                    "AND o.phenomenontime < ? " +
+                                    "ORDER BY o.phenomenontime ASC NULLS FIRST, o.id ASC LIMIT 1";
+                        }
+                        try (java.sql.PreparedStatement statement = connection.prepareStatement(sql)) {
+                            int parameter = 1;
+                            statement.setString(parameter++, getDatastoreName());
+                            statement.setInt(parameter++, idScope);
+                            UtcJdbcTime.setInstant(statement, parameter++, effectiveCutoff);
+                            if (eventNamesArray != null)
+                                statement.setArray(parameter, eventNamesArray);
+                            try (java.sql.ResultSet result = statement.executeQuery()) {
+                                if (result.next()) {
+                                    Instant candidate = UtcJdbcTime.getInstant(result, 1);
+                                    if (candidate != null && (oldest == null || candidate.isBefore(oldest)))
+                                        oldest = candidate;
+                                }
+                            }
+                        }
+                    }
+                    return java.util.Optional.ofNullable(oldest);
+                } finally {
+                    if (eventNamesArray != null) {
+                        try {
+                            eventNamesArray.free();
+                        } catch (java.sql.SQLException ignored) {
+                        }
+                    }
                 }
-            } else {
-                sql = "SELECT min(o.phenomenontime) FROM " + getDatastoreName() +
-                        " o JOIN " + getDataStreams().getDatastoreName() + " d ON d.id=o.datastreamid " +
-                        "WHERE o.archivegenerationid IS NULL AND o.phenomenontime < ? " +
-                        "AND d.data->>'outputName' = ANY (?)";
             }
+            String sql = "SELECT min(o.phenomenontime) FROM " + getDatastoreName() +
+                    " o JOIN " + getDataStreams().getDatastoreName() + " d ON d.id=o.datastreamid " +
+                    "WHERE o.archivegenerationid IS NULL AND o.phenomenontime < ? " +
+                    "AND d.data->>'outputName' = ANY (?)";
             try (java.sql.PreparedStatement statement = connection.prepareStatement(sql)) {
-                int parameter = 1;
-                if (archiveConfig.isParquetPrimary()) {
-                    statement.setString(parameter++, getDatastoreName());
-                    statement.setInt(parameter++, idScope);
-                }
-                UtcJdbcTime.setInstant(statement, parameter++, cutoff);
-                if (archiveConfig.isParquetPrimary() && (rawEvents || rawTelemetry)) {
-                    statement.setArray(parameter, connection.createArrayOf("text",
-                            TieredArchiveConfig.EVENT_OUTPUT_NAMES.toArray(String[]::new)));
-                } else if (!archiveConfig.isParquetPrimary()) {
-                    statement.setArray(parameter, connection.createArrayOf("text", archiveConfig.outputNames.toArray()));
-                }
+                UtcJdbcTime.setInstant(statement, 1, cutoff);
+                statement.setArray(2, connection.createArrayOf("text", archiveConfig.outputNames.toArray()));
                 try (java.sql.ResultSet result = statement.executeQuery()) {
                     if (!result.next()) return java.util.Optional.empty();
                     Instant value = UtcJdbcTime.getInstant(result, 1);
@@ -910,7 +940,8 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
             throw new IllegalArgumentException("Archive candidate row cap must be positive");
         try (java.sql.Connection connection = connectionManager.getConnection()) {
             List<String> attachedChildren = archiveConfig.isParquetPrimary()
-                    ? ArchiveCatalog.attachedStageChildTables(connection, getDatastoreName(), idScope)
+                    ? ArchiveCatalog.attachedStageChildTablesOverlapping(
+                            connection, getDatastoreName(), idScope, start, end)
                     : List.of();
             if (archiveConfig.isParquetPrimary() && attachedChildren.isEmpty())
                 return new ArchiveCandidateFootprint(0, 0, null);
@@ -924,11 +955,14 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                     " d ON d.id=o.datastreamid WHERE o.archivegenerationid IS NULL " +
                     "AND o.phenomenontime >= ? AND o.phenomenontime < ? " +
                     "AND d.data->>'outputName' = ANY (?) ";
+            String orderBy = archiveConfig.isParquetPrimary()
+                    ? "ORDER BY o.phenomenontime ASC NULLS FIRST, o.id ASC LIMIT ?"
+                    : "ORDER BY o.phenomenontime,o.id LIMIT ?";
             String sql = "SELECT count(*), COALESCE(sum(" +
                     ArchiveExporter.ESTIMATED_FIXED_BYTES_PER_ROW + "::bigint + " +
                     "COALESCE(octet_length(convert_to(candidate.result::text, 'UTF8')), 0)), 0), " +
                     "min(candidate.phenomenontime) FROM (SELECT o.result,o.phenomenontime " +
-                    candidateSource + "ORDER BY o.phenomenontime,o.id LIMIT ?) candidate";
+                    candidateSource + orderBy + ") candidate";
             try (java.sql.PreparedStatement statement = connection.prepareStatement(sql)) {
                 int parameter = 1;
                 if (archiveConfig.isParquetPrimary()) {

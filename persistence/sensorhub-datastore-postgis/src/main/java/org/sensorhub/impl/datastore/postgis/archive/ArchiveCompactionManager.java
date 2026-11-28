@@ -585,13 +585,19 @@ public final class ArchiveCompactionManager {
                                  DuckDbResourcePolicy.open(config, "archive-compaction")) {
                         Path opDir = readSession.operationDirectory();
                         List<Path> stagedFiles = new ArrayList<>(cluster.size());
+                        List<Path> temporaryStagedFiles = new ArrayList<>();
                         try {
                             for (int fIdx = 0; fIdx < cluster.size(); fIdx++) {
                                 ArchiveGeneration src = cluster.get(fIdx);
                                 Path srcFile = realRoot.resolve(src.objectPath().normalize()).normalize();
-                                stagedFiles.add(ArchiveExporter.stageToLocalDirectory(
-                                        srcFile, opDir,
-                                        "src-" + cIdx + "-" + fIdx + "-" + offsetInCluster + "-" + src.id() + ".parquet"));
+                                Path normalizedSrcFile = srcFile.toAbsolutePath().normalize();
+                                Path staged = ArchiveExporter.stageIfNeeded(
+                                        normalizedSrcFile, opDir,
+                                        "src-" + cIdx + "-" + fIdx + "-" + offsetInCluster + "-" + src.id() + ".parquet");
+                                stagedFiles.add(staged);
+                                if (!staged.equals(normalizedSrcFile)) {
+                                    temporaryStagedFiles.add(staged);
+                                }
                             }
                             StringBuilder readSql = new StringBuilder(
                                     "SELECT id_scope, id_value, datastream_scope, datastream_id, " +
@@ -646,7 +652,7 @@ public final class ArchiveCompactionManager {
                                 clusterExhausted = true;
                             }
                         } finally {
-                            for (Path staged : stagedFiles) {
+                            for (Path staged : temporaryStagedFiles) {
                                 Files.deleteIfExists(staged);
                             }
                         }
@@ -940,9 +946,16 @@ public final class ArchiveCompactionManager {
         try (DuckDbResourcePolicy.Session writeSession =
                      DuckDbResourcePolicy.openFileBacked(config, "archive-compaction")) {
             Path opDir = writeSession.operationDirectory();
-            Path tempOut = opDir.resolve("part-" + genId + ".parquet").normalize();
-            if (!tempOut.getParent().equals(opDir.normalize()))
-                throw new IllegalStateException("Compaction temporary Parquet path escaped operation directory");
+            boolean stageWriteFor9p = ParquetArchiveReader.isPathOn9pMount(directory);
+            Path writeTarget;
+            if (stageWriteFor9p) {
+                writeTarget = opDir.resolve("part-" + genId + ".parquet").normalize();
+                if (!writeTarget.getParent().equals(opDir.normalize()))
+                    throw new IllegalStateException("Compaction temporary Parquet path escaped operation directory");
+            } else {
+                Files.deleteIfExists(partialParquet);
+                writeTarget = partialParquet;
+            }
 
             boolean projected = spec.projectedEventColumns();
             String sourceRelation;
@@ -963,14 +976,16 @@ public final class ArchiveCompactionManager {
                 sourceRelation = "compaction_part";
             }
 
-            String copySql = buildV2CopySql(spec, tempOut, sourceRelation);
+            String copySql = buildV2CopySql(spec, writeTarget, sourceRelation);
             try (Statement stmt = writeSession.connection().createStatement()) {
                 stmt.execute(copySql);
             }
 
-            Files.deleteIfExists(partialParquet);
-            ArchiveExporter.copyBounded(tempOut, partialParquet);
-            Files.deleteIfExists(tempOut);
+            if (stageWriteFor9p) {
+                Files.deleteIfExists(partialParquet);
+                ArchiveExporter.copyBounded(writeTarget, partialParquet);
+                Files.deleteIfExists(writeTarget);
+            }
         }
 
         ArchiveExporter.forceFile(partialParquet);
@@ -1131,8 +1146,9 @@ public final class ArchiveCompactionManager {
             try (DuckDbResourcePolicy.Session verifySession =
                          DuckDbResourcePolicy.open(config, "compaction-verify")) {
                 Path opDir = verifySession.operationDirectory();
-                Path localVerify = ArchiveExporter.stageToLocalDirectory(
-                        diskParquet, opDir, "verify-" + i + "-" + gen.id() + ".parquet");
+                Path normalizedDiskParquet = diskParquet.toAbsolutePath().normalize();
+                Path localVerify = ArchiveExporter.stageIfNeeded(
+                        normalizedDiskParquet, opDir, "verify-" + i + "-" + gen.id() + ".parquet");
                 try {
                     if (spec.projectedEventColumns()) {
                         verifyProjectedColumnsPresent(verifySession.connection(), localVerify);
@@ -1171,7 +1187,9 @@ public final class ArchiveCompactionManager {
                     }
                     actualRows = Math.addExact(actualRows, partRows);
                 } finally {
-                    Files.deleteIfExists(localVerify);
+                    if (!localVerify.equals(normalizedDiskParquet)) {
+                        Files.deleteIfExists(localVerify);
+                    }
                 }
             }
         }
@@ -1430,8 +1448,9 @@ public final class ArchiveCompactionManager {
                 ArchiveGeneration gen = targetGens.get(i);
                 if (missingIds.stream().noneMatch(id -> id >= gen.minimumId() && id <= gen.maximumId()))
                     continue;
-                Path staged = ArchiveExporter.stageToLocalDirectory(
-                        root.resolve(gen.objectPath()), opDir, "resolve-" + i + ".parquet");
+                Path targetParquet = root.resolve(gen.objectPath()).toAbsolutePath().normalize();
+                Path staged = ArchiveExporter.stageIfNeeded(
+                        targetParquet, opDir, "resolve-" + i + ".parquet");
                 try (Statement stmt = duckSession.connection().createStatement();
                      ResultSet rs = stmt.executeQuery(
                              "SELECT id_value, datastream_id, foi_id, result_json FROM read_parquet('" +
@@ -1451,7 +1470,9 @@ public final class ArchiveCompactionManager {
                                 JsonCqlEvaluator.computeSummaryMask(json)));
                     }
                 } finally {
-                    Files.deleteIfExists(staged);
+                    if (!staged.equals(targetParquet)) {
+                        Files.deleteIfExists(staged);
+                    }
                 }
             }
         }
