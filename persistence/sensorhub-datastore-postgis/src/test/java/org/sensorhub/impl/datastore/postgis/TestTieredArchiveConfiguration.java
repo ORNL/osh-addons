@@ -81,6 +81,10 @@ public class TestTieredArchiveConfiguration {
                 config.outputNames);
         assertEquals(25, config.outputNames.size());
         assertFalse(config.outputNames.contains("dailyFile"));
+        // Left null until validate() so Gson deserialization of a pre-4.0 26-output
+        // config never injects liveOnlyOutputNames alongside legacy dailyFile on disk.
+        org.junit.Assert.assertNull(config.liveOnlyOutputNames);
+        config.validate();
         assertEquals(List.of("dailyFile"), config.liveOnlyOutputNames);
         assertTrue(config.hasLiveOnlyOutputs());
         assertTrue(config.isLiveOnlyOutput("dailyFile"));
@@ -88,7 +92,6 @@ public class TestTieredArchiveConfiguration {
         assertFalse(config.outputNames.contains("sensorLocation"));
         assertFalse(config.outputNames.contains("adjudicationCodes"));
         assertFalse(config.outputNames.contains("siteInfo"));
-        config.validate();
     }
 
     @Test

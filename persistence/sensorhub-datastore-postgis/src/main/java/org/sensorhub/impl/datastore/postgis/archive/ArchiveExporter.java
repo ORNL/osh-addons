@@ -211,6 +211,12 @@ public final class ArchiveExporter {
             source.setAutoCommit(false);
             source.setReadOnly(true);
             source.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+            // Single-threaded export transaction: raise local work_mem so PostgreSQL
+            // never spills anti-join or sort buffers to temp disk when oscar_obs_stage_owner
+            // holds rows from an earlier profile in the same 30-minute window.
+            try (java.sql.Statement sessionTuning = source.createStatement()) {
+                sessionTuning.execute("SET LOCAL work_mem = '128MB'");
+            }
             try (java.sql.Statement create = duck.createStatement()) {
                 if (projectedEvents) {
                     create.execute("CREATE TABLE archive_rows (id_scope INTEGER, id_value BIGINT, datastream_scope INTEGER, " +

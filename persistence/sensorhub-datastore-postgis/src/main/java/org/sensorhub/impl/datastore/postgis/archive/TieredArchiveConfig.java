@@ -335,7 +335,7 @@ public class TieredArchiveConfig {
 
     @DisplayInfo(label = "Live-Only Output Names",
             desc = "Observation output names published live on the EventBus/MQTT without PostgreSQL or Parquet persistence")
-    public List<String> liveOnlyOutputNames = new ArrayList<>(DEFAULT_LIVE_ONLY_OUTPUT_NAMES);
+    public List<String> liveOnlyOutputNames = null;
 
     public boolean hasLiveOnlyOutputs() {
         return liveOnlyOutputNames != null && !liveOnlyOutputNames.isEmpty();
@@ -456,8 +456,10 @@ public class TieredArchiveConfig {
                 outputNames.equals(PREVIOUS_22_DEFAULT_OUTPUT_NAMES) ||
                 outputNames.equals(PREVIOUS_26_DEFAULT_OUTPUT_NAMES))) {
             outputNames = new ArrayList<>(DEFAULT_OUTPUT_NAMES);
-            if (liveOnlyOutputNames == null)
+            if (liveOnlyOutputNames == null || liveOnlyOutputNames.isEmpty())
                 liveOnlyOutputNames = new ArrayList<>(DEFAULT_LIVE_ONLY_OUTPUT_NAMES);
+        } else if (liveOnlyOutputNames == null && outputNames != null && outputNames.equals(DEFAULT_OUTPUT_NAMES)) {
+            liveOnlyOutputNames = new ArrayList<>(DEFAULT_LIVE_ONLY_OUTPUT_NAMES);
         }
         if (liveOnlyOutputNames != null) {
             if (liveOnlyOutputNames.stream().anyMatch(name -> name == null || name.isBlank()))
