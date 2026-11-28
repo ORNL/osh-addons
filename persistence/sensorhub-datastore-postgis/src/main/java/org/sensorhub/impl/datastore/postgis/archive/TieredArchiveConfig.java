@@ -17,19 +17,21 @@ import java.util.Set;
 /**
  * Configuration for OSCAR's immutable Parquet observation tier.
  *
- * <p>The defaults deliberately copy data without deleting PostgreSQL rows.
- * Hot deletion is a separately controlled rollout step and requires verified
- * query parity plus a rollback grace period.</p>
+ * <p>OSCAR 4.0 uses {@link StorageMode#PARQUET_PRIMARY} exclusively: observations
+ * commit durably to short-lived PostgreSQL staging partitions first, then
+ * completed UTC windows are exported to ZSTD Parquet, parity-verified, and
+ * retired by whole-partition drop.</p>
  */
 public class TieredArchiveConfig {
     /**
      * Controls when an allowlisted immutable observation becomes eligible for
-     * Parquet.  The default retains the established age-based cold-tier
-     * behaviour.  PARQUET_PRIMARY still commits observations to PostgreSQL
-     * first, but treats short-lived LOGGED children as a bounded durable staging tier
-     * and exports completed UTC windows shortly after they close.
+     * Parquet. {@link #PARQUET_PRIMARY} is the sole active mode in OSCAR 4.0;
+     * {@link #HOT_RETENTION} is retained only as a deprecated enum constant so
+     * pre-4.0 JSON configurations deserialize cleanly and fail closed in
+     * {@link #validate()}.
      */
     public enum StorageMode {
+        @Deprecated
         HOT_RETENTION,
         PARQUET_PRIMARY
     }
@@ -47,13 +49,14 @@ public class TieredArchiveConfig {
     public boolean enabled = true;
 
     @DisplayInfo(label = "Observation storage mode",
-            desc = "PARQUET_PRIMARY is an explicit fresh-database mode for allowlisted immutable outputs; " +
-                    "ordinary PostGIS and the default tiered mode are unchanged")
-    public StorageMode storageMode = StorageMode.HOT_RETENTION;
+            desc = "PARQUET_PRIMARY stages allowlisted immutable outputs in short-lived PostgreSQL partitions " +
+                    "for rapid Parquet export; HOT_RETENTION was retired in OSCAR 4.0")
+    public StorageMode storageMode = StorageMode.PARQUET_PRIMARY;
 
     @DisplayInfo(label = "Archive root", desc = "Durable path mounted outside the PostgreSQL volume")
     public String rootDirectory = "/var/lib/oscar/archive";
 
+    @Deprecated
     @Min(1)
     @DisplayInfo(label = "Hot retention (days)")
     public int hotRetentionDays = 30;
@@ -86,6 +89,7 @@ public class TieredArchiveConfig {
             desc = "Bounds whole-partition PostgreSQL reclamation work in one archive cycle")
     public int maximumStagePartitionsPerCycle = 8;
 
+    @Deprecated
     @Min(1)
     @DisplayInfo(label = "Archive interval (minutes)")
     public int intervalMinutes = 60;
@@ -93,16 +97,17 @@ public class TieredArchiveConfig {
     @Min(1)
     @DisplayInfo(label = "Maximum generations per cycle",
             desc = "Bounds catch-up work while allowing an installation with a backlog to archive more than one window per interval")
-    public int maximumGenerationsPerCycle = 24;
+    public int maximumGenerationsPerCycle = 2;
 
     @Min(1)
     @DisplayInfo(label = "Maximum parity verifications per cycle",
             desc = "Independent bound on generations reread from Parquet and PostgreSQL before new exports start")
     public int maximumVerificationsPerCycle = 2;
 
+    @Deprecated
     @Min(1)
     @DisplayInfo(label = "Maximum hot-generation deletions per cycle",
-            desc = "Independent bound on verified generations whose PostgreSQL staging rows may be deleted per cycle")
+            desc = "Deprecated pre-4.0 HOT_RETENTION setting; inert in OSCAR 4.0 PARQUET_PRIMARY")
     public int maximumDeletionsPerCycle = 10;
 
     @Min(1)
@@ -152,17 +157,19 @@ public class TieredArchiveConfig {
             desc = "Private writable parent for per-operation spill directories; do not place it inside the immutable archive tree")
     public String duckDbTemporaryDirectory = "/var/lib/oscar/duckdb-tmp";
 
+    @Deprecated
     @Min(1)
     @DisplayInfo(label = "Delete transaction size")
     public int deleteBatchSize = 5_000;
 
+    @Deprecated
     @Min(1)
     @DisplayInfo(label = "Rollback grace (days)")
     public int rollbackGraceDays = 7;
 
     @DisplayInfo(label = "Retire verified PostgreSQL source",
-            desc = "HOT_RETENTION deletes verified rows; PARQUET_PRIMARY drops a verified staging child")
-    public boolean deleteHotAfterArchive = false;
+            desc = "PARQUET_PRIMARY drops verified staging partitions after parity confirmation")
+    public boolean deleteHotAfterArchive = true;
 
     @DisplayInfo(label = "Require parity receipt (mandatory)",
             desc = "Safety invariant: false is rejected; source retirement always requires successful parity")
@@ -301,7 +308,7 @@ public class TieredArchiveConfig {
             "occupancy", "adjudication", "report", "siteStatistics", "nationalSummary",
             "vehicleOcr");
 
-    private static final List<String> DEFAULT_OUTPUT_NAMES = List.of(
+    private static final List<String> PREVIOUS_26_DEFAULT_OUTPUT_NAMES = List.of(
             "gammaCounts", "gammaThreshold", "neutronCounts", "setupGamma", "setupNeutron",
             "speed", "backgroundReport", "foregroundReport", "status",
             "emlContextual", "emlScanContextual", "emlAnalysis",
@@ -311,8 +318,38 @@ public class TieredArchiveConfig {
             "location", "alarm",
             "KromekDetectorRadiometricsV1Report", "KromekSerialRadiometricStatusReport");
 
+    private static final List<String> DEFAULT_OUTPUT_NAMES = List.of(
+            "gammaCounts", "gammaThreshold", "neutronCounts", "setupGamma", "setupNeutron",
+            "speed", "backgroundReport", "foregroundReport", "status",
+            "emlContextual", "emlScanContextual", "emlAnalysis",
+            "connectionStatus", "occupancyStatus", "tamper",
+            "occupancy", "adjudication", "report", "siteStatistics", "nationalSummary",
+            "vehicleOcr",
+            "location", "alarm",
+            "KromekDetectorRadiometricsV1Report", "KromekSerialRadiometricStatusReport");
+
+    private static final List<String> DEFAULT_LIVE_ONLY_OUTPUT_NAMES = List.of("dailyFile");
+
     @DisplayInfo(label = "Archive output names", desc = "Only high-volume raw/rollup streams are cold-tiered by default")
     public List<String> outputNames = new ArrayList<>(DEFAULT_OUTPUT_NAMES);
+
+    @DisplayInfo(label = "Live-Only Output Names",
+            desc = "Observation output names published live on the EventBus/MQTT without PostgreSQL or Parquet persistence")
+    public List<String> liveOnlyOutputNames = new ArrayList<>(DEFAULT_LIVE_ONLY_OUTPUT_NAMES);
+
+    public boolean hasLiveOnlyOutputs() {
+        return liveOnlyOutputNames != null && !liveOnlyOutputNames.isEmpty();
+    }
+
+    public boolean isLiveOnlyOutput(String outputName) {
+        return outputName != null && liveOnlyOutputNames != null && liveOnlyOutputNames.contains(outputName);
+    }
+
+    public Set<String> liveOnlyOutputNameSet() {
+        return liveOnlyOutputNames == null || liveOnlyOutputNames.isEmpty()
+                ? Set.of()
+                : Set.copyOf(liveOnlyOutputNames);
+    }
 
     /**
      * Returns the actual source-payload budget for one Parquet generation.
@@ -386,14 +423,12 @@ public class TieredArchiveConfig {
     public Instant archiveCutoff(Instant now) {
         if (now == null)
             throw new IllegalArgumentException("Archive clock value is required");
-        if (isParquetPrimary())
-            return utcWindowStart(
-                    now.minus(parquetPrimaryArchiveDelayMinutes, ChronoUnit.MINUTES),
-                    immutableStageWindowMinutes);
-        // Preserve the established HOT_RETENTION behaviour exactly. Existing
-        // deployments continue to archive whole UTC hours after the day-based
-        // retention period, irrespective of the immutable staging setting.
-        return now.minus(hotRetentionDays, ChronoUnit.DAYS).truncatedTo(ChronoUnit.HOURS);
+        if (storageMode == StorageMode.HOT_RETENTION)
+            throw new IllegalArgumentException(
+                    "HOT_RETENTION storageMode was retired in OSCAR 4.0; configure PARQUET_PRIMARY instead");
+        return utcWindowStart(
+                now.minus(parquetPrimaryArchiveDelayMinutes, ChronoUnit.MINUTES),
+                immutableStageWindowMinutes);
     }
 
     /** Floors an instant to a stable UTC-aligned window boundary. */
@@ -412,9 +447,38 @@ public class TieredArchiveConfig {
     public void validate() {
         if (storageMode == null)
             throw new IllegalArgumentException("storageMode is required");
-        if (isParquetPrimary() && !enabled)
-            throw new IllegalArgumentException("PARQUET_PRIMARY requires the cold archive to be enabled");
-        if (isParquetPrimary() && !deleteHotAfterArchive)
+        if (storageMode == StorageMode.HOT_RETENTION)
+            throw new IllegalArgumentException(
+                    "HOT_RETENTION storageMode was retired in OSCAR 4.0; configure PARQUET_PRIMARY instead");
+        if (outputNames != null && (outputNames.equals(LEGACY_DEFAULT_OUTPUT_NAMES) ||
+                outputNames.equals(PREVIOUS_DEFAULT_OUTPUT_NAMES) ||
+                outputNames.equals(PREVIOUS_21_DEFAULT_OUTPUT_NAMES) ||
+                outputNames.equals(PREVIOUS_22_DEFAULT_OUTPUT_NAMES) ||
+                outputNames.equals(PREVIOUS_26_DEFAULT_OUTPUT_NAMES))) {
+            outputNames = new ArrayList<>(DEFAULT_OUTPUT_NAMES);
+            if (liveOnlyOutputNames == null)
+                liveOnlyOutputNames = new ArrayList<>(DEFAULT_LIVE_ONLY_OUTPUT_NAMES);
+        }
+        if (liveOnlyOutputNames != null) {
+            if (liveOnlyOutputNames.stream().anyMatch(name -> name == null || name.isBlank()))
+                throw new IllegalArgumentException("Live-only output names must be non-blank");
+            if (new HashSet<>(liveOnlyOutputNames).size() != liveOnlyOutputNames.size())
+                throw new IllegalArgumentException("Live-only output names must be unique");
+            if (outputNames != null) {
+                Set<String> persisted = new HashSet<>(outputNames);
+                for (String liveOnly : liveOnlyOutputNames) {
+                    if (persisted.contains(liveOnly))
+                        throw new IllegalArgumentException(
+                                "Output name '" + liveOnly + "' cannot appear in both outputNames and liveOnlyOutputNames");
+                }
+            }
+        }
+        if (!requireParityReceipt)
+            throw new IllegalArgumentException(
+                    "requireParityReceipt is a mandatory safety invariant and cannot be disabled");
+        if (!enabled)
+            return;
+        if (!deleteHotAfterArchive)
             throw new IllegalArgumentException(
                     "PARQUET_PRIMARY requires deleteHotAfterArchive so PostgreSQL remains a bounded staging tier");
         if (parquetPrimaryArchiveDelayMinutes < 1)
@@ -429,7 +493,7 @@ public class TieredArchiveConfig {
                     "maximumFuturePhenomenonSkewMinutes must be between 0 and 15");
         if (parquetPrimaryIntervalMinutes < 1)
             throw new IllegalArgumentException("parquetPrimaryIntervalMinutes must be positive");
-        if (isParquetPrimary() && immutableStageWindowMinutes +
+        if (immutableStageWindowMinutes +
                 parquetPrimaryArchiveDelayMinutes + parquetPrimaryIntervalMinutes +
                 maximumFuturePhenomenonSkewMinutes > 60)
             throw new IllegalArgumentException(
@@ -441,26 +505,16 @@ public class TieredArchiveConfig {
             throw new IllegalArgumentException("maximumGenerationsPerCycle must be positive");
         if (maximumVerificationsPerCycle < 1)
             throw new IllegalArgumentException("maximumVerificationsPerCycle must be positive");
-        if (maximumDeletionsPerCycle < 1)
-            throw new IllegalArgumentException("maximumDeletionsPerCycle must be positive");
-        if (isParquetPrimary() && maximumVerificationsPerCycle < maximumGenerationsPerCycle)
+        if (maximumVerificationsPerCycle < maximumGenerationsPerCycle)
             throw new IllegalArgumentException(
                     "PARQUET_PRIMARY requires maximumVerificationsPerCycle to be at least " +
                             "maximumGenerationsPerCycle so parity backlog cannot grow by configuration");
-        if (outputNames != null && (outputNames.equals(LEGACY_DEFAULT_OUTPUT_NAMES) ||
-                outputNames.equals(PREVIOUS_DEFAULT_OUTPUT_NAMES) ||
-                outputNames.equals(PREVIOUS_21_DEFAULT_OUTPUT_NAMES) ||
-                outputNames.equals(PREVIOUS_22_DEFAULT_OUTPUT_NAMES)))
-            outputNames = new ArrayList<>(DEFAULT_OUTPUT_NAMES);
-        if (isParquetPrimary() && (outputNames == null || outputNames.isEmpty()))
+        if (outputNames == null || outputNames.isEmpty())
             throw new IllegalArgumentException("At least one immutable archive output name is required");
-        if (isParquetPrimary() && outputNames.stream().anyMatch(name -> name == null || name.isBlank()))
+        if (outputNames.stream().anyMatch(name -> name == null || name.isBlank()))
             throw new IllegalArgumentException("Archive output names must be non-blank");
-        if (isParquetPrimary() && new HashSet<>(outputNames).size() != outputNames.size())
+        if (new HashSet<>(outputNames).size() != outputNames.size())
             throw new IllegalArgumentException("Archive output names must be unique");
-        if (!requireParityReceipt)
-            throw new IllegalArgumentException(
-                    "requireParityReceipt is a mandatory safety invariant and cannot be disabled");
         if (compactionUnlinkGraceMinutes < 0)
             throw new IllegalArgumentException("compactionUnlinkGraceMinutes must not be negative");
         if (telemetryPressureTriggerUsagePercent < 1 || telemetryPressureTriggerUsagePercent > 99)

@@ -35,15 +35,15 @@ import static org.junit.Assert.assertTrue;
 
 public class TestTieredArchiveConfiguration {
     @Test
-    public void hotDeletionIsFailSafeByDefault() {
+    public void parquetPrimaryIsDefaultWithLiveOnlyDailyFile() {
         TieredArchiveConfig config = new TieredArchiveConfig();
         assertTrue(config.enabled);
-        assertEquals(StorageMode.HOT_RETENTION, config.storageMode);
-        assertFalse(config.isParquetPrimary());
+        assertEquals(StorageMode.PARQUET_PRIMARY, config.storageMode);
+        assertTrue(config.isParquetPrimary());
+        assertEquals(2, config.maximumGenerationsPerCycle);
         assertEquals(2, config.maximumVerificationsPerCycle);
-        assertFalse(config.deleteHotAfterArchive);
+        assertTrue(config.deleteHotAfterArchive);
         assertTrue(config.requireParityReceipt);
-        assertTrue(config.maximumGenerationsPerCycle > 1);
         assertTrue(config.maximumCycleMinutes > 0);
         assertEquals(30, config.immutableStageWindowMinutes);
         assertEquals(5, config.maximumFuturePhenomenonSkewMinutes);
@@ -73,52 +73,75 @@ public class TestTieredArchiveConfiguration {
                 "gammaCounts", "gammaThreshold", "neutronCounts", "setupGamma", "setupNeutron",
                 "speed", "backgroundReport", "foregroundReport", "status",
                 "emlContextual", "emlScanContextual", "emlAnalysis",
-                "dailyFile", "connectionStatus", "occupancyStatus", "tamper",
+                "connectionStatus", "occupancyStatus", "tamper",
                 "occupancy", "adjudication", "report", "siteStatistics", "nationalSummary",
                 "vehicleOcr",
                 "location", "alarm",
                 "KromekDetectorRadiometricsV1Report", "KromekSerialRadiometricStatusReport"),
                 config.outputNames);
-        assertEquals(26, config.outputNames.size());
+        assertEquals(25, config.outputNames.size());
+        assertFalse(config.outputNames.contains("dailyFile"));
+        assertEquals(List.of("dailyFile"), config.liveOnlyOutputNames);
+        assertTrue(config.hasLiveOnlyOutputs());
+        assertTrue(config.isLiveOnlyOutput("dailyFile"));
+        assertFalse(config.isLiveOnlyOutput("gammaCounts"));
         assertFalse(config.outputNames.contains("sensorLocation"));
         assertFalse(config.outputNames.contains("adjudicationCodes"));
         assertFalse(config.outputNames.contains("siteInfo"));
+        config.validate();
     }
 
     @Test
-    public void persistedTwentyOneOutputListUpgradesToTwentySixDefaultOnValidate() {
-        TieredArchiveConfig config = new TieredArchiveConfig();
-        config.outputNames = new ArrayList<>(List.of(
+    public void persistedLegacyDefaultOutputListsUpgradeToTwentyFiveDefaultWithLiveOnlyDailyFile() {
+        TieredArchiveConfig from21 = new TieredArchiveConfig();
+        from21.outputNames = new ArrayList<>(List.of(
                 "gammaCounts", "gammaThreshold", "neutronCounts", "setupGamma", "setupNeutron",
                 "speed", "backgroundReport", "foregroundReport", "status",
                 "emlContextual", "emlScanContextual", "emlAnalysis",
                 "dailyFile", "connectionStatus", "occupancyStatus", "tamper",
                 "occupancy", "adjudication", "report", "siteStatistics", "nationalSummary"));
-        config.validate();
-        assertEquals(26, config.outputNames.size());
-        assertTrue(config.outputNames.contains("vehicleOcr"));
-        assertTrue(config.outputNames.contains("location"));
-        assertTrue(config.outputNames.contains("alarm"));
-        assertTrue(config.outputNames.contains("KromekDetectorRadiometricsV1Report"));
-        assertTrue(config.outputNames.contains("KromekSerialRadiometricStatusReport"));
-    }
+        from21.validate();
+        assertEquals(25, from21.outputNames.size());
+        assertFalse(from21.outputNames.contains("dailyFile"));
+        assertEquals(List.of("dailyFile"), from21.liveOnlyOutputNames);
+        assertTrue(from21.outputNames.contains("vehicleOcr"));
+        assertTrue(from21.outputNames.contains("location"));
+        assertTrue(from21.outputNames.contains("alarm"));
+        assertTrue(from21.outputNames.contains("KromekDetectorRadiometricsV1Report"));
+        assertTrue(from21.outputNames.contains("KromekSerialRadiometricStatusReport"));
 
-    @Test
-    public void persistedTwentyTwoOutputListUpgradesToTwentySixDefaultOnValidate() {
-        TieredArchiveConfig config = new TieredArchiveConfig();
-        config.outputNames = new ArrayList<>(List.of(
+        TieredArchiveConfig from22 = new TieredArchiveConfig();
+        from22.outputNames = new ArrayList<>(List.of(
                 "gammaCounts", "gammaThreshold", "neutronCounts", "setupGamma", "setupNeutron",
                 "speed", "backgroundReport", "foregroundReport", "status",
                 "emlContextual", "emlScanContextual", "emlAnalysis",
                 "dailyFile", "connectionStatus", "occupancyStatus", "tamper",
                 "occupancy", "adjudication", "report", "siteStatistics", "nationalSummary",
                 "vehicleOcr"));
-        config.validate();
-        assertEquals(26, config.outputNames.size());
+        from22.validate();
+        assertEquals(25, from22.outputNames.size());
+        assertFalse(from22.outputNames.contains("dailyFile"));
         assertEquals(List.of(
                 "location", "alarm",
                 "KromekDetectorRadiometricsV1Report", "KromekSerialRadiometricStatusReport"),
-                config.outputNames.subList(22, 26));
+                from22.outputNames.subList(21, 25));
+
+        // Pre-4.0 26-item default config JSON (where liveOnlyOutputNames is absent/null) upgrades cleanly.
+        TieredArchiveConfig from26 = new TieredArchiveConfig();
+        from26.outputNames = new ArrayList<>(List.of(
+                "gammaCounts", "gammaThreshold", "neutronCounts", "setupGamma", "setupNeutron",
+                "speed", "backgroundReport", "foregroundReport", "status",
+                "emlContextual", "emlScanContextual", "emlAnalysis",
+                "dailyFile", "connectionStatus", "occupancyStatus", "tamper",
+                "occupancy", "adjudication", "report", "siteStatistics", "nationalSummary",
+                "vehicleOcr",
+                "location", "alarm",
+                "KromekDetectorRadiometricsV1Report", "KromekSerialRadiometricStatusReport"));
+        from26.liveOnlyOutputNames = null;
+        from26.validate();
+        assertEquals(25, from26.outputNames.size());
+        assertFalse(from26.outputNames.contains("dailyFile"));
+        assertEquals(List.of("dailyFile"), from26.liveOnlyOutputNames);
 
         // Custom operator-curated allowlists must never be overwritten on validate().
         TieredArchiveConfig custom = new TieredArchiveConfig();
@@ -142,7 +165,7 @@ public class TestTieredArchiveConfiguration {
                 "occupancy", "adjudication", "report", "siteStatistics", "nationalSummary",
                 "vehicleOcr"));
         config.validate();
-        assertEquals(26, config.outputNames.size());
+        assertEquals(25, config.outputNames.size());
 
         List<String> executedSql = new ArrayList<>();
         AtomicReference<List<String>> upgradedAllowlist = new AtomicReference<>();
@@ -258,7 +281,8 @@ public class TestTieredArchiveConfiguration {
                 () -> mockConnection, catalog, config, "obs", "obs_datastreams", 4);
         stageManager.initialize();
 
-        assertEquals(26, upgradedAllowlist.get().size());
+        assertEquals(25, upgradedAllowlist.get().size());
+        assertFalse(upgradedAllowlist.get().contains("dailyFile"));
         assertTrue(upgradedAllowlist.get().containsAll(List.of(
                 "location", "alarm",
                 "KromekDetectorRadiometricsV1Report", "KromekSerialRadiometricStatusReport")));
@@ -280,15 +304,37 @@ public class TestTieredArchiveConfiguration {
     }
 
     @Test
-    public void parquetPrimaryIsExplicitAndRequiresVerifiedStageRetirement() {
-        TieredArchiveConfig config = new TieredArchiveConfig();
-        config.storageMode = StorageMode.PARQUET_PRIMARY;
+    public void hotRetentionIsRetiredAndParquetPrimaryRequiresVerifiedStageRetirement() {
+        TieredArchiveConfig retired = new TieredArchiveConfig();
+        retired.storageMode = StorageMode.HOT_RETENTION;
+        IllegalArgumentException retiredEnabled = assertThrows(
+                IllegalArgumentException.class, retired::validate);
+        assertTrue(retiredEnabled.getMessage().contains(
+                "HOT_RETENTION storageMode was retired in OSCAR 4.0; configure PARQUET_PRIMARY instead"));
 
+        retired.enabled = false;
+        IllegalArgumentException retiredDisabled = assertThrows(
+                IllegalArgumentException.class, retired::validate);
+        assertTrue(retiredDisabled.getMessage().contains(
+                "HOT_RETENTION storageMode was retired in OSCAR 4.0; configure PARQUET_PRIMARY instead"));
+
+        TieredArchiveConfig nullMode = new TieredArchiveConfig();
+        nullMode.storageMode = null;
+        assertThrows(IllegalArgumentException.class, nullMode::validate);
+
+        TieredArchiveConfig config = new TieredArchiveConfig();
+        config.deleteHotAfterArchive = false;
         IllegalArgumentException retained = assertThrows(
                 IllegalArgumentException.class, config::validate);
         assertTrue(retained.getMessage().contains("deleteHotAfterArchive"));
 
+        // Training Sandbox ephemeral mode: PARQUET_PRIMARY + enabled=false validates cleanly.
+        config.enabled = false;
+        config.validate();
+
+        config.enabled = true;
         config.deleteHotAfterArchive = true;
+        config.maximumGenerationsPerCycle = 4;
         IllegalArgumentException verificationBacklog = assertThrows(
                 IllegalArgumentException.class, config::validate);
         assertTrue(verificationBacklog.getMessage().contains("maximumVerificationsPerCycle"));
@@ -298,12 +344,6 @@ public class TestTieredArchiveConfiguration {
         assertTrue(config.isParquetPrimary());
         assertEquals(config.maximumGenerationsPerCycle, config.maximumVerificationsPerCycle);
 
-        config.enabled = false;
-        IllegalArgumentException disabled = assertThrows(
-                IllegalArgumentException.class, config::validate);
-        assertTrue(disabled.getMessage().contains("requires the cold archive"));
-
-        config.enabled = true;
         config.outputNames = java.util.List.of("gammaCounts", "gammaCounts");
         IllegalArgumentException duplicate = assertThrows(
                 IllegalArgumentException.class, config::validate);
@@ -311,17 +351,51 @@ public class TestTieredArchiveConfiguration {
     }
 
     @Test
-    public void parquetPrimaryArchivesOnlyCompletedUtcStageWindows() {
+    public void liveOnlyOutputNamesValidationRejectsBlanksDuplicatesAndOverlap() {
         TieredArchiveConfig config = new TieredArchiveConfig();
-        config.hotRetentionDays = 2;
-        config.immutableStageWindowMinutes = 15;
-        // HOT_RETENTION keeps its historical whole-hour cutoff and does not
-        // inherit the Parquet-primary staging window.
-        assertEquals(Instant.parse("2026-01-01T13:00:00Z"),
-                config.archiveCutoff(Instant.parse("2026-01-03T13:47:00Z")));
+        config.validate();
 
-        config.storageMode = StorageMode.PARQUET_PRIMARY;
-        config.deleteHotAfterArchive = true;
+        // Blank entry fails both when enabled=true and enabled=false.
+        config.liveOnlyOutputNames = List.of("   ");
+        assertThrows(IllegalArgumentException.class, config::validate);
+        config.enabled = false;
+        assertThrows(IllegalArgumentException.class, config::validate);
+
+        // Null element fails.
+        config.enabled = true;
+        config.liveOnlyOutputNames = Arrays.asList("dailyFile", null);
+        assertThrows(IllegalArgumentException.class, config::validate);
+
+        // Duplicate entry fails.
+        config.liveOnlyOutputNames = List.of("dailyFile", "dailyFile");
+        IllegalArgumentException duplicate = assertThrows(IllegalArgumentException.class, config::validate);
+        assertTrue(duplicate.getMessage().contains("unique"));
+
+        // Overlap with persisted outputNames fails both when enabled=true and enabled=false.
+        config.liveOnlyOutputNames = List.of("gammaCounts");
+        IllegalArgumentException overlap = assertThrows(IllegalArgumentException.class, config::validate);
+        assertTrue(overlap.getMessage().contains("cannot appear in both outputNames and liveOnlyOutputNames"));
+        config.enabled = false;
+        assertThrows(IllegalArgumentException.class, config::validate);
+
+        // Explicit opt-in persistence for dailyFile succeeds when liveOnlyOutputNames is empty.
+        config.enabled = true;
+        config.outputNames = new ArrayList<>(List.of("gammaCounts", "dailyFile"));
+        config.liveOnlyOutputNames = new ArrayList<>();
+        config.validate();
+        assertFalse(config.hasLiveOnlyOutputs());
+        assertFalse(config.isLiveOnlyOutput("dailyFile"));
+    }
+
+    @Test
+    public void parquetPrimaryArchivesOnlyCompletedUtcStageWindows() {
+        TieredArchiveConfig retired = new TieredArchiveConfig();
+        retired.storageMode = StorageMode.HOT_RETENTION;
+        IllegalArgumentException retiredCutoff = assertThrows(IllegalArgumentException.class, () ->
+                retired.archiveCutoff(Instant.parse("2026-01-03T13:47:00Z")));
+        assertTrue(retiredCutoff.getMessage().contains("HOT_RETENTION storageMode was retired in OSCAR 4.0"));
+
+        TieredArchiveConfig config = new TieredArchiveConfig();
         config.parquetPrimaryArchiveDelayMinutes = 5;
         config.immutableStageWindowMinutes = 30;
 
@@ -344,8 +418,9 @@ public class TestTieredArchiveConfiguration {
         config.maximumVerificationsPerCycle = 0;
         assertThrows(IllegalArgumentException.class, config::validate);
         config.maximumVerificationsPerCycle = 1;
+        // Deprecated HOT_RETENTION row-deletion budget is inert in OSCAR 4.0.
         config.maximumDeletionsPerCycle = 0;
-        assertThrows(IllegalArgumentException.class, config::validate);
+        config.validate();
     }
 
     @Test
@@ -357,8 +432,13 @@ public class TestTieredArchiveConfiguration {
         assertThrows(IllegalArgumentException.class, config::validate);
         config.immutableStageWindowMinutes = 61;
         assertThrows(IllegalArgumentException.class, config::validate);
+        // 60-minute window plus positive delay and worker interval always exceeds 60-minute residence cap.
         config.immutableStageWindowMinutes = 60;
+        assertThrows(IllegalArgumentException.class, config::validate);
+        // 48-minute window divides 1440 evenly and fits 48 + 5 + 1 + 5 = 59 <= 60.
+        config.immutableStageWindowMinutes = 48;
         config.validate();
+        config.immutableStageWindowMinutes = 30;
         config.parquetPrimaryIntervalMinutes = 0;
         assertThrows(IllegalArgumentException.class, config::validate);
         config.parquetPrimaryIntervalMinutes = 1;

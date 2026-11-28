@@ -9,20 +9,16 @@ import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.sql.Statement;
 import java.time.Instant;
-import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 
 /**
- * Verifies PostgreSQL/Parquet parity. HOT_RETENTION also performs bounded
- * exact-ID deletion after grace; PARQUET_PRIMARY retires verified children in
+ * Verifies PostgreSQL/Parquet parity for {@code PARQUET_PRIMARY} archive
+ * generations before whole-partition retirement in
  * {@link ImmutableObservationStageManager}.
  */
 public final class ArchiveLifecycleManager {
@@ -44,22 +40,10 @@ public final class ArchiveLifecycleManager {
     }
 
     public void maintain() {
-        int verifyLimit = config.isParquetPrimary()
-                ? Math.max(16, Math.max(config.maximumVerificationsPerCycle, config.maximumStagePartitionsPerCycle))
-                : config.maximumVerificationsPerCycle;
+        int verifyLimit = Math.max(16,
+                Math.max(config.maximumVerificationsPerCycle, config.maximumStagePartitionsPerCycle));
         for (ArchiveGeneration generation : catalog.unverifiedGenerations(verifyLimit))
             verifyHotColdParity(generation);
-
-        // PARQUET_PRIMARY uses verified whole-partition retirement. Row-wise
-        // DELETE would recreate the table/index bloat this mode is designed to
-        // eliminate and could partially empty a partition before a later
-        // generation in the same window has passed parity.
-        if (!config.deleteHotAfterArchive || config.isParquetPrimary())
-            return;
-        Instant graceCutoff = Instant.now().minus(config.rollbackGraceDays, ChronoUnit.DAYS);
-        for (ArchiveGeneration generation : catalog.readyForHotDeletion(
-                graceCutoff, config.maximumDeletionsPerCycle))
-            deleteVerifiedHotRows(generation);
     }
 
     public boolean verifyHotColdParity(ArchiveGeneration generation) {
@@ -74,12 +58,10 @@ public final class ArchiveLifecycleManager {
                 Path localParquet = ArchiveExporter.stageIfNeeded(
                         parquet, duckSession.operationDirectory(), "parity-verify.parquet");
                 try (Connection pgConnection = postgres.open()) {
-                    List<String> attachedChildren = config.isParquetPrimary()
-                            ? ArchiveCatalog.attachedStageChildTablesOverlapping(
-                                    pgConnection, catalog.storeKey(), catalog.idScope(),
-                                    generation.start(), generation.end())
-                            : List.of();
-                    String fromClause = (config.isParquetPrimary() && !attachedChildren.isEmpty())
+                    List<String> attachedChildren = ArchiveCatalog.attachedStageChildTablesOverlapping(
+                            pgConnection, catalog.storeKey(), catalog.idScope(),
+                            generation.start(), generation.end());
+                    String fromClause = !attachedChildren.isEmpty()
                             ? ArchiveCatalog.stageChildrenFromClause(
                                     attachedChildren, "id, datastreamid, foiid, phenomenontime, resulttime, result")
                             : observationTable + " o";
@@ -144,127 +126,6 @@ public final class ArchiveLifecycleManager {
             if (hot == null)
                 throw new IllegalStateException("Hot row missing before parity receipt: " + archived.id());
             update(hotDigest, hot, fieldLengthBuffer);
-        }
-    }
-
-    public long deleteVerifiedHotRows(ArchiveGeneration generation) {
-        if (!generation.parityVerified())
-            throw new IllegalStateException("Hot deletion requires a successful parity receipt");
-        Path parquet;
-        try {
-            parquet = verifiedArchiveObject(generation.objectPath(), generation.sha256());
-        } catch (Exception e) {
-            catalog.recordVerification(generation.id(), "HOT_DELETE", false,
-                    generation.rowCount(), 0, String.valueOf(e.getMessage()));
-            throw new IllegalStateException("Cannot reverify archive object before hot deletion", e);
-        }
-        long deleted = 0;
-        long deferredHolds = 0;
-        try (DuckDbResourcePolicy.Session duckSession = DuckDbResourcePolicy.open(config, "hot-delete")) {
-            Path localParquet = ArchiveExporter.stageIfNeeded(
-                    parquet, duckSession.operationDirectory(), "hot-delete.parquet");
-            try (PreparedStatement archived = duckSession.connection().prepareStatement(
-                    "SELECT id_value FROM read_parquet('" + sqlLiteral(localParquet.toString()) + "') ORDER BY id_value");
-                 ResultSet rows = archived.executeQuery()) {
-                List<Long> batch = new ArrayList<>(config.deleteBatchSize);
-                while (rows.next()) {
-                    batch.add(rows.getLong(1));
-                    if (batch.size() == config.deleteBatchSize) {
-                        DeletionBatchResult result = deleteBatch(generation.id(), batch);
-                        deleted += result.deleted();
-                        deferredHolds += result.held();
-                        batch.clear();
-                    }
-                }
-                if (!batch.isEmpty()) {
-                    DeletionBatchResult result = deleteBatch(generation.id(), batch);
-                    deleted += result.deleted();
-                    deferredHolds += result.held();
-                }
-            }
-        } catch (Exception e) {
-            catalog.recordVerification(generation.id(), "HOT_DELETE", false,
-                    generation.rowCount(), deleted, String.valueOf(e.getMessage()));
-            throw new IllegalStateException("Cannot delete verified hot rows for " + generation.id(), e);
-        }
-        if (deferredHolds > 0) {
-            catalog.recordVerification(generation.id(), "HOT_DELETE_DEFERRED_HOLD", true,
-                    generation.rowCount(), deleted, deferredHolds + " exact IDs remain under active observation holds");
-            return deleted;
-        }
-        catalog.recordVerification(generation.id(), "HOT_DELETE", true,
-                generation.rowCount(), deleted, "All exact generation IDs are absent from the hot table");
-        catalog.markSealed(generation.id());
-        return deleted;
-    }
-
-    private DeletionBatchResult deleteBatch(java.util.UUID generationId, List<Long> ids) throws Exception {
-        try (Connection connection = postgres.open()) {
-            boolean oldAutoCommit = connection.getAutoCommit();
-            connection.setAutoCommit(false);
-            try {
-                // Participate in the same archive mutation protocol as direct
-                // and filtered writes.  This prevents a physical hot-row
-                // delete from racing a logical overlay/tombstone transition.
-                catalog.lockForMutation(connection, ids);
-                // Serialize hold creation/release with each small deletion
-                // batch. Without this lock, a hold could commit after the
-                // hold lookup but immediately before DELETE.
-                try (Statement lock = connection.createStatement()) {
-                    lock.execute("LOCK TABLE oscar_retention_hold IN SHARE MODE");
-                }
-                try (PreparedStatement generationHold = connection.prepareStatement(
-                        "SELECT 1 FROM oscar_retention_hold WHERE store_key=? AND id_scope=? " +
-                                "AND released_at IS NULL AND subject_type='ARCHIVE_GENERATION' AND subject_id=?")) {
-                    generationHold.setString(1, catalog.storeKey());
-                    generationHold.setInt(2, catalog.idScope());
-                    generationHold.setString(3, generationId.toString());
-                    try (ResultSet result = generationHold.executeQuery()) {
-                        if (result.next()) {
-                            connection.commit();
-                            connection.setAutoCommit(oldAutoCommit);
-                            return new DeletionBatchResult(0, ids.size());
-                        }
-                    }
-                }
-                Set<Long> held = new HashSet<>();
-                try (PreparedStatement holds = connection.prepareStatement(
-                        "SELECT subject_id::bigint FROM oscar_retention_hold WHERE store_key=? AND id_scope=? " +
-                                "AND released_at IS NULL AND subject_type='OBSERVATION' AND subject_id = ANY (?)")) {
-                    holds.setString(1, catalog.storeKey());
-                    holds.setInt(2, catalog.idScope());
-                    holds.setArray(3, connection.createArrayOf("text", ids.stream().map(String::valueOf).toArray()));
-                    try (ResultSet result = holds.executeQuery()) {
-                        while (result.next()) held.add(result.getLong(1));
-                    }
-                }
-                List<Long> deletable = withoutHeld(ids, held);
-                long deleted = 0;
-                if (!deletable.isEmpty()) {
-                    try (PreparedStatement delete = connection.prepareStatement(
-                            "DELETE FROM " + observationTable + " WHERE id = ANY (?) AND archivegenerationid=?")) {
-                        delete.setArray(1, connection.createArrayOf("bigint", deletable.toArray()));
-                        delete.setObject(2, generationId);
-                        deleted = delete.executeUpdate();
-                    }
-                    try (PreparedStatement verify = connection.prepareStatement(
-                            "SELECT count(*) FROM " + observationTable + " WHERE id = ANY (?) AND archivegenerationid=?")) {
-                        verify.setArray(1, connection.createArrayOf("bigint", deletable.toArray()));
-                        verify.setObject(2, generationId);
-                        try (ResultSet result = verify.executeQuery()) {
-                            if (!result.next() || result.getLong(1) != 0)
-                                throw new IllegalStateException("One or more exact IDs remained after hot deletion");
-                        }
-                    }
-                }
-                connection.commit();
-                connection.setAutoCommit(oldAutoCommit);
-                return new DeletionBatchResult(deleted, held.size());
-            } catch (Exception e) {
-                connection.rollback();
-                connection.setAutoCommit(oldAutoCommit);
-                throw e;
-            }
         }
     }
 
@@ -365,11 +226,6 @@ public final class ArchiveLifecycleManager {
         return value.replace("'", "''");
     }
 
-    static List<Long> withoutHeld(List<Long> ids, Set<Long> held) {
-        return ids.stream().filter(id -> !held.contains(id)).toList();
-    }
-
     private record RowFingerprint(long id, long dataStreamId, Long foiId, Instant phenomenonTime,
                                   Instant resultTime, String resultJson) {}
-    private record DeletionBatchResult(long deleted, long held) {}
 }

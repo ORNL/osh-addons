@@ -1108,9 +1108,7 @@ public final class ArchiveCatalog {
     }
 
     private int staleExportingTimeoutMinutes() {
-        return resourceConfig.isParquetPrimary()
-                ? Math.max(20, resourceConfig.maximumCycleMinutes * 2)
-                : 120;
+        return Math.max(20, resourceConfig.maximumCycleMinutes * 2);
     }
 
     /**
@@ -1276,19 +1274,15 @@ public final class ArchiveCatalog {
                 connection.setAutoCommit(false);
                 try {
                     String observations = safeIdentifier(observationTable);
-                    String dataStreams = safeIdentifier(dataStreamTable);
+                    safeIdentifier(dataStreamTable);
                     // Acquire the exclusive store lock only for the activation
                     // transaction's critical section so ordinary ingestion is
                     // not blocked by Parquet decoding.  Exact SHA-256 row
                     // predicates below still reject every mutation that
                     // committed before this lock was granted.
                     lockForActivation(connection);
-                    int marked = resourceConfig.isParquetPrimary()
-                            ? markParquetPrimaryStageOwners(
-                                    connection, observations, generation, staged.activationRows())
-                            : markHotRetentionArchiveOwners(
-                                    connection, observations, dataStreams, outputNames, generation,
-                                    staged.activationRows());
+                    int marked = markParquetPrimaryStageOwners(
+                            connection, observations, generation, staged.activationRows());
                     if (marked != generation.rowCount())
                         throw new IllegalStateException("Archive snapshot changed before activation: expected " +
                                 generation.rowCount() + " exact rows but marked " + marked);
@@ -1367,10 +1361,8 @@ public final class ArchiveCatalog {
                 } finally {
                     connection.setAutoCommit(oldAutoCommit);
                 }
-                if (resourceConfig.isParquetPrimary()) {
-                    try (Statement analyze = connection.createStatement()) {
-                        analyze.execute("ANALYZE oscar_obs_stage_owner");
-                    }
+                try (Statement analyze = connection.createStatement()) {
+                    analyze.execute("ANALYZE oscar_obs_stage_owner");
                 }
             }
         } catch (Exception e) {
@@ -1484,52 +1476,6 @@ public final class ArchiveCatalog {
             }
         }
         return marked;
-    }
-
-    /**
-     * Marks exported rows for legacy {@code HOT_RETENTION} stores using the
-     * exact same zero-temp-table {@code UNNEST} + SHA-256 verification engine
-     * used by {@code PARQUET_PRIMARY}.
-     */
-    private int markHotRetentionArchiveOwners(Connection connection, String observations,
-                                              String dataStreams, List<String> outputNames,
-                                              ArchiveGeneration generation,
-                                              ActivationRowBuffer rows) throws SQLException {
-        if (rows == null || rows.size() == 0)
-            return 0;
-        String markSql = "UPDATE " + observations + " o SET archivegenerationid=? " +
-                "FROM UNNEST(?::bigint[], ?::bigint[], ?::bigint[], ?::text[], ?::text[], ?::text[]) " +
-                "AS exported(observation_id, datastream_id, foi_id, phenomenon_time, result_time, result_sha256), " +
-                dataStreams + " d " +
-                "WHERE o.id=exported.observation_id AND d.id=o.datastreamid " +
-                "AND o.archivegenerationid IS NULL " +
-                "AND o.datastreamid=exported.datastream_id " +
-                "AND o.foiid IS NOT DISTINCT FROM exported.foi_id " +
-                "AND o.phenomenontime IS NOT DISTINCT FROM exported.phenomenon_time::timestamp " +
-                "AND o.resulttime IS NOT DISTINCT FROM exported.result_time::timestamp " +
-                "AND (CASE WHEN o.result IS NULL THEN NULL ELSE encode(sha256(convert_to(o.result::text, 'UTF8')), 'hex') END) " +
-                "IS NOT DISTINCT FROM exported.result_sha256 " +
-                "AND o.phenomenontime>=? AND o.phenomenontime<? " +
-                "AND d.data->>'outputName'=ANY (?)";
-        java.sql.Array outputNamesArr = connection.createArrayOf("text", outputNames.toArray());
-        try (PreparedStatement mark = connection.prepareStatement(markSql)) {
-            return executeActivationBatches(
-                    connection, rows, (obsArr, dsArr, foiArr, phenArr, resArr, shaArr) -> {
-                        mark.setObject(1, generation.id());
-                        mark.setArray(2, obsArr);
-                        mark.setArray(3, dsArr);
-                        mark.setArray(4, foiArr);
-                        mark.setArray(5, phenArr);
-                        mark.setArray(6, resArr);
-                        mark.setArray(7, shaArr);
-                        UtcJdbcTime.setInstant(mark, 8, generation.start());
-                        UtcJdbcTime.setInstant(mark, 9, generation.end());
-                        mark.setArray(10, outputNamesArr);
-                        return mark.executeUpdate();
-                    });
-        } finally {
-            freeQuietly(outputNamesArr);
-        }
     }
 
     private static void freeQuietly(java.sql.Array array) {
@@ -2783,7 +2729,7 @@ public final class ArchiveCatalog {
             if (!oldAutoCommit)
                 connection.setAutoCommit(true);
             try (Statement statement = connection.createStatement()) {
-                if (resourceConfig.isParquetPrimary()) {
+                if (resourceConfig.enabled) {
                     deduplicateSingletonParentRows(statement, observations, dataStreams);
                     statement.execute("REINDEX TABLE CONCURRENTLY " + observations);
                     statement.execute("REINDEX TABLE CONCURRENTLY oscar_obs_stage_owner");
@@ -2844,7 +2790,7 @@ public final class ArchiveCatalog {
             if (!oldAutoCommit)
                 connection.setAutoCommit(true);
             try (Statement statement = connection.createStatement()) {
-                if (resourceConfig.isParquetPrimary()) {
+                if (resourceConfig.enabled) {
                     deduplicateSingletonParentRows(statement, observations, dataStreams);
                     statement.execute("VACUUM (FULL, ANALYZE) oscar_obs_stage_owner");
                 }
@@ -3870,38 +3816,6 @@ public final class ArchiveCatalog {
         } catch (Exception e) {
             throw new IllegalStateException("Cannot record archive verification", e);
         }
-    }
-
-    public List<ArchiveGeneration> readyForHotDeletion(Instant activatedBefore) {
-        return readyForHotDeletion(activatedBefore, 10);
-    }
-
-    public List<ArchiveGeneration> readyForHotDeletion(Instant activatedBefore, int limit) {
-        if (limit < 1)
-            throw new IllegalArgumentException("Hot-deletion generation limit must be positive");
-        List<ArchiveGeneration> generations = new ArrayList<>();
-        String sql = "SELECT g.id, g.profile, g.window_start, g.window_end, g.object_path, g.sha256, " +
-                "g.row_count, g.min_id, g.max_id, g.state, g.parity_verified, g.max_result_time, g.min_result_time " +
-                "FROM oscar_archive_generation g WHERE g.store_key=? AND g.id_scope=? " +
-                "AND g.state='ACTIVE' AND g.parity_verified=true " +
-                "AND g.activated_at <= ? AND NOT EXISTS (SELECT 1 FROM oscar_retention_hold h " +
-                "WHERE h.store_key=g.store_key AND h.id_scope=g.id_scope AND h.released_at IS NULL " +
-                "AND h.subject_type='ARCHIVE_GENERATION' AND h.subject_id=g.id::text) " +
-                "ORDER BY g.activated_at LIMIT ?";
-        try (Connection connection = connections.open(); PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setString(1, storeKey);
-            statement.setInt(2, idScope);
-            UtcJdbcTime.setInstant(statement, 3, activatedBefore);
-            statement.setInt(4, limit);
-            try (ResultSet result = statement.executeQuery()) {
-                while (result.next()) {
-                    generations.add(readGeneration(result));
-                }
-            }
-        } catch (SQLException e) {
-            throw new IllegalStateException("Cannot list generations ready for hot deletion", e);
-        }
-        return generations;
     }
 
     public List<ArchiveGeneration> unverifiedGenerations(int limit) {
@@ -6300,16 +6214,12 @@ public final class ArchiveCatalog {
      */
     public long countTieredRecords(String observationTable) {
         String observations = safeIdentifier(observationTable);
-        String overlap = resourceConfig.isParquetPrimary()
-                ? "overlap AS (SELECT count(*)::bigint count FROM " + observations + " o " +
+        String overlap = "overlap AS (SELECT count(*)::bigint count FROM " + observations + " o " +
                 "JOIN oscar_obs_stage_owner owner ON owner.store_key=? AND owner.id_scope=? " +
                 "AND owner.observation_id=o.id " +
                 "JOIN oscar_archive_generation g ON g.id=owner.generation_id " +
                 "WHERE g.store_key=owner.store_key AND g.id_scope=owner.id_scope " +
-                "AND g.state IN ('ACTIVE','SEALED')), "
-                : "overlap AS (SELECT count(*)::bigint count FROM " + observations + " o " +
-                "JOIN oscar_archive_generation g ON g.id=o.archivegenerationid " +
-                "WHERE g.store_key=? AND g.id_scope=? AND g.state IN ('ACTIVE','SEALED')), ";
+                "AND g.state IN ('ACTIVE','SEALED')), ";
         String sql = "WITH cold AS (" +
                 "SELECT COALESCE(sum(row_count), 0)::bigint count FROM oscar_archive_generation " +
                 "WHERE store_key=? AND id_scope=? AND state IN ('ACTIVE','SEALED')), " +

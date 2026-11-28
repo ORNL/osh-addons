@@ -86,12 +86,6 @@ public class TestArchiveLifecycleInvariants {
     }
 
     @Test
-    public void exactObservationHoldsAreExcludedFromDeletionBatch() {
-        assertEquals(List.of(10L, 12L), ArchiveLifecycleManager.withoutHeld(
-                List.of(10L, 11L, 12L, 13L), Set.of(11L, 13L)));
-    }
-
-    @Test
     public void mutationLocksUseOneOrderedSetBasedStatementForLargeBatches() throws Exception {
         List<String> sql = new ArrayList<>();
         AtomicInteger executions = new AtomicInteger();
@@ -399,14 +393,14 @@ public class TestArchiveLifecycleInvariants {
         assertEquals("PARQUET_PRIMARY stale timeout must be 30 minutes (2x 15m cycle)",
                 List.of(3, 30), boundInts);
 
-        TieredArchiveConfig hotRetention = new TieredArchiveConfig();
-        hotRetention.storageMode = TieredArchiveConfig.StorageMode.HOT_RETENTION;
-        hotRetention.duckDbTemporaryDirectory = temporary.newFolder("hr-duck-tmp").toPath().toString();
-        ArchiveCatalog hrCatalog = new ArchiveCatalog(() -> connection, "obs_store", 3, hotRetention);
+        TieredArchiveConfig shortCycle = new TieredArchiveConfig();
+        shortCycle.maximumCycleMinutes = 5;
+        shortCycle.duckDbTemporaryDirectory = temporary.newFolder("short-duck-tmp").toPath().toString();
+        ArchiveCatalog shortCatalog = new ArchiveCatalog(() -> connection, "obs_store", 3, shortCycle);
         boundInts.clear();
-        assertTrue(hrCatalog.nextRetryableJobWindow("RAW_GATED", java.time.Instant.now()).isEmpty());
-        assertEquals("HOT_RETENTION stale timeout must remain 120 minutes",
-                List.of(3, 120), boundInts);
+        assertTrue(shortCatalog.nextRetryableJobWindow("RAW_GATED", java.time.Instant.now()).isEmpty());
+        assertEquals("PARQUET_PRIMARY stale timeout must enforce 20-minute floor",
+                List.of(3, 20), boundInts);
     }
 
     @Test

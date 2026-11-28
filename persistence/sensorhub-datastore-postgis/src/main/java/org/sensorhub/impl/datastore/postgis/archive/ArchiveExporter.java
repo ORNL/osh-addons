@@ -225,69 +225,55 @@ public final class ArchiveExporter {
                 }
             }
 
-            List<String> attachedChildren = config.isParquetPrimary()
-                    ? ArchiveCatalog.attachedStageChildTablesOverlapping(
-                            source, observationTable, idScope, start, end)
-                    : List.of();
-            if (config.isParquetPrimary() && attachedChildren.isEmpty()) {
+            List<String> attachedChildren = ArchiveCatalog.attachedStageChildTablesOverlapping(
+                    source, observationTable, idScope, start, end);
+            if (attachedChildren.isEmpty()) {
                 source.rollback();
                 return new ExportStats(0, 0, 0, List.of());
             }
+            String fromClause = ArchiveCatalog.stageChildrenFromClause(
+                    attachedChildren, "id, datastreamid, foiid, phenomenontime, resulttime, result");
             String query;
-            if (config.isParquetPrimary()) {
-                String fromClause = ArchiveCatalog.stageChildrenFromClause(
-                        attachedChildren, "id, datastreamid, foiid, phenomenontime, resulttime, result");
-                if (rawEvents) {
-                    query = "SELECT o.id, o.datastreamid, o.foiid, o.phenomenontime, o.resulttime, o.result::text " +
-                            "FROM " + fromClause +
-                            " JOIN " + dataStreamTable + " d ON d.id=o.datastreamid " +
-                            "WHERE NOT EXISTS (SELECT 1 FROM oscar_obs_stage_owner owner " +
-                            "WHERE owner.store_key=? AND owner.id_scope=? AND owner.observation_id=o.id) " +
-                            "AND o.phenomenontime >= ? AND o.phenomenontime < ? " +
-                            "AND COALESCE(d.data->>'outputName', '') = ANY (?) " +
-                            "ORDER BY o.phenomenontime ASC NULLS FIRST, o.id ASC LIMIT ?";
-                } else if (rawTelemetry) {
-                    query = "SELECT o.id, o.datastreamid, o.foiid, o.phenomenontime, o.resulttime, o.result::text " +
-                            "FROM " + fromClause +
-                            " LEFT JOIN " + dataStreamTable + " d ON d.id=o.datastreamid " +
-                            "WHERE NOT EXISTS (SELECT 1 FROM oscar_obs_stage_owner owner " +
-                            "WHERE owner.store_key=? AND owner.id_scope=? AND owner.observation_id=o.id) " +
-                            "AND o.phenomenontime >= ? AND o.phenomenontime < ? " +
-                            "AND NOT (COALESCE(d.data->>'outputName', '') = ANY (?)) " +
-                            "ORDER BY o.phenomenontime ASC NULLS FIRST, o.id ASC LIMIT ?";
-                } else {
-                    query = "SELECT o.id, o.datastreamid, o.foiid, o.phenomenontime, o.resulttime, o.result::text " +
-                            "FROM " + fromClause +
-                            " WHERE NOT EXISTS (SELECT 1 FROM oscar_obs_stage_owner owner " +
-                            "WHERE owner.store_key=? AND owner.id_scope=? AND owner.observation_id=o.id) " +
-                            "AND o.phenomenontime >= ? AND o.phenomenontime < ? " +
-                            "ORDER BY o.phenomenontime ASC NULLS FIRST, o.id ASC LIMIT ?";
-                }
+            if (rawEvents) {
+                query = "SELECT o.id, o.datastreamid, o.foiid, o.phenomenontime, o.resulttime, o.result::text " +
+                        "FROM " + fromClause +
+                        " JOIN " + dataStreamTable + " d ON d.id=o.datastreamid " +
+                        "WHERE NOT EXISTS (SELECT 1 FROM oscar_obs_stage_owner owner " +
+                        "WHERE owner.store_key=? AND owner.id_scope=? AND owner.observation_id=o.id) " +
+                        "AND o.phenomenontime >= ? AND o.phenomenontime < ? " +
+                        "AND COALESCE(d.data->>'outputName', '') = ANY (?) " +
+                        "ORDER BY o.phenomenontime ASC NULLS FIRST, o.id ASC LIMIT ?";
+            } else if (rawTelemetry) {
+                query = "SELECT o.id, o.datastreamid, o.foiid, o.phenomenontime, o.resulttime, o.result::text " +
+                        "FROM " + fromClause +
+                        " LEFT JOIN " + dataStreamTable + " d ON d.id=o.datastreamid " +
+                        "WHERE NOT EXISTS (SELECT 1 FROM oscar_obs_stage_owner owner " +
+                        "WHERE owner.store_key=? AND owner.id_scope=? AND owner.observation_id=o.id) " +
+                        "AND o.phenomenontime >= ? AND o.phenomenontime < ? " +
+                        "AND NOT (COALESCE(d.data->>'outputName', '') = ANY (?)) " +
+                        "ORDER BY o.phenomenontime ASC NULLS FIRST, o.id ASC LIMIT ?";
             } else {
                 query = "SELECT o.id, o.datastreamid, o.foiid, o.phenomenontime, o.resulttime, o.result::text " +
-                        "FROM " + observationTable + " o JOIN " + dataStreamTable + " d ON d.id=o.datastreamid " +
-                        "WHERE o.archivegenerationid IS NULL AND o.phenomenontime >= ? AND o.phenomenontime < ? " +
-                        "AND d.data->>'outputName' = ANY (?) " +
-                        "ORDER BY o.phenomenontime, o.id LIMIT ?";
+                        "FROM " + fromClause +
+                        " WHERE NOT EXISTS (SELECT 1 FROM oscar_obs_stage_owner owner " +
+                        "WHERE owner.store_key=? AND owner.id_scope=? AND owner.observation_id=o.id) " +
+                        "AND o.phenomenontime >= ? AND o.phenomenontime < ? " +
+                        "ORDER BY o.phenomenontime ASC NULLS FIRST, o.id ASC LIMIT ?";
             }
 
             DuckDBConnection nativeDuck = duck.unwrap(DuckDBConnection.class);
+            Array eventNames = null;
             try (PreparedStatement read = source.prepareStatement(query)) {
                 read.setFetchSize(FETCH_SIZE);
                 int parameter = 1;
-                if (config.isParquetPrimary()) {
-                    read.setString(parameter++, observationTable);
-                    read.setInt(parameter++, idScope);
-                }
+                read.setString(parameter++, observationTable);
+                read.setInt(parameter++, idScope);
                 UtcJdbcTime.setInstant(read, parameter++, start);
                 UtcJdbcTime.setInstant(read, parameter++, end);
-                if (config.isParquetPrimary() && (rawEvents || rawTelemetry)) {
-                    Array eventNames = source.createArrayOf("text",
+                if (rawEvents || rawTelemetry) {
+                    eventNames = source.createArrayOf("text",
                             TieredArchiveConfig.EVENT_OUTPUT_NAMES.toArray(String[]::new));
                     read.setArray(parameter++, eventNames);
-                } else if (!config.isParquetPrimary()) {
-                    Array names = source.createArrayOf("text", config.outputNames.toArray());
-                    read.setArray(parameter++, names);
                 }
                 // One UTC archive window can contain more data than a bounded DuckDB
                 // session can safely stage. Export a deterministic prefix; the next
@@ -357,6 +343,12 @@ public final class ArchiveExporter {
                 }
                 schemas = loadSchemas(source, new ArrayList<>(schemaIds.keySet()));
             } finally {
+                if (eventNames != null) {
+                    try {
+                        eventNames.free();
+                    } catch (Exception ignored) {
+                    }
+                }
                 source.rollback();
             }
 

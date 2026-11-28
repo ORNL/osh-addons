@@ -1048,11 +1048,10 @@ public class TestMultiTierParquetCompactionIntegration {
         config.duckDbMaximumConcurrentSessions = 2;
         config.duckDbSessionAcquireTimeoutSeconds = 10;
         config.outputNames = new ArrayList<>(outputNames);
+        config.liveOnlyOutputNames = new ArrayList<>();
         config.deleteHotAfterArchive = true;
-        config.rollbackGraceDays = 1;
         config.maximumGenerationsPerCycle = 24;
         config.maximumVerificationsPerCycle = 24;
-        config.maximumDeletionsPerCycle = 24;
         return config;
     }
 

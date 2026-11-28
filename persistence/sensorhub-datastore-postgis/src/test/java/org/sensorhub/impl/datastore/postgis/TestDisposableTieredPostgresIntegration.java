@@ -101,9 +101,6 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
         archiveConfig.duckDbTemporaryDirectory = root.resolveSibling(
                 root.getFileName() + ".duckdb-test-tmp").toString();
         archiveConfig.outputNames = List.of("gammaCounts");
-        archiveConfig.deleteBatchSize = 2;
-        archiveConfig.rollbackGraceDays = 1;
-        archiveConfig.deleteHotAfterArchive = false;
         this.postgisObsStore = new TestableTieredStore(url, DB_NAME, login, password, TABLE,
                 DATABASE_NUM, IdProviderType.SEQUENTIAL, archiveConfig);
         return this.postgisObsStore;
@@ -446,8 +443,6 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
         primaryConfig.parquetPrimaryArchiveDelayMinutes = 1;
         primaryConfig.maximumGenerationsPerCycle = 1;
         primaryConfig.maximumVerificationsPerCycle = 1;
-        primaryConfig.maximumDeletionsPerCycle = 1;
-        primaryConfig.rollbackGraceDays = 1;
         primaryConfig.deleteHotAfterArchive = true;
         archiveConfig = primaryConfig;
 
@@ -1180,9 +1175,12 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
         assertTrue(hotRowExists(removedDuringGrace));
 
         // Sparse logical mutations must not alter the immutable hot parity
-        // source during grace. Verification therefore still succeeds.
+        // source while staged. Verification therefore succeeds and retires
+        // the verified staging partition, sealing the Parquet generation.
         tiered.maintainArchiveLifecycle();
         assertTrue(oneGeneration(catalog).parityVerified());
+        assertEquals(0, hotRows());
+        assertEquals("SEALED", oneGeneration(catalog).state());
         try (Connection connection = open()) {
             try (PreparedStatement statement = connection.prepareStatement(
                     "DELETE FROM oscar_obs_overlay WHERE store_key=? AND id_scope=? AND observation_id=?")) {
@@ -1200,12 +1198,10 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
                 assertEquals(1, statement.executeUpdate());
             }
         }
+        assertEquals(6, tiered.getNumRecords());
         assertEquals(6, selectAll(tiered));
 
-        tiered.maintainArchiveLifecycle();
-        ArchiveGeneration verified = oneGeneration(catalog);
-        assertTrue(verified.parityVerified());
-
+        // Retention holds continue to block logical deletion after stage retirement.
         long heldId = inserted.keySet().stream().mapToLong(BigId::getIdAsLong).sorted().skip(2).findFirst().orElseThrow();
         UUID holdId = UUID.randomUUID();
         try (Connection connection = open(); PreparedStatement statement = connection.prepareStatement(
@@ -1218,13 +1214,8 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
             statement.setString(4, Long.toString(heldId));
             statement.executeUpdate();
         }
-        ageGeneration(generation.id());
-        archiveConfig.deleteHotAfterArchive = true;
-        tiered.maintainArchiveLifecycle();
-        assertEquals(1, hotRows());
-        assertEquals(6, tiered.getNumRecords());
-        assertEquals(6, selectAll(tiered));
-        assertEquals("ACTIVE", oneGeneration(catalog).state());
+        assertThrows(ArchiveCatalog.RetentionHoldException.class,
+                () -> tiered.remove(BigId.fromLong(DATABASE_NUM, heldId)));
 
         try (Connection connection = open(); PreparedStatement statement = connection.prepareStatement(
                 "UPDATE oscar_retention_hold SET released_at=now(), released_by='codex-integration' WHERE id=?")) {
@@ -1692,8 +1683,7 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
                 .toList();
         forceReadBackFromStorage();
         tiered.archiveWindow(start, start.plus(1, ChronoUnit.HOURS), "RAW_GATED").orElseThrow();
-        tiered.maintainArchiveLifecycle();
-        assertEquals(2, archivedHotRows());
+        assertEquals(2, stageOwnerRows());
 
         archiveConfig.enabled = false;
         assertNotNull(tiered.get(keys.get(0)));
@@ -2381,9 +2371,9 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
         try (Connection connection = open(); Statement statement = connection.createStatement()) {
             statement.execute("CREATE OR REPLACE FUNCTION codex_storage_it_block_archive_mark() " +
                     "RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN " +
-                    "IF NEW.archivegenerationid IS NOT NULL THEN RETURN NULL; END IF; RETURN NEW; END $$");
+                    "IF NEW.store_key = '" + TABLE + "' THEN RETURN NULL; END IF; RETURN NEW; END $$");
             statement.execute("CREATE TRIGGER codex_storage_it_block_archive_mark " +
-                    "BEFORE UPDATE ON " + TABLE + " FOR EACH ROW " +
+                    "BEFORE INSERT ON oscar_obs_stage_owner FOR EACH ROW " +
                     "EXECUTE FUNCTION codex_storage_it_block_archive_mark()");
         }
         try {
@@ -2400,7 +2390,7 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
             }
         } finally {
             try (Connection connection = open(); Statement statement = connection.createStatement()) {
-                statement.execute("DROP TRIGGER IF EXISTS codex_storage_it_block_archive_mark ON " + TABLE);
+                statement.execute("DROP TRIGGER IF EXISTS codex_storage_it_block_archive_mark ON oscar_obs_stage_owner");
                 statement.execute("DROP FUNCTION IF EXISTS codex_storage_it_block_archive_mark()");
             }
         }
@@ -2418,14 +2408,16 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
         long correctedId = inserted.keySet().stream().mapToLong(BigId::getIdAsLong).min().orElseThrow();
         String correctedJson = correctedResultJson(hotResultJson(correctedId), 10_000.0);
 
-        installActivationBarrier();
+        String storeLockKey = "oscar:archive-store:" + TABLE + ":" + DATABASE_NUM;
         ExecutorService executor = Executors.newSingleThreadExecutor();
-        try (Connection barrier = open(); Statement lock = barrier.createStatement()) {
-            lock.execute("SELECT pg_advisory_lock(" + ACTIVATION_LOCK_CLASS + "," +
-                    ACTIVATION_LOCK_OBJECT + ")");
+        try (Connection barrier = open();
+             PreparedStatement acquire = barrier.prepareStatement("SELECT pg_advisory_lock(hashtextextended(?, 0))");
+             PreparedStatement release = barrier.prepareStatement("SELECT pg_advisory_unlock(hashtextextended(?, 0))")) {
+            acquire.setString(1, storeLockKey);
+            acquire.execute();
             Future<?> export = executor.submit(() -> tiered.archiveWindow(
                     start, start.plus(1, ChronoUnit.HOURS), "RAW_GATED"));
-            waitForBlockedActivation();
+            waitForAdvisoryWaiters(1);
 
             try (Connection connection = open(); PreparedStatement update = connection.prepareStatement(
                     "UPDATE " + TABLE + " SET result=?::jsonb WHERE id=?")) {
@@ -2433,8 +2425,8 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
                 update.setLong(2, correctedId);
                 assertEquals(1, update.executeUpdate());
             }
-            lock.execute("SELECT pg_advisory_unlock(" + ACTIVATION_LOCK_CLASS + "," +
-                    ACTIVATION_LOCK_OBJECT + ")");
+            release.setString(1, storeLockKey);
+            release.execute();
 
             ExecutionException failure = assertThrows(ExecutionException.class,
                     () -> export.get(30, TimeUnit.SECONDS));
@@ -2442,12 +2434,11 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
         } finally {
             executor.shutdownNow();
             executor.awaitTermination(30, TimeUnit.SECONDS);
-            dropActivationBarrier();
         }
 
         assertEquals(JsonParser.parseString(correctedJson),
                 JsonParser.parseString(hotResultJson(correctedId)));
-        assertEquals(0, archivedHotRows());
+        assertEquals(0, stageOwnerRows());
         assertTrue(tiered.getArchiveCatalog().candidates(
                 start, start.plus(1, ChronoUnit.HOURS), null).isEmpty());
         assertEquals(0, regularArchiveFiles(root));
@@ -2457,7 +2448,7 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
         ArchiveGeneration recovered = tiered.archiveWindow(
                 start, start.plus(1, ChronoUnit.HOURS), "RAW_GATED").orElseThrow();
         assertEquals(2, recovered.rowCount());
-        assertEquals(2, archivedHotRows());
+        assertEquals(2, stageOwnerRows());
         assertEquals(JsonParser.parseString(correctedJson),
                 JsonParser.parseString(hotResultJson(correctedId)));
         assertEquals(2, selectAll(tiered));
@@ -2479,6 +2470,7 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
         long replacementId = firstId + 1;
         try (Connection connection = open()) {
             connection.setAutoCommit(false);
+            writable.prepareImmutableForTest(connection, firstId, stream.getIdAsLong(), start);
             writable.insertVerified(connection, firstId, stream.getIdAsLong(), null,
                     start, null, firstJson);
             writable.insertVerified(connection, removedId, stream.getIdAsLong(), null,
@@ -2486,14 +2478,16 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
             connection.commit();
         }
 
-        installActivationBarrier();
+        String storeLockKey = "oscar:archive-store:" + TABLE + ":" + DATABASE_NUM;
         ExecutorService executor = Executors.newSingleThreadExecutor();
-        try (Connection barrier = open(); Statement lock = barrier.createStatement()) {
-            lock.execute("SELECT pg_advisory_lock(" + ACTIVATION_LOCK_CLASS + "," +
-                    ACTIVATION_LOCK_OBJECT + ")");
+        try (Connection barrier = open();
+             PreparedStatement acquire = barrier.prepareStatement("SELECT pg_advisory_lock(hashtextextended(?, 0))");
+             PreparedStatement release = barrier.prepareStatement("SELECT pg_advisory_unlock(hashtextextended(?, 0))")) {
+            acquire.setString(1, storeLockKey);
+            acquire.execute();
             Future<?> export = executor.submit(() -> tiered.archiveWindow(
                     start, start.plus(1, ChronoUnit.HOURS), "RAW_GATED"));
-            waitForBlockedActivation();
+            waitForAdvisoryWaiters(1);
 
             try (Connection connection = open()) {
                 connection.setAutoCommit(false);
@@ -2506,8 +2500,8 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
                         start.plusSeconds(1), null, secondJson);
                 connection.commit();
             }
-            lock.execute("SELECT pg_advisory_unlock(" + ACTIVATION_LOCK_CLASS + "," +
-                    ACTIVATION_LOCK_OBJECT + ")");
+            release.setString(1, storeLockKey);
+            release.execute();
 
             ExecutionException failure = assertThrows(ExecutionException.class,
                     () -> export.get(30, TimeUnit.SECONDS));
@@ -2515,13 +2509,12 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
         } finally {
             executor.shutdownNow();
             executor.awaitTermination(30, TimeUnit.SECONDS);
-            dropActivationBarrier();
         }
 
         // The old range/count update saw two rows before and two rows after,
         // so it could silently assign the inserted replacement to a Parquet
         // generation that did not contain it. Exact activation rolls back.
-        assertEquals(0, archivedHotRows());
+        assertEquals(0, stageOwnerRows());
         assertFalse(hotRowExists(removedId));
         assertTrue(hotRowExists(replacementId));
         assertTrue(tiered.getArchiveCatalog().candidates(
@@ -2532,7 +2525,7 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
         assertEquals(2, recovered.rowCount());
         assertEquals(firstId, recovered.minimumId());
         assertEquals(replacementId, recovered.maximumId());
-        assertEquals(2, archivedHotRows());
+        assertEquals(2, stageOwnerRows());
         assertEquals(2, selectAll(tiered));
     }
 
@@ -2605,8 +2598,6 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
                 time.truncatedTo(ChronoUnit.HOURS),
                 time.truncatedTo(ChronoUnit.HOURS).plus(1, ChronoUnit.HOURS),
                 "RAW_GATED").orElseThrow();
-        tiered.maintainArchiveLifecycle();
-        assertTrue(oneGeneration(catalog).parityVerified());
 
         // The batch coalescer must retain the original logical ID and apply
         // the final submitted value. Because the base now belongs to an
@@ -2631,11 +2622,11 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
                         values(101))),
                 JsonParser.parseString(overlay.observation().resultJson()));
 
-        // Once the verified grace copy is deleted, normal point and filtered
-        // reads must still expose exactly the corrected logical observation.
-        ageGeneration(generation.id());
-        archiveConfig.deleteHotAfterArchive = true;
+        // Verify parity and retire the attached staging partition; normal point
+        // and filtered reads must still expose exactly the corrected logical
+        // observation.
         tiered.maintainArchiveLifecycle();
+        assertTrue(oneGeneration(catalog).parityVerified());
         assertFalse(hotRowExists(stableId.getIdAsLong()));
         assertFalse(hotRowExists(baseOnlyStableId.getIdAsLong()));
         assertEquals("SEALED", oneGeneration(catalog).state());
@@ -2852,8 +2843,8 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
 
         try (Connection connection = open(); Statement statement = connection.createStatement();
              ResultSet result = statement.executeQuery("SELECT count(*), " +
-                     "count(DISTINCT archivegenerationid) FROM " + TABLE +
-                     " WHERE archivegenerationid IS NOT NULL")) {
+                     "count(DISTINCT generation_id) FROM oscar_obs_stage_owner " +
+                     "WHERE store_key='" + TABLE + "' AND id_scope=" + DATABASE_NUM)) {
             assertTrue(result.next());
             assertEquals(4, result.getLong(1));
             assertEquals(2, result.getLong(2));
@@ -2931,8 +2922,10 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
         }
         try (Connection connection = open(); Statement statement = connection.createStatement();
              ResultSet result = statement.executeQuery(
-                     "SELECT count(*), count(DISTINCT archivegenerationid), " +
-                             "count(*) FILTER (WHERE archivegenerationid IS NULL) FROM " + TABLE)) {
+                     "SELECT count(*), count(DISTINCT owner.generation_id), " +
+                             "count(*) FILTER (WHERE owner.generation_id IS NULL) FROM " + TABLE + " o " +
+                             "LEFT JOIN oscar_obs_stage_owner owner ON owner.store_key='" + TABLE +
+                             "' AND owner.id_scope=" + DATABASE_NUM + " AND owner.observation_id=o.id")) {
             assertTrue(result.next());
             assertEquals(6, result.getLong(1));
             assertEquals(3, result.getLong(2));
@@ -3139,8 +3132,10 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
 
         try (Connection connection = open(); Statement statement = connection.createStatement();
              ResultSet result = statement.executeQuery(
-                     "SELECT count(*), count(DISTINCT archivegenerationid), " +
-                             "count(*) FILTER (WHERE archivegenerationid IS NULL) FROM " + TABLE)) {
+                     "SELECT count(*), count(DISTINCT owner.generation_id), " +
+                             "count(*) FILTER (WHERE owner.generation_id IS NULL) FROM " + TABLE + " o " +
+                             "LEFT JOIN oscar_obs_stage_owner owner ON owner.store_key='" + TABLE +
+                             "' AND owner.id_scope=" + DATABASE_NUM + " AND owner.observation_id=o.id")) {
             assertTrue(result.next());
             assertEquals(expectedRows, result.getLong(1));
             assertEquals(generationCount, result.getInt(2));
@@ -3649,7 +3644,16 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
                 UtcJdbcTime.setInstant(statement, 4, phenomenonTime);
             statement.setString(5, resultJson);
             statement.setInt(6, rowCount);
-            assertEquals(rowCount, statement.executeUpdate());
+            statement.executeUpdate();
+            try (PreparedStatement verify = connection.prepareStatement(
+                    "SELECT count(*) FROM " + TABLE + " WHERE id > ? AND id <= ?")) {
+                verify.setLong(1, idBase);
+                verify.setLong(2, idBase + rowCount);
+                try (ResultSet rs = verify.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertEquals(rowCount, rs.getLong(1));
+                }
+            }
         }
     }
 
@@ -3709,10 +3713,11 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
 
             // Establish a row for different-requested-ID replay/correction.
             long firstNaturalId = existingId + 1_000_000;
-            Instant naturalPhenomenon = Instant.parse("2030-01-01T00:00:00Z");
+            Instant naturalPhenomenon = Instant.parse("2026-01-02T00:00:00Z");
             // Null result time is the common OSCAR shape and was not protected
             // by the former PostgreSQL unique-index definition.
             Instant naturalResult = null;
+            store.prepareImmutableForTest(connection, firstNaturalId, streamId, naturalPhenomenon);
             store.insertVerified(connection, firstNaturalId, streamId, null,
                     naturalPhenomenon, naturalResult, resultJson);
             connection.commit();
@@ -3747,7 +3752,8 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
             // verification must normalize identically or this valid insert
             // wedges the batch retry queue.
             long tieId = firstNaturalId + 3;
-            Instant tie = Instant.parse("2031-01-01T00:00:00.000002500Z");
+            Instant tie = Instant.parse("2026-01-03T00:00:00.000002500Z");
+            store.prepareImmutableForTest(connection, tieId, streamId, tie);
             store.insertVerified(connection, tieId, streamId, null, tie, tie, resultJson);
             connection.commit();
             try (PreparedStatement select = connection.prepareStatement(
@@ -3755,7 +3761,7 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
                 select.setLong(1, tieId);
                 try (ResultSet actual = select.executeQuery()) {
                     assertTrue(actual.next());
-                    assertEquals(Instant.parse("2031-01-01T00:00:00.000003Z"),
+                    assertEquals(Instant.parse("2026-01-03T00:00:00.000003Z"),
                             UtcJdbcTime.getInstant(actual, 1));
                 }
             }
@@ -3970,7 +3976,8 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
                 assertEquals(3, result.getLong(1));
             }
             try (ResultSet result = statement.executeQuery(
-                    "SELECT count(*) FROM " + TABLE + " WHERE archivegenerationid='" + generation.id() + "'")) {
+                    "SELECT count(*) FROM oscar_obs_stage_owner WHERE store_key='" + TABLE +
+                            "' AND id_scope=" + DATABASE_NUM + " AND generation_id='" + generation.id() + "'")) {
                 assertTrue(result.next());
                 assertEquals(6, result.getLong(1));
             }
@@ -4159,9 +4166,9 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
                     "RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN " +
                     "PERFORM pg_advisory_xact_lock(" + ACTIVATION_LOCK_CLASS + "," +
                     ACTIVATION_LOCK_OBJECT + "); RETURN NULL; END $$");
-            statement.execute("DROP TRIGGER IF EXISTS codex_storage_it_pause_archive_activation ON " + TABLE);
+            statement.execute("DROP TRIGGER IF EXISTS codex_storage_it_pause_archive_activation ON oscar_obs_stage_owner");
             statement.execute("CREATE TRIGGER codex_storage_it_pause_archive_activation " +
-                    "BEFORE UPDATE OF archivegenerationid ON " + TABLE + " FOR EACH STATEMENT " +
+                    "BEFORE INSERT ON oscar_obs_stage_owner FOR EACH STATEMENT " +
                     "EXECUTE FUNCTION codex_storage_it_pause_archive_activation()");
         }
     }
@@ -4220,7 +4227,7 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
 
     private void dropActivationBarrier() throws Exception {
         try (Connection connection = open(); Statement statement = connection.createStatement()) {
-            statement.execute("DROP TRIGGER IF EXISTS codex_storage_it_pause_archive_activation ON " + TABLE);
+            statement.execute("DROP TRIGGER IF EXISTS codex_storage_it_pause_archive_activation ON oscar_obs_stage_owner");
             statement.execute("DROP FUNCTION IF EXISTS codex_storage_it_pause_archive_activation()");
         }
     }
@@ -5992,6 +5999,215 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
         OscarTieredObsStore tiered = (OscarTieredObsStore) postgisObsStore;
         tiered.getArchiveCatalog().reindexMutableTables(
                 tiered.getDatastoreName(), tiered.getDataStreams().getDatastoreName());
+    }
+
+    @Test
+    public void liveOnlyOutputSkipsPersistenceAndPreservesHistoricalColdReads() throws Exception {
+        String archiveRoot = archiveConfig.rootDirectory;
+        String temporaryRoot = archiveConfig.duckDbTemporaryDirectory;
+
+        // 1. Seed a historical Parquet generation containing "dailyFile" (modeling a pre-4.0 deployment
+        //    or an opt-in site that previously persisted dailyFile).
+        postgisObsStore.close();
+        dropDisposableTieredTables(TABLE);
+        allDataStreams.clear();
+        allObs.clear();
+
+        TieredArchiveConfig preUpgradeConfig = new TieredArchiveConfig();
+        preUpgradeConfig.rootDirectory = archiveRoot;
+        preUpgradeConfig.duckDbTemporaryDirectory = temporaryRoot;
+        preUpgradeConfig.outputNames = new ArrayList<>(List.of("gammaCounts", "dailyFile"));
+        preUpgradeConfig.liveOnlyOutputNames = new ArrayList<>();
+        archiveConfig = preUpgradeConfig;
+
+        TestableTieredStore preStore = new TestableTieredStore(
+                url, DB_NAME, login, password, TABLE, DATABASE_NUM,
+                IdProviderType.SEQUENTIAL, archiveConfig);
+        postgisObsStore = preStore;
+        obsStore = preStore;
+
+        Instant histStart = Instant.parse("2026-06-05T10:00:00Z");
+        BigId gammaStream = addSimpleDataStream(bigId(801), "gammaCounts");
+        BigId dailyFileStream = addSimpleDataStream(bigId(802), "dailyFile");
+        BigId histDailyId = addSimpleObsWithoutResultTime(dailyFileStream, BigId.NONE, histStart, 1, 0)
+                .keySet().iterator().next();
+        BigId histGammaId = addSimpleObsWithoutResultTime(gammaStream, BigId.NONE, histStart.plusSeconds(10), 1, 0)
+                .keySet().iterator().next();
+        forceReadBackFromStorage();
+
+        ArchiveGeneration histGen = preStore.archiveWindow(
+                histStart, histStart.plus(30, ChronoUnit.MINUTES), TieredArchiveConfig.PROFILE_RAW_TELEMETRY)
+                .orElseThrow();
+        assertEquals(2, histGen.rowCount());
+        preStore.maintainArchiveLifecycle();
+        assertEquals(0, hotRows());
+        preStore.close();
+
+        // 2. Reopen with OSCAR 4.0 default liveOnlyOutputNames = ["dailyFile"] (and dailyFile not in outputNames).
+        TieredArchiveConfig v4Config = new TieredArchiveConfig();
+        v4Config.rootDirectory = archiveRoot;
+        v4Config.duckDbTemporaryDirectory = temporaryRoot;
+        v4Config.outputNames = new ArrayList<>(List.of("gammaCounts"));
+        v4Config.liveOnlyOutputNames = new ArrayList<>(List.of("dailyFile"));
+        v4Config.validate();
+        archiveConfig = v4Config;
+
+        TestableTieredStore tiered = new TestableTieredStore(
+                url, DB_NAME, login, password, TABLE, DATABASE_NUM,
+                IdProviderType.SEQUENTIAL, archiveConfig);
+        postgisObsStore = tiered;
+        obsStore = tiered;
+        BigId freshDailyFileStream = addSimpleDataStream(bigId(803), "dailyFile");
+
+        // New dailyFile observations must short-circuit with null and write zero hot/latest/archive rows.
+        Instant liveTime = Instant.parse("2026-06-05T12:00:00Z");
+        BigId skippedExisting = tiered.add(new ObsData.Builder()
+                .withDataStream(dailyFileStream)
+                .withPhenomenonTime(liveTime)
+                .withResult(values(901))
+                .build());
+        BigId skippedFresh = tiered.add(new ObsData.Builder()
+                .withDataStream(freshDailyFileStream)
+                .withPhenomenonTime(liveTime)
+                .withResult(values(902))
+                .build());
+        assertNull("Live-only dailyFile stream must return null without allocating a BigId", skippedExisting);
+        assertNull("Fresh live-only dailyFile stream must return null without allocating a BigId", skippedFresh);
+        tiered.commit();
+        assertEquals("Live-only write must not insert any PostgreSQL row", 0, hotRows());
+        try (Connection connection = open(); PreparedStatement statement = connection.prepareStatement(
+                "SELECT count(*) FROM oscar_obs_latest WHERE store_key=? AND id_scope=? AND datastream_id=?")) {
+            statement.setString(1, TABLE);
+            statement.setInt(2, DATABASE_NUM);
+            statement.setLong(3, freshDailyFileStream.getIdAsLong());
+            try (ResultSet result = statement.executeQuery()) {
+                assertTrue(result.next());
+                assertEquals("Fresh live-only stream must not upsert oscar_obs_latest", 0, result.getLong(1));
+            }
+        }
+        try (Connection connection = open(); PreparedStatement statement = connection.prepareStatement(
+                "SELECT phenomenon_time FROM oscar_obs_latest WHERE store_key=? AND id_scope=? AND datastream_id=?")) {
+            statement.setString(1, TABLE);
+            statement.setInt(2, DATABASE_NUM);
+            statement.setLong(3, dailyFileStream.getIdAsLong());
+            try (ResultSet result = statement.executeQuery()) {
+                if (result.next()) {
+                    assertEquals("Live-only write must not advance pre-existing oscar_obs_latest",
+                            histStart, UtcJdbcTime.getInstant(result, 1));
+                }
+            }
+        }
+
+        // Pre-existing historical dailyFile rows in Parquet remain 100% readable.
+        assertNotNull("Historical dailyFile row must remain point-readable from Parquet", tiered.get(histDailyId));
+        ObsFilter dailyFilter = new ObsFilter.Builder().withDataStreams(dailyFileStream).build();
+        assertEquals(1, tiered.countMatchingEntries(dailyFilter));
+        assertEquals(1, selectCount(tiered, dailyFilter));
+
+        // Persisted gammaCounts stream continues normal ingestion, staging, and combined hot+cold reads.
+        BigId newGammaId = tiered.add(new ObsData.Builder()
+                .withDataStream(gammaStream)
+                .withPhenomenonTime(liveTime)
+                .withResult(values(950))
+                .build());
+        assertNotNull(newGammaId);
+        tiered.commit();
+        assertEquals(1, hotRows());
+        assertNotNull(tiered.get(histGammaId));
+        assertNotNull(tiered.get(newGammaId));
+        ObsFilter gammaFilter = new ObsFilter.Builder().withDataStreams(gammaStream).build();
+        assertEquals(2, tiered.countMatchingEntries(gammaFilter));
+        assertEquals(2, selectCount(tiered, gammaFilter));
+    }
+
+    @Test
+    public void parquetPrimaryDisabledTrainingSandboxModeSupportsFullCrudWithoutStagePartitions() throws Exception {
+        String archiveRoot = archiveConfig.rootDirectory;
+        String temporaryRoot = archiveConfig.duckDbTemporaryDirectory;
+
+        postgisObsStore.close();
+        dropDisposableTieredTables(TABLE);
+        allDataStreams.clear();
+        allObs.clear();
+
+        TieredArchiveConfig sandboxConfig = new TieredArchiveConfig();
+        sandboxConfig.enabled = false;
+        sandboxConfig.storageMode = TieredArchiveConfig.StorageMode.PARQUET_PRIMARY;
+        sandboxConfig.rootDirectory = archiveRoot;
+        sandboxConfig.duckDbTemporaryDirectory = temporaryRoot;
+        sandboxConfig.outputNames = new ArrayList<>(List.of("gammaCounts"));
+        sandboxConfig.liveOnlyOutputNames = new ArrayList<>(List.of("dailyFile"));
+        sandboxConfig.validate();
+        archiveConfig = sandboxConfig;
+
+        TestableTieredStore sandbox = new TestableTieredStore(
+                url, DB_NAME, login, password, TABLE, DATABASE_NUM,
+                IdProviderType.SEQUENTIAL, archiveConfig);
+        postgisObsStore = sandbox;
+        obsStore = sandbox;
+
+        assertFalse("Disabled PARQUET_PRIMARY Training Sandbox mode must not activate stage partitioning",
+                sandbox.isParquetPrimary());
+        for (String indexName : observationIndexNames()) {
+            assertFalse("Must never create legacy generic GIN index: " + indexName,
+                    indexDefinition(indexName).contains("USING gin (result)"));
+        }
+
+        BigId gammaStream = addSimpleDataStream(bigId(811), "gammaCounts");
+        BigId dailyFileStream = addSimpleDataStream(bigId(812), "dailyFile");
+        Instant t0 = Instant.parse("2026-06-06T08:00:00Z");
+
+        // Live-only short-circuit must also apply when enabled = false.
+        assertNull(sandbox.add(new ObsData.Builder()
+                .withDataStream(dailyFileStream)
+                .withPhenomenonTime(t0)
+                .withResult(values(10))
+                .build()));
+
+        BigId id1 = sandbox.add(new ObsData.Builder()
+                .withDataStream(gammaStream)
+                .withPhenomenonTime(t0)
+                .withResult(values(100))
+                .build());
+        BigId id2 = sandbox.add(new ObsData.Builder()
+                .withDataStream(gammaStream)
+                .withPhenomenonTime(t0.plusSeconds(60))
+                .withResult(values(200))
+                .build());
+        assertNotNull(id1);
+        assertNotNull(id2);
+        sandbox.commit();
+        assertEquals(2, hotRows());
+
+        // Verify zero osg_* stage partitions were created for this store.
+        try (Connection connection = open(); PreparedStatement statement = connection.prepareStatement(
+                "SELECT count(*) FROM pg_inherits WHERE inhparent = ?::regclass")) {
+            statement.setString(1, TABLE);
+            try (ResultSet result = statement.executeQuery()) {
+                assertTrue(result.next());
+                assertEquals("Training Sandbox disabled mode must create zero osg_* stage children",
+                        0, result.getLong(1));
+            }
+        }
+
+        // Full CRUD: get, put, selectEntries, countMatchingEntries, remove, removeEntries.
+        assertEquals(100.0, sandbox.get(id1).getResult().getDoubleValue(0), 0.0);
+        sandbox.put(id1, new ObsData.Builder()
+                .withDataStream(gammaStream)
+                .withPhenomenonTime(t0)
+                .withResult(values(150))
+                .build());
+        assertEquals(150.0, sandbox.get(id1).getResult().getDoubleValue(0), 0.0);
+        assertEquals(2, sandbox.countMatchingEntries(new ObsFilter.Builder().build()));
+        assertEquals(2, selectCount(sandbox, new ObsFilter.Builder().build()));
+
+        assertNotNull(sandbox.remove(id1));
+        assertNull(sandbox.get(id1));
+        assertEquals(1, hotRows());
+
+        assertEquals(1, sandbox.removeEntries(new ObsFilter.Builder().build()));
+        assertEquals(0, hotRows());
+        assertEquals(0, sandbox.countMatchingEntries(new ObsFilter.Builder().build()));
     }
 
     private static String toPostgresPositionalSql(String jdbcSql) {
