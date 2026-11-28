@@ -171,8 +171,8 @@ following invariants:
      read-only DuckDB aggregation (`read_parquet([...], filename=true,
      union_by_name=true)` filtered by `WHERE datastream_id IN (...)` and
      pre-gated by `contains(result_json, ...)` before `json_extract_string`) in
-     bounded chunks (e.g., `16` files per session) — never via PostgreSQL
-     temporary-table staging (`stageExportedRows`).
+     bounded chunks (e.g., `16` files per session) — never via per-generation
+     full-row Java staging (`stageExportedRows`).
    - Register every background DuckDB operation name (such as
      `"summary-backfill"`, `"archive-compaction"`, `"cold-cql-count"`) in
      `DuckDbResourcePolicy.AdmissionController.isBackgroundCountOperation(...)`

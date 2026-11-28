@@ -1123,125 +1123,110 @@ public final class ArchiveCatalog {
                          String manifestSha256, long manifestBytes, Path schemaPath, long schemaBytes,
                          String schemaSha256, List<SchemaSnapshot> schemas,
                          String observationTable, String dataStreamTable, List<String> outputNames) {
-        try (Connection connection = connections.open()) {
-            boolean oldAutoCommit = connection.getAutoCommit();
-            connection.setAutoCommit(false);
-            try {
-                String observations = safeIdentifier(observationTable);
-                String dataStreams = safeIdentifier(dataStreamTable);
-                boolean parquetPrimary = resourceConfig.isParquetPrimary();
-                StagedExportSummary staged = stageExportedRows(
-                        connection, parquetPath, generation, !parquetPrimary, parquetPrimary);
-                Instant maxResultTime = staged.maxResultTime();
-                Instant minResultTime = staged.minResultTime();
-                // Staging does not touch mutable PostgreSQL rows.  Acquire the
-                // exclusive store lock only for the activation transaction's
-                // critical section so ordinary ingestion is not blocked by
-                // Parquet decoding.  Exact row predicates below still reject
-                // every mutation that committed before this lock was granted.
-                lockForActivation(connection);
-                int marked;
-                if (parquetPrimary) {
-                    marked = markParquetPrimaryStageOwners(
-                            connection, observations, generation, staged.activationRows());
-                } else {
-                    String markSql = "UPDATE " + observations + " o SET archivegenerationid=? " +
-                            "FROM oscar_archive_activation_row exported, " + dataStreams + " d " +
-                            "WHERE o.id=exported.observation_id AND d.id=o.datastreamid " +
-                            "AND o.archivegenerationid IS NULL " +
-                            "AND o.datastreamid=exported.datastream_id " +
-                            "AND o.foiid IS NOT DISTINCT FROM exported.foi_id " +
-                            "AND o.phenomenontime IS NOT DISTINCT FROM exported.phenomenon_time " +
-                            "AND o.resulttime IS NOT DISTINCT FROM exported.result_time " +
-                            "AND o.result IS NOT DISTINCT FROM exported.result_json " +
-                            "AND o.phenomenontime>=? AND o.phenomenontime<? " +
-                            "AND d.data->>'outputName'=ANY (?)";
-                    try (PreparedStatement mark = connection.prepareStatement(markSql)) {
-                        mark.setObject(1, generation.id());
-                        UtcJdbcTime.setInstant(mark, 2, generation.start());
-                        UtcJdbcTime.setInstant(mark, 3, generation.end());
-                        mark.setArray(4, connection.createArrayOf("text", outputNames.toArray()));
-                        marked = mark.executeUpdate();
+        try {
+            // Stream Parquet summaries and SHA-256 row digests before borrowing
+            // a PostgreSQL connection so activation never holds an idle
+            // transaction or writes PostgreSQL temp tables during DuckDB I/O.
+            StagedExportSummary staged = stageExportedRows(parquetPath, generation, true);
+            Instant maxResultTime = staged.maxResultTime();
+            Instant minResultTime = staged.minResultTime();
+            try (Connection connection = connections.open()) {
+                boolean oldAutoCommit = connection.getAutoCommit();
+                connection.setAutoCommit(false);
+                try {
+                    String observations = safeIdentifier(observationTable);
+                    String dataStreams = safeIdentifier(dataStreamTable);
+                    // Acquire the exclusive store lock only for the activation
+                    // transaction's critical section so ordinary ingestion is
+                    // not blocked by Parquet decoding.  Exact SHA-256 row
+                    // predicates below still reject every mutation that
+                    // committed before this lock was granted.
+                    lockForActivation(connection);
+                    int marked = resourceConfig.isParquetPrimary()
+                            ? markParquetPrimaryStageOwners(
+                                    connection, observations, generation, staged.activationRows())
+                            : markHotRetentionArchiveOwners(
+                                    connection, observations, dataStreams, outputNames, generation,
+                                    staged.activationRows());
+                    if (marked != generation.rowCount())
+                        throw new IllegalStateException("Archive snapshot changed before activation: expected " +
+                                generation.rowCount() + " exact rows but marked " + marked);
+                    try (PreparedStatement statement = connection.prepareStatement(
+                            "INSERT INTO oscar_archive_generation(id, job_id, store_key, id_scope, profile, window_start, window_end, state, " +
+                                    "object_path, manifest_path, sha256, row_count, min_id, max_id, max_result_time, min_result_time, summary_backfill_flags) " +
+                                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?, ?, ?, " + BACKFILL_FLAGS_ALL + ")")) {
+                        statement.setObject(1, generation.id());
+                        statement.setObject(2, jobId);
+                        statement.setString(3, storeKey);
+                        statement.setInt(4, idScope);
+                        statement.setString(5, generation.profile());
+                        UtcJdbcTime.setInstant(statement, 6, generation.start());
+                        UtcJdbcTime.setInstant(statement, 7, generation.end());
+                        statement.setString(8, generation.objectPath().toString());
+                        statement.setString(9, manifestPath.toString());
+                        statement.setString(10, generation.sha256());
+                        statement.setLong(11, generation.rowCount());
+                        statement.setLong(12, generation.minimumId());
+                        statement.setLong(13, generation.maximumId());
+                        if (maxResultTime == null)
+                            statement.setNull(14, Types.TIMESTAMP_WITH_TIMEZONE);
+                        else
+                            UtcJdbcTime.setInstant(statement, 14, maxResultTime);
+                        if (minResultTime == null)
+                            statement.setNull(15, Types.TIMESTAMP_WITH_TIMEZONE);
+                        else
+                            UtcJdbcTime.setInstant(statement, 15, minResultTime);
+                        statement.executeUpdate();
                     }
+                    try (PreparedStatement statement = connection.prepareStatement(
+                            "INSERT INTO oscar_archive_object(generation_id, relative_path, kind, sha256, bytes) VALUES (?, ?, ?, ?, ?)")) {
+                        statement.setObject(1, generation.id());
+                        statement.setString(2, generation.objectPath().toString());
+                        statement.setString(3, "OBSERVATIONS_PARQUET");
+                        statement.setString(4, generation.sha256());
+                        statement.setLong(5, bytes);
+                        statement.executeUpdate();
+                        statement.setObject(1, generation.id());
+                        statement.setString(2, manifestPath.toString());
+                        statement.setString(3, "GENERATION_MANIFEST");
+                        statement.setString(4, manifestSha256);
+                        statement.setLong(5, manifestBytes);
+                        statement.executeUpdate();
+                        statement.setObject(1, generation.id());
+                        statement.setString(2, schemaPath.toString());
+                        statement.setString(3, "DATASTREAM_SCHEMAS");
+                        statement.setString(4, schemaSha256);
+                        statement.setLong(5, schemaBytes);
+                        statement.executeUpdate();
+                    }
+                    try (PreparedStatement statement = connection.prepareStatement(
+                            "INSERT INTO oscar_archive_id_block(generation_id, min_id, max_id) VALUES (?, ?, ?)")) {
+                        statement.setObject(1, generation.id());
+                        statement.setLong(2, generation.minimumId());
+                        statement.setLong(3, generation.maximumId());
+                        statement.executeUpdate();
+                    }
+                    insertGenerationSchemasWithSummariesAndLatest(
+                            connection, generation, schemas, staged);
+                    try (PreparedStatement statement = connection.prepareStatement(
+                            "UPDATE oscar_archive_job SET state='ACTIVE', updated_at=now() " +
+                                    "WHERE id=? AND store_key=? AND id_scope=?")) {
+                        statement.setObject(1, jobId);
+                        statement.setString(2, storeKey);
+                        statement.setInt(3, idScope);
+                        statement.executeUpdate();
+                    }
+                    connection.commit();
+                } catch (Exception e) {
+                    connection.rollback();
+                    throw e;
+                } finally {
+                    connection.setAutoCommit(oldAutoCommit);
                 }
-                if (marked != generation.rowCount())
-                    throw new IllegalStateException("Archive snapshot changed before activation: expected " +
-                            generation.rowCount() + " exact rows but marked " + marked);
-                try (PreparedStatement statement = connection.prepareStatement(
-                        "INSERT INTO oscar_archive_generation(id, job_id, store_key, id_scope, profile, window_start, window_end, state, " +
-                                "object_path, manifest_path, sha256, row_count, min_id, max_id, max_result_time, min_result_time, summary_backfill_flags) " +
-                                "VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?, ?, ?, " + BACKFILL_FLAGS_ALL + ")")) {
-                    statement.setObject(1, generation.id());
-                    statement.setObject(2, jobId);
-                    statement.setString(3, storeKey);
-                    statement.setInt(4, idScope);
-                    statement.setString(5, generation.profile());
-                    UtcJdbcTime.setInstant(statement, 6, generation.start());
-                    UtcJdbcTime.setInstant(statement, 7, generation.end());
-                    statement.setString(8, generation.objectPath().toString());
-                    statement.setString(9, manifestPath.toString());
-                    statement.setString(10, generation.sha256());
-                    statement.setLong(11, generation.rowCount());
-                    statement.setLong(12, generation.minimumId());
-                    statement.setLong(13, generation.maximumId());
-                    if (maxResultTime == null)
-                        statement.setNull(14, Types.TIMESTAMP_WITH_TIMEZONE);
-                    else
-                        UtcJdbcTime.setInstant(statement, 14, maxResultTime);
-                    if (minResultTime == null)
-                        statement.setNull(15, Types.TIMESTAMP_WITH_TIMEZONE);
-                    else
-                        UtcJdbcTime.setInstant(statement, 15, minResultTime);
-                    statement.executeUpdate();
-                }
-                try (PreparedStatement statement = connection.prepareStatement(
-                        "INSERT INTO oscar_archive_object(generation_id, relative_path, kind, sha256, bytes) VALUES (?, ?, ?, ?, ?)")) {
-                    statement.setObject(1, generation.id());
-                    statement.setString(2, generation.objectPath().toString());
-                    statement.setString(3, "OBSERVATIONS_PARQUET");
-                    statement.setString(4, generation.sha256());
-                    statement.setLong(5, bytes);
-                    statement.executeUpdate();
-                    statement.setObject(1, generation.id());
-                    statement.setString(2, manifestPath.toString());
-                    statement.setString(3, "GENERATION_MANIFEST");
-                    statement.setString(4, manifestSha256);
-                    statement.setLong(5, manifestBytes);
-                    statement.executeUpdate();
-                    statement.setObject(1, generation.id());
-                    statement.setString(2, schemaPath.toString());
-                    statement.setString(3, "DATASTREAM_SCHEMAS");
-                    statement.setString(4, schemaSha256);
-                    statement.setLong(5, schemaBytes);
-                    statement.executeUpdate();
-                }
-                try (PreparedStatement statement = connection.prepareStatement(
-                        "INSERT INTO oscar_archive_id_block(generation_id, min_id, max_id) VALUES (?, ?, ?)")) {
-                    statement.setObject(1, generation.id());
-                    statement.setLong(2, generation.minimumId());
-                    statement.setLong(3, generation.maximumId());
-                    statement.executeUpdate();
-                }
-                insertGenerationSchemasWithSummariesAndLatest(
-                        connection, generation, schemas, staged);
-                try (PreparedStatement statement = connection.prepareStatement(
-                        "UPDATE oscar_archive_job SET state='ACTIVE', updated_at=now() " +
-                                "WHERE id=? AND store_key=? AND id_scope=?")) {
-                    statement.setObject(1, jobId);
-                    statement.setString(2, storeKey);
-                    statement.setInt(3, idScope);
-                    statement.executeUpdate();
-                }
-                connection.commit();
-            } catch (Exception e) {
-                connection.rollback();
-                throw e;
-            } finally {
-                connection.setAutoCommit(oldAutoCommit);
-            }
-            if (resourceConfig.isParquetPrimary()) {
-                try (Statement analyze = connection.createStatement()) {
-                    analyze.execute("ANALYZE oscar_obs_stage_owner");
+                if (resourceConfig.isParquetPrimary()) {
+                    try (Statement analyze = connection.createStatement()) {
+                        analyze.execute("ANALYZE oscar_obs_stage_owner");
+                    }
                 }
             }
         } catch (Exception e) {
@@ -1249,15 +1234,66 @@ public final class ArchiveCatalog {
         }
     }
 
-    private static final int PARQUET_PRIMARY_ACTIVATION_BATCH_SIZE = 5_000;
+    private static final int ACTIVATION_BATCH_SIZE = 5_000;
+
+    @FunctionalInterface
+    private interface ActivationBatchExecutor {
+        int execute(java.sql.Array obsIds, java.sql.Array dsIds, java.sql.Array foiIds,
+                    java.sql.Array phenTimes, java.sql.Array resTimes, java.sql.Array sha256s)
+                throws SQLException;
+    }
+
+    /**
+     * Streams bounded {@code UNNEST} batches from {@link ActivationRowBuffer}
+     * with guaranteed JDBC {@link java.sql.Array} cleanup so both
+     * {@code PARQUET_PRIMARY} and legacy {@code HOT_RETENTION} activate
+     * generations with zero PostgreSQL temporary tables or temp-disk spills.
+     */
+    private static int executeActivationBatches(Connection connection, ActivationRowBuffer rows,
+                                                ActivationBatchExecutor executor) throws SQLException {
+        if (rows == null || rows.size() == 0)
+            return 0;
+        int total = 0;
+        for (int offset = 0; offset < rows.size(); offset += ACTIVATION_BATCH_SIZE) {
+            int len = Math.min(ACTIVATION_BATCH_SIZE, rows.size() - offset);
+            Long[] obsBatch = new Long[len];
+            Long[] dsBatch = new Long[len];
+            Long[] foiBatch = new Long[len];
+            String[] phenBatch = new String[len];
+            String[] resBatch = new String[len];
+            String[] shaBatch = new String[len];
+            rows.fillBatch(offset, len, obsBatch, dsBatch, foiBatch, phenBatch, resBatch, shaBatch);
+            java.sql.Array obsArr = null;
+            java.sql.Array dsArr = null;
+            java.sql.Array foiArr = null;
+            java.sql.Array phenArr = null;
+            java.sql.Array resArr = null;
+            java.sql.Array shaArr = null;
+            try {
+                obsArr = connection.createArrayOf("bigint", obsBatch);
+                dsArr = connection.createArrayOf("bigint", dsBatch);
+                foiArr = connection.createArrayOf("bigint", foiBatch);
+                phenArr = connection.createArrayOf("text", phenBatch);
+                resArr = connection.createArrayOf("text", resBatch);
+                shaArr = connection.createArrayOf("text", shaBatch);
+                total = Math.addExact(total, executor.execute(obsArr, dsArr, foiArr, phenArr, resArr, shaArr));
+            } finally {
+                freeQuietly(obsArr);
+                freeQuietly(dsArr);
+                freeQuietly(foiArr);
+                freeQuietly(phenArr);
+                freeQuietly(resArr);
+                freeQuietly(shaArr);
+            }
+        }
+        return total;
+    }
 
     /**
      * Marks staged rows in each attached child partition directly via bounded
      * {@code UNNEST} batches with cryptographic SHA-256 payload verification,
-     * completely eliminating the 255k-row {@code oscar_archive_activation_row}
-     * PostgreSQL temporary table, {@code ::jsonb} parses, and temp-disk spills
-     * while preserving exact {@code READ COMMITTED} optimistic concurrency
-     * protection against concurrent row mutations.
+     * preserving exact {@code READ COMMITTED} optimistic concurrency protection
+     * against concurrent row mutations with zero PostgreSQL temporary tables.
      */
     private int markParquetPrimaryStageOwners(Connection connection, String observations,
                                               ArchiveGeneration generation,
@@ -1284,53 +1320,71 @@ public final class ArchiveCatalog {
                     "AND o.phenomenontime>=? AND o.phenomenontime<? " +
                     "ON CONFLICT(store_key,id_scope,observation_id) DO NOTHING";
             try (PreparedStatement own = connection.prepareStatement(ownSql)) {
-                for (int offset = 0; offset < rows.size(); offset += PARQUET_PRIMARY_ACTIVATION_BATCH_SIZE) {
-                    int len = Math.min(PARQUET_PRIMARY_ACTIVATION_BATCH_SIZE, rows.size() - offset);
-                    Long[] obsBatch = new Long[len];
-                    Long[] dsBatch = new Long[len];
-                    Long[] foiBatch = new Long[len];
-                    String[] phenBatch = new String[len];
-                    String[] resBatch = new String[len];
-                    String[] shaBatch = new String[len];
-                    rows.fillBatch(offset, len, obsBatch, dsBatch, foiBatch, phenBatch, resBatch, shaBatch);
-                    java.sql.Array obsArr = null;
-                    java.sql.Array dsArr = null;
-                    java.sql.Array foiArr = null;
-                    java.sql.Array phenArr = null;
-                    java.sql.Array resArr = null;
-                    java.sql.Array shaArr = null;
-                    try {
-                        obsArr = connection.createArrayOf("bigint", obsBatch);
-                        dsArr = connection.createArrayOf("bigint", dsBatch);
-                        foiArr = connection.createArrayOf("bigint", foiBatch);
-                        phenArr = connection.createArrayOf("text", phenBatch);
-                        resArr = connection.createArrayOf("text", resBatch);
-                        shaArr = connection.createArrayOf("text", shaBatch);
-                        own.setString(1, observations);
-                        own.setInt(2, idScope);
-                        own.setString(3, child);
-                        own.setObject(4, generation.id());
-                        own.setArray(5, obsArr);
-                        own.setArray(6, dsArr);
-                        own.setArray(7, foiArr);
-                        own.setArray(8, phenArr);
-                        own.setArray(9, resArr);
-                        own.setArray(10, shaArr);
-                        UtcJdbcTime.setInstant(own, 11, generation.start());
-                        UtcJdbcTime.setInstant(own, 12, generation.end());
-                        marked = Math.addExact(marked, own.executeUpdate());
-                    } finally {
-                        freeQuietly(obsArr);
-                        freeQuietly(dsArr);
-                        freeQuietly(foiArr);
-                        freeQuietly(phenArr);
-                        freeQuietly(resArr);
-                        freeQuietly(shaArr);
-                    }
-                }
+                marked = Math.addExact(marked, executeActivationBatches(
+                        connection, rows, (obsArr, dsArr, foiArr, phenArr, resArr, shaArr) -> {
+                            own.setString(1, observations);
+                            own.setInt(2, idScope);
+                            own.setString(3, child);
+                            own.setObject(4, generation.id());
+                            own.setArray(5, obsArr);
+                            own.setArray(6, dsArr);
+                            own.setArray(7, foiArr);
+                            own.setArray(8, phenArr);
+                            own.setArray(9, resArr);
+                            own.setArray(10, shaArr);
+                            UtcJdbcTime.setInstant(own, 11, generation.start());
+                            UtcJdbcTime.setInstant(own, 12, generation.end());
+                            return own.executeUpdate();
+                        }));
             }
         }
         return marked;
+    }
+
+    /**
+     * Marks exported rows for legacy {@code HOT_RETENTION} stores using the
+     * exact same zero-temp-table {@code UNNEST} + SHA-256 verification engine
+     * used by {@code PARQUET_PRIMARY}.
+     */
+    private int markHotRetentionArchiveOwners(Connection connection, String observations,
+                                              String dataStreams, List<String> outputNames,
+                                              ArchiveGeneration generation,
+                                              ActivationRowBuffer rows) throws SQLException {
+        if (rows == null || rows.size() == 0)
+            return 0;
+        String markSql = "UPDATE " + observations + " o SET archivegenerationid=? " +
+                "FROM UNNEST(?::bigint[], ?::bigint[], ?::bigint[], ?::text[], ?::text[], ?::text[]) " +
+                "AS exported(observation_id, datastream_id, foi_id, phenomenon_time, result_time, result_sha256), " +
+                dataStreams + " d " +
+                "WHERE o.id=exported.observation_id AND d.id=o.datastreamid " +
+                "AND o.archivegenerationid IS NULL " +
+                "AND o.datastreamid=exported.datastream_id " +
+                "AND o.foiid IS NOT DISTINCT FROM exported.foi_id " +
+                "AND o.phenomenontime IS NOT DISTINCT FROM exported.phenomenon_time::timestamp " +
+                "AND o.resulttime IS NOT DISTINCT FROM exported.result_time::timestamp " +
+                "AND (CASE WHEN o.result IS NULL THEN NULL ELSE encode(sha256(convert_to(o.result::text, 'UTF8')), 'hex') END) " +
+                "IS NOT DISTINCT FROM exported.result_sha256 " +
+                "AND o.phenomenontime>=? AND o.phenomenontime<? " +
+                "AND d.data->>'outputName'=ANY (?)";
+        java.sql.Array outputNamesArr = connection.createArrayOf("text", outputNames.toArray());
+        try (PreparedStatement mark = connection.prepareStatement(markSql)) {
+            return executeActivationBatches(
+                    connection, rows, (obsArr, dsArr, foiArr, phenArr, resArr, shaArr) -> {
+                        mark.setObject(1, generation.id());
+                        mark.setArray(2, obsArr);
+                        mark.setArray(3, dsArr);
+                        mark.setArray(4, foiArr);
+                        mark.setArray(5, phenArr);
+                        mark.setArray(6, resArr);
+                        mark.setArray(7, shaArr);
+                        UtcJdbcTime.setInstant(mark, 8, generation.start());
+                        UtcJdbcTime.setInstant(mark, 9, generation.end());
+                        mark.setArray(10, outputNamesArr);
+                        return mark.executeUpdate();
+                    });
+        } finally {
+            freeQuietly(outputNamesArr);
+        }
     }
 
     private static void freeQuietly(java.sql.Array array) {
@@ -1507,32 +1561,21 @@ public final class ArchiveCatalog {
      * Streams the immutable export from DuckDB in a single pass, computing all
      * 26 per-stream summary counters, OCR Bloom sketches, event-UUID locators,
      * latest-observation candidates, and optional WGS-84 spatial envelopes in
-     * memory. For {@code PARQUET_PRIMARY}, populates an in-memory
-     * {@link ActivationRowBuffer} with UTF-8 SHA-256 result digests so
+     * memory without holding a PostgreSQL connection or creating temporary
+     * tables. When {@code collectActivationRows} is {@code true}, populates an
+     * in-memory {@link ActivationRowBuffer} with UTF-8 SHA-256 result digests so
      * activation verifies exact row immutability via bounded {@code UNNEST}
-     * batches with zero PostgreSQL temporary tables. For legacy
-     * {@code HOT_RETENTION} ({@code stageTempTable == true}), preserves the
-     * transaction-local {@code oscar_archive_activation_row} relation.
+     * batches across both {@code PARQUET_PRIMARY} and legacy
+     * {@code HOT_RETENTION} stores.
      */
-    private StagedExportSummary stageExportedRows(Connection postgres, Path parquetPath,
+    private StagedExportSummary stageExportedRows(Path parquetPath,
                                                   ArchiveGeneration generation,
-                                                  boolean stageTempTable,
                                                   boolean collectActivationRows) throws Exception {
-        if (stageTempTable) {
-            try (Statement create = postgres.createStatement()) {
-                create.execute("CREATE TEMP TABLE oscar_archive_activation_row (" +
-                        "observation_id bigint PRIMARY KEY, datastream_id bigint NOT NULL, foi_id bigint, " +
-                        "phenomenon_time timestamp, result_time timestamp, result_json jsonb) ON COMMIT DROP");
-            }
-        }
         ActivationRowBuffer activationRows = collectActivationRows
                 ? new ActivationRowBuffer((int) Math.min(Math.max(16L, generation.rowCount()), 1_048_576L))
                 : null;
         MessageDigest rowDigest = collectActivationRows ? MessageDigest.getInstance("SHA-256") : null;
 
-        String insert = "INSERT INTO oscar_archive_activation_row(" +
-                "observation_id,datastream_id,foi_id,phenomenon_time,result_time,result_json) " +
-                "VALUES (?,?,?,?::timestamp,?::timestamp,?::jsonb)";
         long count = 0;
         long minimumId = Long.MAX_VALUE;
         long maximumId = Long.MIN_VALUE;
@@ -1550,10 +1593,8 @@ public final class ArchiveCatalog {
             String select = "SELECT id_scope, id_value, datastream_scope, datastream_id, foi_scope, foi_id, " +
                     "phenomenon_time, result_time, result_json, archive_version, profile " +
                     "FROM read_parquet('" + parquet + "')";
-            PreparedStatement stage = stageTempTable ? postgres.prepareStatement(insert) : null;
             try (Statement read = duckSession.connection().createStatement();
-                 ResultSet rows = read.executeQuery(select);
-                 PreparedStatement stageCloseable = stage) {
+                 ResultSet rows = read.executeQuery(select)) {
                 while (rows.next()) {
                     int exportedIdScope = rows.getInt(1);
                     long observationId = rows.getLong(2);
@@ -1601,46 +1642,16 @@ public final class ArchiveCatalog {
                                 observationId, dataStreamId, foiId, phenomenonTime, resultTime,
                                 resultJson, rowDigest);
                     }
-                    if (stageCloseable != null) {
-                        stageCloseable.setLong(1, observationId);
-                        stageCloseable.setLong(2, dataStreamId);
-                        if (foiId == null)
-                            stageCloseable.setNull(3, Types.BIGINT);
-                        else
-                            stageCloseable.setLong(3, foiId);
-                        if (phenomenonTime == null)
-                            stageCloseable.setNull(4, Types.TIMESTAMP);
-                        else
-                            UtcJdbcTime.setInstant(stageCloseable, 4, phenomenonTime);
-                        if (resultTime == null)
-                            stageCloseable.setNull(5, Types.TIMESTAMP);
-                        else
-                            UtcJdbcTime.setInstant(stageCloseable, 5, resultTime);
-                        if (resultJson == null)
-                            stageCloseable.setNull(6, Types.VARCHAR);
-                        else
-                            stageCloseable.setString(6, resultJson);
-                        stageCloseable.addBatch();
-                    }
 
                     count++;
                     minimumId = Math.min(minimumId, observationId);
                     maximumId = Math.max(maximumId, observationId);
-                    if (stageCloseable != null && count % 5_000 == 0)
-                        stageCloseable.executeBatch();
                 }
-                if (stageCloseable != null)
-                    stageCloseable.executeBatch();
             }
         }
         if (count != generation.rowCount() || minimumId != generation.minimumId() ||
                 maximumId != generation.maximumId())
             throw new IllegalStateException("Archive activation ledger count/range does not match its generation");
-        if (stageTempTable) {
-            try (Statement analyze = postgres.createStatement()) {
-                analyze.execute("ANALYZE oscar_archive_activation_row");
-            }
-        }
         Map<Long, StreamSummaryCounters> summaries = new HashMap<>(accumulators.size() * 2);
         for (Map.Entry<Long, ArchiveStreamStatsAccumulator> entry : accumulators.entrySet()) {
             summaries.put(entry.getKey(), entry.getValue().finish());
@@ -3063,37 +3074,39 @@ public final class ArchiveCatalog {
             }
         }
         for (ArchiveGeneration generation : stillPending) {
-            try (Connection connection = connections.open()) {
-                boolean oldAutoCommit = connection.getAutoCommit();
-                connection.setAutoCommit(false);
-                try {
-                    Path normalizedRoot = archiveRoot.toAbsolutePath().normalize();
-                    Path parquetPath = normalizedRoot.resolve(generation.objectPath()).normalize();
-                    if (!parquetPath.startsWith(normalizedRoot))
-                        throw new IllegalStateException("Archive object path escapes root");
-                    StagedExportSummary staged = stageExportedRows(connection, parquetPath, generation, false, false);
-                    if (staged.minResultTime() != null || staged.maxResultTime() != null) {
-                        try (PreparedStatement updateBounds = connection.prepareStatement(
-                                "UPDATE oscar_archive_generation " +
-                                        "SET min_result_time = COALESCE(min_result_time, ?), " +
-                                        "max_result_time = COALESCE(max_result_time, ?) " +
-                                        "WHERE id=? AND store_key=? AND id_scope=?")) {
-                            UtcJdbcTime.setInstant(updateBounds, 1, staged.minResultTime());
-                            UtcJdbcTime.setInstant(updateBounds, 2, staged.maxResultTime());
-                            updateBounds.setObject(3, generation.id());
-                            updateBounds.setString(4, storeKey);
-                            updateBounds.setInt(5, idScope);
-                            updateBounds.executeUpdate();
+            try {
+                Path normalizedRoot = archiveRoot.toAbsolutePath().normalize();
+                Path parquetPath = normalizedRoot.resolve(generation.objectPath()).normalize();
+                if (!parquetPath.startsWith(normalizedRoot))
+                    throw new IllegalStateException("Archive object path escapes root");
+                StagedExportSummary staged = stageExportedRows(parquetPath, generation, false);
+                try (Connection connection = connections.open()) {
+                    boolean oldAutoCommit = connection.getAutoCommit();
+                    connection.setAutoCommit(false);
+                    try {
+                        if (staged.minResultTime() != null || staged.maxResultTime() != null) {
+                            try (PreparedStatement updateBounds = connection.prepareStatement(
+                                    "UPDATE oscar_archive_generation " +
+                                            "SET min_result_time = COALESCE(min_result_time, ?), " +
+                                            "max_result_time = COALESCE(max_result_time, ?) " +
+                                            "WHERE id=? AND store_key=? AND id_scope=?")) {
+                                UtcJdbcTime.setInstant(updateBounds, 1, staged.minResultTime());
+                                UtcJdbcTime.setInstant(updateBounds, 2, staged.maxResultTime());
+                                updateBounds.setObject(3, generation.id());
+                                updateBounds.setString(4, storeKey);
+                                updateBounds.setInt(5, idScope);
+                                updateBounds.executeUpdate();
+                            }
                         }
+                        populateGenerationSummariesAndLatest(connection, generation, staged);
+                        markGenerationsBackfillFlag(connection, List.of(generation.id()), BACKFILL_FLAG_GEN_SUMMARY);
+                        connection.commit();
+                        backfilled++;
+                    } catch (Exception ignored) {
+                        connection.rollback();
+                    } finally {
+                        connection.setAutoCommit(oldAutoCommit);
                     }
-                    populateGenerationSummariesAndLatest(connection, generation, staged);
-                    markGenerationsBackfillFlag(connection, List.of(generation.id()), BACKFILL_FLAG_GEN_SUMMARY);
-                    connection.commit();
-                    backfilled++;
-                } catch (Exception ignored) {
-                    connection.rollback();
-                } finally {
-                    connection.setAutoCommit(oldAutoCommit);
                 }
             } catch (Exception ignored) {
                 // Best-effort background backfill; skips missing/corrupt test fixtures.
