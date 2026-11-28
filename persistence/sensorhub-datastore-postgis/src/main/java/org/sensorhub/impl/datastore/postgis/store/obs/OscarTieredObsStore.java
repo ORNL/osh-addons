@@ -1054,19 +1054,19 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                     String sql;
                     if (rawEvents) {
                         sql = "SELECT o.phenomenontime FROM " + fromClause +
-                                " JOIN " + getDataStreams().getDatastoreName() + " d ON d.id=o.datastreamid " +
-                                "WHERE NOT EXISTS (SELECT 1 FROM oscar_obs_stage_owner owner " +
+                                " WHERE NOT EXISTS (SELECT 1 FROM oscar_obs_stage_owner owner " +
                                 "WHERE owner.store_key=? AND owner.id_scope=? AND owner.observation_id=o.id) " +
                                 "AND o.phenomenontime < ? " +
-                                "AND COALESCE(d.data->>'outputName', '') = ANY (?) " +
+                                "AND o.datastreamid = ANY (ARRAY(SELECT id FROM " + getDataStreams().getDatastoreName() +
+                                " WHERE COALESCE(data->>'outputName', '') = ANY (?))) " +
                                 "ORDER BY o.phenomenontime ASC NULLS FIRST, o.id ASC LIMIT 1";
                     } else if (rawTelemetry) {
                         sql = "SELECT o.phenomenontime FROM " + fromClause +
-                                " LEFT JOIN " + getDataStreams().getDatastoreName() + " d ON d.id=o.datastreamid " +
-                                "WHERE NOT EXISTS (SELECT 1 FROM oscar_obs_stage_owner owner " +
+                                " WHERE NOT EXISTS (SELECT 1 FROM oscar_obs_stage_owner owner " +
                                 "WHERE owner.store_key=? AND owner.id_scope=? AND owner.observation_id=o.id) " +
                                 "AND o.phenomenontime < ? " +
-                                "AND NOT (COALESCE(d.data->>'outputName', '') = ANY (?)) " +
+                                "AND NOT (o.datastreamid = ANY (ARRAY(SELECT id FROM " + getDataStreams().getDatastoreName() +
+                                " WHERE COALESCE(data->>'outputName', '') = ANY (?)))) " +
                                 "ORDER BY o.phenomenontime ASC NULLS FIRST, o.id ASC LIMIT 1";
                     } else {
                         sql = "SELECT o.phenomenontime FROM " + fromClause +

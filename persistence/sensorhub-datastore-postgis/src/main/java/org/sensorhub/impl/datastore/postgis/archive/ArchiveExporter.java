@@ -237,20 +237,20 @@ public final class ArchiveExporter {
             if (rawEvents) {
                 query = "SELECT o.id, o.datastreamid, o.foiid, o.phenomenontime, o.resulttime, o.result::text " +
                         "FROM " + fromClause +
-                        " JOIN " + dataStreamTable + " d ON d.id=o.datastreamid " +
-                        "WHERE NOT EXISTS (SELECT 1 FROM oscar_obs_stage_owner owner " +
+                        " WHERE NOT EXISTS (SELECT 1 FROM oscar_obs_stage_owner owner " +
                         "WHERE owner.store_key=? AND owner.id_scope=? AND owner.observation_id=o.id) " +
                         "AND o.phenomenontime >= ? AND o.phenomenontime < ? " +
-                        "AND COALESCE(d.data->>'outputName', '') = ANY (?) " +
+                        "AND o.datastreamid = ANY (ARRAY(SELECT id FROM " + dataStreamTable +
+                        " WHERE COALESCE(data->>'outputName', '') = ANY (?))) " +
                         "ORDER BY o.phenomenontime ASC NULLS FIRST, o.id ASC LIMIT ?";
             } else if (rawTelemetry) {
                 query = "SELECT o.id, o.datastreamid, o.foiid, o.phenomenontime, o.resulttime, o.result::text " +
                         "FROM " + fromClause +
-                        " LEFT JOIN " + dataStreamTable + " d ON d.id=o.datastreamid " +
-                        "WHERE NOT EXISTS (SELECT 1 FROM oscar_obs_stage_owner owner " +
+                        " WHERE NOT EXISTS (SELECT 1 FROM oscar_obs_stage_owner owner " +
                         "WHERE owner.store_key=? AND owner.id_scope=? AND owner.observation_id=o.id) " +
                         "AND o.phenomenontime >= ? AND o.phenomenontime < ? " +
-                        "AND NOT (COALESCE(d.data->>'outputName', '') = ANY (?)) " +
+                        "AND NOT (o.datastreamid = ANY (ARRAY(SELECT id FROM " + dataStreamTable +
+                        " WHERE COALESCE(data->>'outputName', '') = ANY (?)))) " +
                         "ORDER BY o.phenomenontime ASC NULLS FIRST, o.id ASC LIMIT ?";
             } else {
                 query = "SELECT o.id, o.datastreamid, o.foiid, o.phenomenontime, o.resulttime, o.result::text " +
