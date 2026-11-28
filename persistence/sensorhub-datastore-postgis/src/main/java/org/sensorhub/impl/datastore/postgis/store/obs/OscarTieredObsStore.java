@@ -4,12 +4,15 @@ import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.google.gson.JsonParser;
 import net.opengis.swe.v20.DataBlock;
+import org.locationtech.jts.geom.Envelope;
+import org.locationtech.jts.geom.Geometry;
 import org.postgresql.util.PGobject;
 import org.sensorhub.api.common.BigId;
 import org.sensorhub.api.data.IDataStreamInfo;
 import org.sensorhub.api.data.IObsData;
 import org.sensorhub.api.data.ObsData;
 import org.sensorhub.api.datastore.DataStoreException;
+import org.sensorhub.api.datastore.SpatialFilter;
 import org.sensorhub.api.datastore.TemporalFilter;
 import org.sensorhub.api.datastore.feature.FoiFilter;
 import org.sensorhub.api.datastore.obs.DataStreamFilter;
@@ -1963,8 +1966,41 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
             effectiveCandidates = archiveCatalog.pruneOcrCandidates(
                     effectiveCandidates, dataStreams, filter.getCQLFilter());
         }
+        if (!effectiveCandidates.isEmpty() && filter.getPhenomenonLocation() != null) {
+            effectiveCandidates = pruneSpatialCandidates(
+                    effectiveCandidates, dataStreams, filter.getPhenomenonLocation());
+        }
         return streamColdBasesFromPreprunedCandidates(
                 effectiveCandidates, filter, readerLimit, dataStreams, fois, hasMutations, mutationBatchSize);
+    }
+
+    private List<ArchiveGeneration> pruneSpatialCandidates(
+            List<ArchiveGeneration> candidates,
+            Set<Long> dataStreams,
+            SpatialFilter spatial) {
+        if (candidates.isEmpty() || spatial == null)
+            return candidates;
+        SpatialFilter.SpatialOp op = spatial.getOperator();
+        if (op == SpatialFilter.SpatialOp.DISJOINT || op == SpatialFilter.SpatialOp.WITHIN_DISTANCE)
+            return candidates;
+        Geometry roi = spatial.getRoi();
+        if (roi == null || roi.isEmpty())
+            return candidates;
+        Envelope env = roi.getEnvelopeInternal();
+        if (env == null || env.isNull())
+            return candidates;
+        double minLon = env.getMinX();
+        double maxLon = env.getMaxX();
+        double minLat = env.getMinY();
+        double maxLat = env.getMaxY();
+        if (!Double.isFinite(minLat) || !Double.isFinite(maxLat)
+                || !Double.isFinite(minLon) || !Double.isFinite(maxLon)
+                || minLat < -90.0 || maxLat > 90.0 || minLat > maxLat
+                || minLon < -180.0 || maxLon > 180.0 || minLon > maxLon) {
+            return candidates;
+        }
+        return archiveCatalog.pruneDisjointSpatialGenerations(
+                candidates, dataStreams, minLat, maxLat, minLon, maxLon);
     }
 
     private Stream<Entry<BigId, IObsData>> streamColdBasesFromPreprunedCandidates(

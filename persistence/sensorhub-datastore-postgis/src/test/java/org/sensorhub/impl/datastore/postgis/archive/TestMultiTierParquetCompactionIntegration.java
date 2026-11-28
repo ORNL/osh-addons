@@ -2353,6 +2353,31 @@ public class TestMultiTierParquetCompactionIntegration {
         commitStore(store);
         assertTrue(catalog.selectLatestSpatialPositions(
                 Set.of(mobilePacificStream.getIdAsLong()), null, null, null, null).isEmpty());
+
+        // Conservative pruneDisjointSpatialGenerations drops disjoint spatial generations while preserving
+        // both intersecting spatial generations AND non-spatial fixed-portal generations (NULL bounds).
+        Instant h2 = dayD.plus(2, ChronoUnit.HOURS);
+        store.add(eventOccupancyObs(fixedOccStream, h2.plusSeconds(10), h2.plusSeconds(10),
+                "fixed-null-bounds-occ", true, false, 100, 1, 0, 0));
+        commitStore(store);
+        ArchiveGeneration fixedNullBoundsGen = store.archiveWindow(
+                h2, h2.plus(30, ChronoUnit.MINUTES), TieredArchiveConfig.PROFILE_RAW_EVENTS).orElseThrow();
+        List<ArchiveGeneration> allCandidates = List.of(postCompactOak.get(0), fixedNullBoundsGen);
+        // Querying the spatial mobile stream in Europe (disjoint from Oak Ridge 35.9N, -84.3W) prunes postCompactOak!
+        List<ArchiveGeneration> mobileEuropePruned = catalog.pruneDisjointSpatialGenerations(
+                List.of(postCompactOak.get(0)), Set.of(mobileOakRidgeStream.getIdAsLong()),
+                48.0, 50.0, 2.0, 4.0);
+        assertTrue(mobileEuropePruned.isEmpty());
+        // Querying the spatial mobile stream around Oak Ridge keeps postCompactOak!
+        List<ArchiveGeneration> mobileOakKept = catalog.pruneDisjointSpatialGenerations(
+                List.of(postCompactOak.get(0)), Set.of(mobileOakRidgeStream.getIdAsLong()),
+                35.90, 35.96, -84.35, -84.25);
+        assertEquals(1, mobileOakKept.size());
+        // Querying fixed non-spatial stream (NULL bounds) conservatively keeps both generations even for Europe bbox!
+        List<ArchiveGeneration> fixedConservative = catalog.pruneDisjointSpatialGenerations(
+                allCandidates, Set.of(fixedOccStream.getIdAsLong()),
+                48.0, 50.0, 2.0, 4.0);
+        assertEquals(2, fixedConservative.size());
     }
 
     private static BigId addMobileLocationStream(OscarTieredObsStore store, long sysNum, String outputName)

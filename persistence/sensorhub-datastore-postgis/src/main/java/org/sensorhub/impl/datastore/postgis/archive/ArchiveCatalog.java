@@ -20,8 +20,12 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -1125,7 +1129,9 @@ public final class ArchiveCatalog {
             try {
                 String observations = safeIdentifier(observationTable);
                 String dataStreams = safeIdentifier(dataStreamTable);
-                StagedExportSummary staged = stageExportedRows(connection, parquetPath, generation, true);
+                boolean parquetPrimary = resourceConfig.isParquetPrimary();
+                StagedExportSummary staged = stageExportedRows(
+                        connection, parquetPath, generation, !parquetPrimary, parquetPrimary);
                 Instant maxResultTime = staged.maxResultTime();
                 Instant minResultTime = staged.minResultTime();
                 // Staging does not touch mutable PostgreSQL rows.  Acquire the
@@ -1135,8 +1141,9 @@ public final class ArchiveCatalog {
                 // every mutation that committed before this lock was granted.
                 lockForActivation(connection);
                 int marked;
-                if (resourceConfig.isParquetPrimary()) {
-                    marked = markParquetPrimaryStageOwners(connection, observations, generation);
+                if (parquetPrimary) {
+                    marked = markParquetPrimaryStageOwners(
+                            connection, observations, generation, staged.activationRows());
                 } else {
                     String markSql = "UPDATE " + observations + " o SET archivegenerationid=? " +
                             "FROM oscar_archive_activation_row exported, " + dataStreams + " d " +
@@ -1242,40 +1249,206 @@ public final class ArchiveCatalog {
         }
     }
 
+    private static final int PARQUET_PRIMARY_ACTIVATION_BATCH_SIZE = 5_000;
+
     /**
-     * Marks staged rows in each attached child partition directly rather than
-     * scanning the parent inheritance tree or joining {@code oscar_obs_stage_owner}
-     * against itself during {@code INSERT}. The primary-key {@code ON CONFLICT DO NOTHING}
-     * clause enforces exact single-owner assignment in O(n log n) via B-tree index
-     * lookup without triggering a quadratic sequential scan when {@code relpages=0}.
+     * Marks staged rows in each attached child partition directly via bounded
+     * {@code UNNEST} batches with cryptographic SHA-256 payload verification,
+     * completely eliminating the 255k-row {@code oscar_archive_activation_row}
+     * PostgreSQL temporary table, {@code ::jsonb} parses, and temp-disk spills
+     * while preserving exact {@code READ COMMITTED} optimistic concurrency
+     * protection against concurrent row mutations.
      */
     private int markParquetPrimaryStageOwners(Connection connection, String observations,
-                                              ArchiveGeneration generation) throws SQLException {
+                                              ArchiveGeneration generation,
+                                              ActivationRowBuffer rows) throws SQLException {
+        if (rows == null || rows.size() == 0)
+            return 0;
         List<String> attachedChildren = attachedStageChildTables(connection, observations, idScope);
         int marked = 0;
         for (String child : attachedChildren) {
+            if (marked >= generation.rowCount())
+                break;
             String ownSql = "INSERT INTO oscar_obs_stage_owner(" +
                     "store_key,id_scope,child_table,observation_id,generation_id) " +
                     "SELECT ?,?,?,o.id,? FROM ONLY " + child + " o " +
-                    "JOIN oscar_archive_activation_row exported ON o.id=exported.observation_id " +
+                    "JOIN UNNEST(?::bigint[], ?::bigint[], ?::bigint[], ?::text[], ?::text[], ?::text[]) " +
+                    "AS exported(observation_id, datastream_id, foi_id, phenomenon_time, result_time, result_sha256) " +
+                    "ON o.id=exported.observation_id " +
                     "WHERE o.datastreamid=exported.datastream_id " +
                     "AND o.foiid IS NOT DISTINCT FROM exported.foi_id " +
-                    "AND o.phenomenontime IS NOT DISTINCT FROM exported.phenomenon_time " +
-                    "AND o.resulttime IS NOT DISTINCT FROM exported.result_time " +
-                    "AND o.result IS NOT DISTINCT FROM exported.result_json " +
+                    "AND o.phenomenontime IS NOT DISTINCT FROM exported.phenomenon_time::timestamp " +
+                    "AND o.resulttime IS NOT DISTINCT FROM exported.result_time::timestamp " +
+                    "AND (CASE WHEN o.result IS NULL THEN NULL ELSE encode(sha256(convert_to(o.result::text, 'UTF8')), 'hex') END) " +
+                    "IS NOT DISTINCT FROM exported.result_sha256 " +
                     "AND o.phenomenontime>=? AND o.phenomenontime<? " +
                     "ON CONFLICT(store_key,id_scope,observation_id) DO NOTHING";
             try (PreparedStatement own = connection.prepareStatement(ownSql)) {
-                own.setString(1, observations);
-                own.setInt(2, idScope);
-                own.setString(3, child);
-                own.setObject(4, generation.id());
-                UtcJdbcTime.setInstant(own, 5, generation.start());
-                UtcJdbcTime.setInstant(own, 6, generation.end());
-                marked = Math.addExact(marked, own.executeUpdate());
+                for (int offset = 0; offset < rows.size(); offset += PARQUET_PRIMARY_ACTIVATION_BATCH_SIZE) {
+                    int len = Math.min(PARQUET_PRIMARY_ACTIVATION_BATCH_SIZE, rows.size() - offset);
+                    Long[] obsBatch = new Long[len];
+                    Long[] dsBatch = new Long[len];
+                    Long[] foiBatch = new Long[len];
+                    String[] phenBatch = new String[len];
+                    String[] resBatch = new String[len];
+                    String[] shaBatch = new String[len];
+                    rows.fillBatch(offset, len, obsBatch, dsBatch, foiBatch, phenBatch, resBatch, shaBatch);
+                    java.sql.Array obsArr = null;
+                    java.sql.Array dsArr = null;
+                    java.sql.Array foiArr = null;
+                    java.sql.Array phenArr = null;
+                    java.sql.Array resArr = null;
+                    java.sql.Array shaArr = null;
+                    try {
+                        obsArr = connection.createArrayOf("bigint", obsBatch);
+                        dsArr = connection.createArrayOf("bigint", dsBatch);
+                        foiArr = connection.createArrayOf("bigint", foiBatch);
+                        phenArr = connection.createArrayOf("text", phenBatch);
+                        resArr = connection.createArrayOf("text", resBatch);
+                        shaArr = connection.createArrayOf("text", shaBatch);
+                        own.setString(1, observations);
+                        own.setInt(2, idScope);
+                        own.setString(3, child);
+                        own.setObject(4, generation.id());
+                        own.setArray(5, obsArr);
+                        own.setArray(6, dsArr);
+                        own.setArray(7, foiArr);
+                        own.setArray(8, phenArr);
+                        own.setArray(9, resArr);
+                        own.setArray(10, shaArr);
+                        UtcJdbcTime.setInstant(own, 11, generation.start());
+                        UtcJdbcTime.setInstant(own, 12, generation.end());
+                        marked = Math.addExact(marked, own.executeUpdate());
+                    } finally {
+                        freeQuietly(obsArr);
+                        freeQuietly(dsArr);
+                        freeQuietly(foiArr);
+                        freeQuietly(phenArr);
+                        freeQuietly(resArr);
+                        freeQuietly(shaArr);
+                    }
+                }
             }
         }
         return marked;
+    }
+
+    private static void freeQuietly(java.sql.Array array) {
+        if (array != null) {
+            try {
+                array.free();
+            } catch (SQLException ignored) {
+            }
+        }
+    }
+
+    /**
+     * Compact flat-array buffer holding exported row identities and UTF-8 SHA-256
+     * result digests for zero-temp-table {@code PARQUET_PRIMARY} activation.
+     */
+    private static final class ActivationRowBuffer {
+        private static final HexFormat HEX = HexFormat.of();
+        private long[] obsIds;
+        private long[] dsIds;
+        private long[] foiIds;
+        private boolean[] hasFoi;
+        private long[] phenSec;
+        private int[] phenNano;
+        private boolean[] hasPhen;
+        private long[] resSec;
+        private int[] resNano;
+        private boolean[] hasRes;
+        private byte[] sha256Flat;
+        private boolean[] hasResult;
+        private int size;
+
+        ActivationRowBuffer(int initialCapacity) {
+            int cap = Math.max(16, initialCapacity);
+            this.obsIds = new long[cap];
+            this.dsIds = new long[cap];
+            this.foiIds = new long[cap];
+            this.hasFoi = new boolean[cap];
+            this.phenSec = new long[cap];
+            this.phenNano = new int[cap];
+            this.hasPhen = new boolean[cap];
+            this.resSec = new long[cap];
+            this.resNano = new int[cap];
+            this.hasRes = new boolean[cap];
+            this.sha256Flat = new byte[cap * 32];
+            this.hasResult = new boolean[cap];
+        }
+
+        void add(long obsId, long dsId, Long foiId, Instant phen, Instant res,
+                 String resultJson, MessageDigest sha256) {
+            if (size == obsIds.length) {
+                int next = obsIds.length + (obsIds.length >>> 1) + 16;
+                obsIds = Arrays.copyOf(obsIds, next);
+                dsIds = Arrays.copyOf(dsIds, next);
+                foiIds = Arrays.copyOf(foiIds, next);
+                hasFoi = Arrays.copyOf(hasFoi, next);
+                phenSec = Arrays.copyOf(phenSec, next);
+                phenNano = Arrays.copyOf(phenNano, next);
+                hasPhen = Arrays.copyOf(hasPhen, next);
+                resSec = Arrays.copyOf(resSec, next);
+                resNano = Arrays.copyOf(resNano, next);
+                hasRes = Arrays.copyOf(hasRes, next);
+                sha256Flat = Arrays.copyOf(sha256Flat, next * 32);
+                hasResult = Arrays.copyOf(hasResult, next);
+            }
+            int idx = size++;
+            obsIds[idx] = obsId;
+            dsIds[idx] = dsId;
+            if (foiId != null) {
+                hasFoi[idx] = true;
+                foiIds[idx] = foiId;
+            }
+            if (phen != null) {
+                hasPhen[idx] = true;
+                phenSec[idx] = phen.getEpochSecond();
+                phenNano[idx] = phen.getNano();
+            }
+            if (res != null) {
+                hasRes[idx] = true;
+                resSec[idx] = res.getEpochSecond();
+                resNano[idx] = res.getNano();
+            }
+            if (resultJson != null) {
+                hasResult[idx] = true;
+                sha256.reset();
+                byte[] digest = sha256.digest(resultJson.getBytes(StandardCharsets.UTF_8));
+                System.arraycopy(digest, 0, sha256Flat, idx * 32, 32);
+            }
+        }
+
+        int size() {
+            return size;
+        }
+
+        void fillBatch(int offset, int len,
+                       Long[] obsOut, Long[] dsOut, Long[] foiOut,
+                       String[] phenOut, String[] resOut, String[] shaOut) {
+            for (int i = 0; i < len; i++) {
+                int idx = offset + i;
+                obsOut[i] = obsIds[idx];
+                dsOut[i] = dsIds[idx];
+                foiOut[i] = hasFoi[idx] ? foiIds[idx] : null;
+                phenOut[i] = hasPhen[idx]
+                        ? DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(
+                                LocalDateTime.ofInstant(
+                                        Instant.ofEpochSecond(phenSec[idx], phenNano[idx]),
+                                        ZoneOffset.UTC))
+                        : null;
+                resOut[i] = hasRes[idx]
+                        ? DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(
+                                LocalDateTime.ofInstant(
+                                        Instant.ofEpochSecond(resSec[idx], resNano[idx]),
+                                        ZoneOffset.UTC))
+                        : null;
+                shaOut[i] = hasResult[idx]
+                        ? HEX.formatHex(sha256Flat, idx * 32, (idx + 1) * 32)
+                        : null;
+            }
+        }
     }
 
     /**
@@ -1327,21 +1500,24 @@ public final class ArchiveCatalog {
             Instant maxResultTime,
             Map<Long, StreamSummaryCounters> streamSummaries,
             List<StreamLatestCandidate> latestByStream,
-            List<EventLocatorCandidate> eventLocators) {}
+            List<EventLocatorCandidate> eventLocators,
+            ActivationRowBuffer activationRows) {}
 
     /**
      * Streams the immutable export from DuckDB in a single pass, computing all
      * 26 per-stream summary counters, OCR Bloom sketches, event-UUID locators,
      * latest-observation candidates, and optional WGS-84 spatial envelopes in
-     * memory. When {@code stageTempTable} is {@code true}, also populates the
-     * transaction-local {@code oscar_archive_activation_row} relation so
-     * activation can compare every mutable source value atomically under normal
-     * READ COMMITTED rules without issuing secondary 255k-row PostgreSQL
-     * aggregation scans or temp-disk sorts.
+     * memory. For {@code PARQUET_PRIMARY}, populates an in-memory
+     * {@link ActivationRowBuffer} with UTF-8 SHA-256 result digests so
+     * activation verifies exact row immutability via bounded {@code UNNEST}
+     * batches with zero PostgreSQL temporary tables. For legacy
+     * {@code HOT_RETENTION} ({@code stageTempTable == true}), preserves the
+     * transaction-local {@code oscar_archive_activation_row} relation.
      */
     private StagedExportSummary stageExportedRows(Connection postgres, Path parquetPath,
                                                   ArchiveGeneration generation,
-                                                  boolean stageTempTable) throws Exception {
+                                                  boolean stageTempTable,
+                                                  boolean collectActivationRows) throws Exception {
         if (stageTempTable) {
             try (Statement create = postgres.createStatement()) {
                 create.execute("CREATE TEMP TABLE oscar_archive_activation_row (" +
@@ -1349,6 +1525,10 @@ public final class ArchiveCatalog {
                         "phenomenon_time timestamp, result_time timestamp, result_json jsonb) ON COMMIT DROP");
             }
         }
+        ActivationRowBuffer activationRows = collectActivationRows
+                ? new ActivationRowBuffer((int) Math.min(Math.max(16L, generation.rowCount()), 1_048_576L))
+                : null;
+        MessageDigest rowDigest = collectActivationRows ? MessageDigest.getInstance("SHA-256") : null;
 
         String insert = "INSERT INTO oscar_archive_activation_row(" +
                 "observation_id,datastream_id,foi_id,phenomenon_time,result_time,result_json) " +
@@ -1416,6 +1596,11 @@ public final class ArchiveCatalog {
                                 ArchiveStreamStatsAccumulator::pickNewerLatest);
                     }
 
+                    if (activationRows != null) {
+                        activationRows.add(
+                                observationId, dataStreamId, foiId, phenomenonTime, resultTime,
+                                resultJson, rowDigest);
+                    }
                     if (stageCloseable != null) {
                         stageCloseable.setLong(1, observationId);
                         stageCloseable.setLong(2, dataStreamId);
@@ -1468,7 +1653,8 @@ public final class ArchiveCatalog {
                 maxResultTime,
                 summaries,
                 new ArrayList<>(latestByStream.values()),
-                locators);
+                locators,
+                activationRows);
     }
 
     private static void setNullableDouble(PreparedStatement stmt, int idx, Double value) throws SQLException {
@@ -2885,7 +3071,7 @@ public final class ArchiveCatalog {
                     Path parquetPath = normalizedRoot.resolve(generation.objectPath()).normalize();
                     if (!parquetPath.startsWith(normalizedRoot))
                         throw new IllegalStateException("Archive object path escapes root");
-                    StagedExportSummary staged = stageExportedRows(connection, parquetPath, generation, false);
+                    StagedExportSummary staged = stageExportedRows(connection, parquetPath, generation, false, false);
                     if (staged.minResultTime() != null || staged.maxResultTime() != null) {
                         try (PreparedStatement updateBounds = connection.prepareStatement(
                                 "UPDATE oscar_archive_generation " +
@@ -6616,6 +6802,83 @@ public final class ArchiveCatalog {
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot query archive generations by spatial bounding box", e);
         }
+    }
+
+    /**
+     * Conservatively prunes candidate generations whose matching stream schemas
+     * all carry non-null WGS-84 spatial bounds strictly disjoint from the
+     * requested bounding box (including antimeridian wrap). Generations with
+     * {@code NULL} spatial bounds (non-spatial fixed portals or legacy schemas)
+     * are preserved so no matching observation can ever be falsely pruned.
+     */
+    public List<ArchiveGeneration> pruneDisjointSpatialGenerations(
+            List<ArchiveGeneration> candidates,
+            Set<Long> dataStreamIds,
+            double minLat,
+            double maxLat,
+            double minLon,
+            double maxLon) {
+        if (candidates == null || candidates.isEmpty())
+            return List.of();
+        if (!Double.isFinite(minLat) || !Double.isFinite(maxLat)
+                || !Double.isFinite(minLon) || !Double.isFinite(maxLon)
+                || minLat < -90.0 || maxLat > 90.0 || minLat > maxLat
+                || minLon < -180.0 || minLon > 180.0 || maxLon < -180.0 || maxLon > 180.0) {
+            return candidates;
+        }
+        if (dataStreamIds != null && dataStreamIds.isEmpty())
+            return List.of();
+        boolean filterStreams = dataStreamIds != null;
+        boolean crossesAntimeridian = minLon > maxLon;
+        String lonPredicate = crossesAntimeridian
+                ? "(s.max_lon >= ? OR s.min_lon <= ?)"
+                : "(s.max_lon >= ? AND s.min_lon <= ?)";
+        StringBuilder sql = new StringBuilder(
+                "SELECT DISTINCT s.generation_id FROM oscar_archive_schema s " +
+                "WHERE s.generation_id = ANY (?::uuid[]) ");
+        if (filterStreams)
+            sql.append("AND s.datastream_id = ANY (?::bigint[]) ");
+        sql.append("AND (s.min_lat IS NULL OR s.max_lat IS NULL OR s.min_lon IS NULL OR s.max_lon IS NULL ")
+                .append("OR (s.max_lat >= ? AND s.min_lat <= ? AND ").append(lonPredicate).append("))");
+        UUID[] candidateIds = candidates.stream().map(ArchiveGeneration::id).distinct().toArray(UUID[]::new);
+        Set<UUID> kept = new HashSet<>(candidateIds.length * 2);
+        try (Connection connection = connections.open()) {
+            boolean oldReadOnly = connection.isReadOnly();
+            connection.setReadOnly(true);
+            java.sql.Array genArray = connection.createArrayOf("uuid", candidateIds);
+            java.sql.Array streamArray = filterStreams
+                    ? connection.createArrayOf("bigint", dataStreamIds.toArray(Long[]::new))
+                    : null;
+            try (PreparedStatement stmt = connection.prepareStatement(sql.toString())) {
+                int p = 1;
+                stmt.setArray(p++, genArray);
+                if (streamArray != null)
+                    stmt.setArray(p++, streamArray);
+                stmt.setDouble(p++, minLat);
+                stmt.setDouble(p++, maxLat);
+                stmt.setDouble(p++, minLon);
+                stmt.setDouble(p, maxLon);
+                try (ResultSet rs = stmt.executeQuery()) {
+                    while (rs.next()) {
+                        kept.add(rs.getObject(1, UUID.class));
+                    }
+                }
+            } finally {
+                freeQuietly(genArray);
+                freeQuietly(streamArray);
+                connection.setReadOnly(oldReadOnly);
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot prune disjoint spatial archive generations", e);
+        }
+        if (kept.size() == candidateIds.length)
+            return candidates;
+        List<ArchiveGeneration> filtered = new ArrayList<>(kept.size());
+        for (ArchiveGeneration gen : candidates) {
+            if (kept.contains(gen.id()))
+                filtered.add(gen);
+        }
+        return filtered;
     }
 
     /**
