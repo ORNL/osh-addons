@@ -1,60 +1,112 @@
-# Parquet-Primary Observation Mode (`v3.12.0`)
+# Parquet-Primary Observation Mode (`v4.0.0`)
 
-`OscarTieredObsSystemDatabase` supports an explicit `PARQUET_PRIMARY` mode for
-OSCAR databases. Ordinary PostGIS stores and the default `HOT_RETENTION` tiered
-mode (`RAW_GATED`) remain unchanged for backward compatibility.
+`PARQUET_PRIMARY` is the **sole supported tiered observation storage mode** in
+OSCAR `4.0.0` (`OscarTieredObsSystemDatabase`). Legacy `StorageMode.HOT_RETENTION`
+is `@Deprecated` and fails closed at startup in `TieredArchiveConfig.validate()`
+and `archiveCutoff()` (retaining `hotRetentionDays`, `intervalMinutes`, and
+`rollbackGraceDays` only as inert JSON config-deserialization fields). Ephemeral
+Hands-On Training Sandbox instances (`oscar-sandbox` on `:8444`) also run
+`"storageMode": "PARQUET_PRIMARY"` with `"enabled": false`, supporting full
+ephemeral CRUD with zero staging partitions and zero legacy GIN indexes, while
+ordinary non-tiered PostGIS stores remain unaffected.
 
-## Storage Architecture: Split-at-Export + Event-Only Multi-Tier Compaction
+## Storage Architecture: Split-at-Export, Live-Only `dailyFile` + Event-Only Multi-Tier Compaction
 
-In `PARQUET_PRIMARY`, PostgreSQL provides a short-lived, crash-recoverable
-30-minute landing layer (`oscar_obs_stage_partition`, `immutableStageWindowMinutes = 30`,
-`< 60` minute staging residence SLO). When each 30-minute UTC window closes and
-clears `parquetPrimaryArchiveDelayMinutes` (default `5` minutes),
-`ArchiveExporter` streams rows through a file-backed DuckDB session and native
-`DuckDBAppender` directly into two strictly complementary Parquet V2 profiles:
+In `PARQUET_PRIMARY`, **25** persisted operational, evidentiary, mobile, OCR,
+and EML outputs commit into a short-lived, crash-recoverable 30-minute landing
+layer (`oscar_obs_stage_partition`, `immutableStageWindowMinutes = 30`, `< 60`
+minute staging residence SLO), while `"dailyFile"` is configured in
+`archive.liveOnlyOutputNames: ["dailyFile"]` (`OscarTieredObsStore.add()`
+short-circuits live-only streams in `O(1)` before `BigId` allocation, JSON
+serialization, or PostgreSQL writes — `0` PostgreSQL rows, `0` WAL, `0` Parquet
+rows — while ConSys MQTT continues streaming live frames and
+`DailyFileJournalService` serves both today's unsealed journal and published
+daily CSVs via `/buckets/dailyfiles/dailyfile-slice`). `TieredArchiveConfig.validate()`
+automatically upgrades unmodified pre-`4.0` 26-output configurations in memory
+at startup while keeping historical `dailyFile` and `RAW_GATED` Parquet
+generations 100% readable (`union_by_name=true`). When each 30-minute UTC
+window closes and clears `parquetPrimaryArchiveDelayMinutes` (default `5`
+minutes), `ArchiveExporter` streams rows zero-spill directly off each pruned
+child table's `osg_*_time_id_asc_idx` index through a file-backed DuckDB
+`1.5.6.0` session and native `DuckDBAppender` into two strictly complementary
+Parquet V2 profiles:
 
 | Profile | Streams Included | Share of 50-Lane Rows | Parquet V2 Format & Indexing | Write Amplification | Compaction Lifecycle |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`RAW_EVENTS`** (`archive_version = 2`) | **9** searchable event/summary streams: `occupancy`, `alarm`, `adjudication`, `report`, `vehicleOcr`, `emlAnalysis`, `tamper`, `siteStatistics`, `nationalSummary` | `~1.3%` (`~150k` rows/day, `~1.8 MiB/day`) | 20 columns (11 base + 9 projected scalar columns), `ROW_GROUP_SIZE = 8192`, Split-Block Bloom filters (`0.01` FPR), full `oscar_archive_schema` summary counters, selective `ocr_bloom` | Compacted (`~1.8 MiB/day`) | Compacted at Day-1 into `DAILY_EVENTS`, then consolidated at Month+15d into `MONTHLY_EVENTS` |
-| **`RAW_TELEMETRY`** (`archive_version = 2`) | All non-event allowlisted streams (exact complement via `LEFT JOIN`): `gammaCounts`, `gammaThreshold`, `neutronCounts`, `dailyFile`, `connectionStatus`, `occupancyStatus`, `emlScanContextual`, `emlContextual`, `setupGamma`, `setupNeutron`, `speed`, `backgroundReport`, `foregroundReport`, `status`, `location`, `KromekDetectorRadiometricsV1Report`, `KromekSerialRadiometricStatusReport` | `~98.7%` (`~12.2M` rows/day, `~172 MiB/day`) | 11 base columns, `ROW_GROUP_SIZE = 65536`, ZSTD level 6, `effectiveTelemetryExportUncompressedBytes = 128 MiB` (at `256 MiB` DuckDB limit), `ocr_bloom = NULL` | **`1.0x` (Written once, NEVER rewritten)** | Permanent immutable 30-minute Parquet V2 files (`~3.6 MiB`/file, 1 file per 30m window on 50 lanes) |
-| **`DAILY_EVENTS`** (`archive_version = 2`) | Event streams compacted from sealed `RAW_EVENTS` (`window_end <= now - 2h`, `activated_at <= now - 2h`) | `~1.3%` | 20 columns, `ROW_GROUP_SIZE = 8192`, Split-Block Bloom filters (`0.01` FPR), folds settled overlays (`>= 2h`), explicit rollover ceilings (`1,000,000` rows / `192 MiB` uncompressed) | Event tier only | Consolidated into `MONTHLY_EVENTS` once month ends + 15d (`DAILY_EVENTS.activated_at <= now - 7d`) |
-| **`MONTHLY_EVENTS`** (`archive_version = 2`) | Event streams consolidated from sealed `DAILY_EVENTS` | `~1.3%` | 20 columns, `ROW_GROUP_SIZE = 16384`, Split-Block Bloom filters (`0.01` FPR), folds settled overlays (`>= 7d`), explicit rollover ceilings (`1,000,000` rows / `192 MiB` uncompressed), independent per-part defrag (`>= 64` settled overlays `>= 7d`) | Event tier only | Long-term monthly Parquet V2 event bundles (`date=YYYY-MM-01/profile=MONTHLY_EVENTS/`) |
-| **`RAW_GATED`** / **`DAILY_TELEMETRY`** (Legacy Compatibility) | Historical `3.11.x` / pre-split archives and `HOT_RETENTION` mode | N/A | Read-only transparent compatibility (`union_by_name=true` with V2 projected columns) | `1.0x` (Never triggers upgrade rewrite storm) | Preserved in place; retryable pre-upgrade `RAW_GATED` jobs drain cleanly before new split exports |
+| **`RAW_EVENTS`** (`archive_version = 2`) | **9** searchable event/summary streams: `occupancy`, `alarm`, `adjudication`, `report`, `vehicleOcr`, `emlAnalysis`, `tamper`, `siteStatistics`, `nationalSummary` | `~1.9%` (`~150k` rows/day, `~1.8 MiB/day`) | 20 columns (11 base + 9 projected scalar columns), `ROW_GROUP_SIZE = 8192`, Split-Block Bloom filters (`0.01` FPR), full `oscar_archive_schema` summary counters, selective `ocr_bloom` | Compacted (`~1.8 MiB/day`) | Compacted at Day-1 into `DAILY_EVENTS`, then consolidated at Month+15d into `MONTHLY_EVENTS` |
+| **`RAW_TELEMETRY`** (`archive_version = 2`) | **16** non-event persisted streams (exact complement via `ANY(ARRAY(SELECT id FROM obs_datastreams ...))`): `gammaCounts`, `gammaThreshold`, `neutronCounts`, `connectionStatus`, `occupancyStatus`, `emlScanContextual`, `emlContextual`, `setupGamma`, `setupNeutron`, `speed`, `backgroundReport`, `foregroundReport`, `status`, `location`, `KromekDetectorRadiometricsV1Report`, `KromekSerialRadiometricStatusReport` | `~98.1%` (`~7.9M` rows/day, `~165k` rows/30m window on 50 lanes — `~35%` lower than pre-`4.0` `255.6k` after moving `dailyFile` to `liveOnlyOutputNames`) | 11 base columns, `ROW_GROUP_SIZE = 65536`, ZSTD level 6, `effectiveTelemetryExportUncompressedBytes = 128 MiB` (at `256 MiB` DuckDB limit), `ocr_bloom = NULL` | **`1.0x` (Written once, NEVER rewritten)** | Permanent immutable 30-minute Parquet V2 files (1 file per 30m window on 50 lanes) |
+| **`DAILY_EVENTS`** (`archive_version = 2`) | Event streams compacted from sealed `RAW_EVENTS` (`window_end <= now - 2h`, `activated_at <= now - 2h`) | `~1.9%` | 20 columns, `ROW_GROUP_SIZE = 8192`, Split-Block Bloom filters (`0.01` FPR), folds settled overlays (`>= 2h`), explicit rollover ceilings (`1,000,000` rows / `192 MiB` uncompressed) | Event tier only | Consolidated into `MONTHLY_EVENTS` once month ends + 15d (`DAILY_EVENTS.activated_at <= now - 7d`) |
+| **`MONTHLY_EVENTS`** (`archive_version = 2`) | Event streams consolidated from sealed `DAILY_EVENTS` | `~1.9%` | 20 columns, `ROW_GROUP_SIZE = 16384`, Split-Block Bloom filters (`0.01` FPR), folds settled overlays (`>= 7d`), explicit rollover ceilings (`1,000,000` rows / `192 MiB` uncompressed), independent per-part defrag (`>= 64` settled overlays `>= 7d`) | Event tier only | Long-term monthly Parquet V2 event bundles (`date=YYYY-MM-01/profile=MONTHLY_EVENTS/`) |
+| **`RAW_GATED`** / **`DAILY_TELEMETRY`** (Legacy Archive Read Compatibility) | Historical pre-`4.0` `RAW_GATED`, `DAILY_TELEMETRY`, and archived `dailyFile` Parquet generations | N/A | Read-only transparent compatibility (`union_by_name=true` with V2 projected columns) | `1.0x` (Never triggers upgrade rewrite storm) | Preserved in place; retryable pre-upgrade `RAW_GATED` jobs drain cleanly before new split exports |
 
-### Why High-Rate Telemetry Is Never Re-Compacted
+### Why High-Rate Telemetry Is Never Re-Compacted & Why `dailyFile` Is Live-Only
 
 High-rate `1 Hz` telemetry streams (`gammaCounts`, `gammaThreshold`,
-`neutronCounts`, `dailyFile`, `connectionStatus`, `occupancyStatus`) account
-for `98.77%` of all ingested rows on a 50-lane site (`~12.2M` rows/day), yet
+`neutronCounts`, `connectionStatus`, `occupancyStatus`, and mobile radiometric
+streams) account for `> 98%` of all persisted rows on a 50-lane site, yet
 operational queries only ever read them for narrow 15-second to 5-minute
 event-inspection chart windows (`1-2` 30-minute files at most). Exporting them
-directly into one right-sized `~3.6 MiB` Parquet V2 `RAW_TELEMETRY` file per
-30-minute window eliminates `2x` write amplification, removes sustained
-background DuckDB/9p I/O pressure on constrained hosts (especially Windows 11 +
-WSL 2), and keeps `oscar_archive_schema` completely free of compaction churn.
+directly into one right-sized Parquet V2 `RAW_TELEMETRY` file per 30-minute
+window eliminates `2x` write amplification, removes sustained background
+DuckDB/9p I/O pressure on constrained hosts (especially Windows 11 + WSL 2),
+and keeps `oscar_archive_schema` completely free of compaction churn. Meanwhile,
+raw vendor `dailyFile` frames are already durably captured pre-parse in
+`DailyFileJournalService` (`CRC32C` write-ahead segments + midnight CSV/manifest
+publication) and streamed live over ConSys MQTT, so short-circuiting `dailyFile`
+via `liveOnlyOutputNames` eliminates `~35%` of PostgreSQL WAL, stage-partition,
+and Parquet row volume without losing live UI feeds or historical slice queries.
 
-## Storage Contract & Safety Invariants
+## Storage Contract, Zero-Spill Export & Hot-Path Invariants
 
-- **Crash-recoverable landing tier:** PostgreSQL commits observations into
-  LOGGED, UTC-aligned 30-minute physical staging children (`osg_*`) keyed by
-  detector `phenomenon_time`. A write becomes durable when the OSH store
-  `commit()` completes. Detector clocks farther ahead than
-  `maximumFuturePhenomenonSkewMinutes` (default `5`) are rejected before
-  routing.
-- **Window-first split-at-export:** `OscarTieredObsSystemDatabase.runArchiveCycle()`
+- **Crash-recoverable landing tier & direct child batch ingestion:** PostgreSQL
+  commits persisted observations into LOGGED, UTC-aligned 30-minute physical
+  staging children (`osg_*`) keyed by detector `phenomenon_time`. Confirmed
+  routes are cached in memory (`oscar_obs_storage_route`), multi-row batches
+  insert directly into target `osg_*` child tables (`~1.49 ms` per 64-row batch,
+  bypassing per-row PL/pgSQL parent triggers), strictly-new live batches skip
+  `reconcileProtectedObservations()`, `obs_datastreams` time-range updates are
+  throttled in Java (`55 s` cadence), JSON ingestion parses single-pass via
+  `SerializerUtils.readDataBlockFromJson()`, and pgJDBC HikariCP connections
+  enable server-prepared statement caching (`prepareThreshold=3`,
+  `preparedStatementCacheQueries=256`, `preparedStatementCacheSizeMiB=5`).
+  Detector clocks farther ahead than `maximumFuturePhenomenonSkewMinutes`
+  (default `5`) are rejected before routing.
+- **Zero-spill window-first split-at-export:** `OscarTieredObsSystemDatabase.runArchiveCycle()`
   drains any pre-upgrade retryable `RAW_GATED` job first, then exports the
   oldest completed window's `RAW_EVENTS` and `RAW_TELEMETRY` back-to-back
-  before advancing to the next window. Because the two queries form an exact
-  mathematical partition (`JOIN` on the 9 `EVENT_OUTPUT_NAMES` vs `LEFT JOIN`
-  on `NOT (COALESCE(outputName, '') = ANY(EVENT_OUTPUT_NAMES))`), a renamed or
-  deleted datastream label can never strand staged rows.
-- **Manifest-last publication & whole-child retirement:** Every generation uses
-  a transactionally claimed `oscar_archive_job`, `.partial` files, file and
-  directory `fsync`, atomic rename, SHA-256 + row/ID verification, exact
-  `oscar_obs_stage_owner` ledger activation, and manifest-last publication.
-  Once every row in a staging child has a parity-verified owner, PostgreSQL
-  detaches and drops the complete staging relation (`DROP TABLE`) — eliminating
-  high-volume row `DELETE`s and autovacuum bloat.
+  before advancing to the next window. Both `ArchiveExporter` and
+  `nextArchiveWindowStart` query pruned `osg_*` child tables directly (avoiding
+  `UNION ALL` and `LEFT JOIN obs_datastreams`) using
+  `o.datastreamid = ANY (ARRAY(SELECT id FROM obs_datastreams ...))` and
+  `ORDER BY o.phenomenontime ASC NULLS FIRST, o.id ASC`, streaming straight off
+  `osg_*_time_id_asc_idx` with **`0.00 MiB` PostgreSQL temp spill** (cutting
+  shared-buffer hits `12.3×`). Because the event and non-event datastream ID
+  predicates form an exact mathematical partition of staged streams, a renamed
+  or deleted datastream label can never strand staged rows.
+- **Zero-temp-table activation, manifest-last publication & whole-child retirement:**
+  Every generation uses a transactionally claimed `oscar_archive_job`, `.partial`
+  files, file and directory `fsync`, atomic rename, single-connection
+  `verifyHotColdParity()` SHA-256 + row/ID verification, bounded `5,000`-row
+  `UNNEST` + cryptographic `sha256` optimistic concurrency verification into
+  `oscar_obs_stage_owner` (completely eliminating session-local `pg_temp`
+  activation temporary tables and staging DuckDB Parquet rows before borrowing a
+  PostgreSQL connection), and manifest-last publication. Once every row in a staging child has a parity-verified owner,
+  PostgreSQL detaches and drops the complete staging relation (`DROP TABLE`) —
+  eliminating high-volume row `DELETE`s and autovacuum bloat.
+- **DuckDB `1.5.6.0` bounded 2-slot reusable read-session pool:** Inside the
+  hard `2`-session concurrency cap (`256 MiB` memory limit, `2` threads,
+  `4,096 MiB` spill cap), `DuckDbResourcePolicy` pools up to `2` clean read-only
+  DuckDB connections (`90 s` idle TTL) for interactive and background cold reads
+  while automatically discarding and recreating any session that experiences
+  query cancellation, `SQLException`, or dirty temp state. Export and compaction
+  writes continue using dedicated `openFileBacked(...)` sessions.
+- **Deduplicated `oscar_obs_latest` schemas, TTL caches & v5-gated startup:**
+  `oscar_obs_latest` deduplicates SWE JSON schemas via `schema_sha256` into
+  `oscar_obs_schema_catalog`, `latestWindowEnd` and
+  `countObservationMutationBreakdownCached` use epoch-invalidated TTL caches,
+  `ArchiveCatalog.migrate()` is gated by catalog schema version `v5`, and
+  `stageLegacyAllowlistedRowsBatch()` latches once caught up so steady-state
+  ticks perform zero redundant catalog or parent-table probes.
 - **Projected V2 scalar columns & Bloom filters:** `RAW_EVENTS`, `DAILY_EVENTS`,
   and `MONTHLY_EVENTS` pre-extract 9 scalar columns in Java
   (`ProjectedEventColumns`: `ocr_norm`, `occ_obs_id`, `event_id`, `adj_code`,
@@ -208,17 +260,21 @@ following invariants:
    - Never route high-frequency telemetry streams into `RAW_EVENTS` /
      `DAILY_EVENTS` / `MONTHLY_EVENTS`, and never allocate `ocr_bloom` bytes on
      `RAW_TELEMETRY` (`ocr_bloom` must remain `NULL`).
-5. **Windows 11 + WSL 2 `9p`/`drvfs` Safe Staging:**
+5. **Windows 11 + WSL 2 `9p`/`drvfs` Safe Staging (Zero Linux NVMe Write Amplification):**
    - On Windows 11 + WSL 2, `/var/lib/oscar/archive` is a Windows NTFS `9p`
      bind mount while `/var/lib/oscar/duckdb-tmp` is native Linux `ext4`.
      DuckDB's C++ Parquet reader issues `>= 64 KiB` `pread` syscalls that can
      fail with `IOException: Cannot allocate memory` (`ENOMEM`) on `9p`.
      Every code path that passes archive Parquet files to DuckDB (readers,
      compaction, activation, verification, and summary backfill) **must**
-     detect `ParquetArchiveReader.isPathOn9pMount(...)` and stage files into
-     the local `ext4` `operationDirectory` (or `Local9pParquetCache`) using
-     `ArchiveExporter.stageToLocalDirectory(...)` (16 KiB bounded reads)
-     before calling `read_parquet(...)`.
+     gate local staging strictly on `ParquetArchiveReader.isPathOn9pMount(...)`:
+     when `isPathOn9pMount(...)` is `true`, stage files into the local `ext4`
+     `operationDirectory` (or `Local9pParquetCache`) using
+     `ArchiveExporter.stageToLocalDirectory(...)` (16 KiB bounded reads) before
+     calling `read_parquet(...)`; when `isPathOn9pMount(...)` is `false` (native
+     Linux `ext4`/`xfs`/`zfs` NVMe), read the verified archive file in place
+     after symlink-escape verification so Linux deployments incur zero `3×–4×`
+     staging write amplification.
 6. **10-Year Scale Catalog, Summary & Bounded-Read Invariants (`175,200+` `RAW_TELEMETRY` Generations):**
    - **Never drop `s.generation_id = ANY (?::uuid[])` in summary queries:**
      `ArchiveCatalog.pruneZeroMatchSummaryCandidates`,
@@ -317,7 +373,6 @@ their base tables.
       "emlContextual",
       "emlScanContextual",
       "emlAnalysis",
-      "dailyFile",
       "connectionStatus",
       "occupancyStatus",
       "tamper",
@@ -331,6 +386,9 @@ their base tables.
       "alarm",
       "KromekDetectorRadiometricsV1Report",
       "KromekSerialRadiometricStatusReport"
+    ],
+    "liveOnlyOutputNames": [
+      "dailyFile"
     ]
   }
 }
