@@ -545,6 +545,15 @@ public final class ParquetArchiveReader {
         this.config = Objects.requireNonNull(config, "config");
     }
 
+    /**
+     * Eagerly initializes the configured private DuckDB scratch root and process
+     * lease so fresh deployments expose bounded scratch hygiene immediately at
+     * startup and reclaim any prior crash-era operation directories.
+     */
+    public void prepareScratchRoot() throws IOException {
+        DuckDbResourcePolicy.prepareTemporaryRoot(config);
+    }
+
     private static TieredArchiveConfig defaultConfig(Path root) {
         TieredArchiveConfig config = new TieredArchiveConfig();
         config.rootDirectory = root.toAbsolutePath().normalize().toString();

@@ -71,6 +71,24 @@ final class DuckDbResourcePolicy {
     }
 
     /**
+     * Eagerly creates the private {@code 0700} DuckDB scratch root, acquires its
+     * {@code 0600} process lease, and reclaims any orphaned crash-era operation
+     * directories at store startup without waiting for the first archive export.
+     */
+    static void prepareTemporaryRoot(TieredArchiveConfig config) throws IOException {
+        config.validate();
+        Path archiveRoot = Path.of(config.rootDirectory).toAbsolutePath().normalize();
+        Path temporaryRoot = Path.of(config.duckDbTemporaryDirectory).toAbsolutePath().normalize();
+        requireDisjointRoots(archiveRoot, temporaryRoot);
+        preparePrivateDirectory(temporaryRoot);
+        Path realTemporaryRoot = temporaryRoot.toRealPath();
+        Path realArchiveRoot = Files.exists(archiveRoot, LinkOption.NOFOLLOW_LINKS) ?
+                archiveRoot.toRealPath() : archiveRoot;
+        requireDisjointRoots(realArchiveRoot, realTemporaryRoot);
+        initializeTemporaryRoot(realTemporaryRoot);
+    }
+
+    /**
      * Opens a bounded DuckDB session backed by a session-private database file
      * inside {@code operationDirectory} so large staged tables and external
      * sorts transparently spill within {@code memory_limit} and are removed

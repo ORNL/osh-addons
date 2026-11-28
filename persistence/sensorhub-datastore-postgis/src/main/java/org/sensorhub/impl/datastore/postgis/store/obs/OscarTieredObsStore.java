@@ -201,6 +201,11 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                     archiveConfig, dataStoreName);
             this.archiveReader = new ParquetArchiveReader(Path.of(archiveConfig.rootDirectory), archiveConfig);
             if (archiveConfig.enabled && archiveConfig.rootDirectory != null && !archiveConfig.rootDirectory.isBlank()) {
+                try {
+                    this.archiveReader.prepareScratchRoot();
+                } catch (IOException e) {
+                    throw new IllegalStateException("Unable to initialize DuckDB scratch root", e);
+                }
                 this.archiveCompaction = new ArchiveCompactionManager(
                         archiveCatalog,
                         archiveReader,
