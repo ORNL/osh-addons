@@ -79,6 +79,17 @@ final class DuckDbResourcePolicy {
                 || "hot-delete".equals(operation);
     }
 
+    /**
+     * Verification reads mutable {@code .partial} files whose deterministic path can be
+     * reused when a failed job retries within the same second. Verification therefore must
+     * never borrow pooled connections or enable {@code parquet_metadata_cache}, guaranteeing
+     * genuine cold on-disk footer and row-count validation.
+     */
+    private static boolean isVerificationOperation(String operation) {
+        return "export-verify".equals(operation)
+                || "compaction-verify".equals(operation);
+    }
+
     static Session open(TieredArchiveConfig config, String operation) throws Exception {
         return open(config, operation, false);
     }
@@ -140,7 +151,9 @@ final class DuckDbResourcePolicy {
                 READ_POOL.trimToMaxIdle(Math.max(0, config.duckDbMaximumConcurrentSessions - 1));
                 connection = openFreshConnection(
                         "jdbc:duckdb:" + operationDirectory.resolve("work.duckdb"),
-                        config, operationDirectory);
+                        config, operationDirectory, true);
+            } else if (isVerificationOperation(operation)) {
+                connection = openFreshConnection("jdbc:duckdb:", config, operationDirectory, false);
             } else {
                 poolKey = new ReadPoolKey(
                         config.duckDbMemoryLimitMegabytes,
@@ -153,10 +166,10 @@ final class DuckDbResourcePolicy {
                         connection = reused;
                     } catch (Throwable reuseFailure) {
                         closeQuietly(reused, reuseFailure);
-                        connection = openFreshConnection("jdbc:duckdb:", config, operationDirectory);
+                        connection = openFreshConnection("jdbc:duckdb:", config, operationDirectory, true);
                     }
                 } else {
-                    connection = openFreshConnection("jdbc:duckdb:", config, operationDirectory);
+                    connection = openFreshConnection("jdbc:duckdb:", config, operationDirectory, true);
                 }
             }
             return new Session(connection, realTemporaryRoot, operationDirectory, permit, poolKey);
@@ -170,7 +183,8 @@ final class DuckDbResourcePolicy {
     }
 
     private static Connection openFreshConnection(String jdbcUrl, TieredArchiveConfig config,
-                                                  Path operationDirectory) throws Exception {
+                                                  Path operationDirectory,
+                                                  boolean enableParquetMetadataCache) throws Exception {
         Connection connection = DriverManager.getConnection(jdbcUrl);
         try (Statement statement = connection.createStatement()) {
             statement.execute("SET memory_limit='" + config.duckDbMemoryLimitMegabytes + "MB'");
@@ -182,7 +196,7 @@ final class DuckDbResourcePolicy {
             // archive's explicitly ordered writes/reads and can retain a
             // large extra buffer during near-cap operations.
             statement.execute("SET preserve_insertion_order=false");
-            statement.execute("SET parquet_metadata_cache=true");
+            statement.execute("SET parquet_metadata_cache=" + enableParquetMetadataCache);
             return connection;
         } catch (Throwable error) {
             closeQuietly(connection, error);
