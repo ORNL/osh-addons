@@ -1083,6 +1083,19 @@ public class TestDuckDbResourcePolicy {
                 assertTrue("openFileBacked should trim idle pool to preserve memory budget",
                         DuckDbResourcePolicy.idlePoolSizeForTesting() <= 1);
             }
+
+            // Verification sessions read mutable .partial paths and must bypass pooling and parquet_metadata_cache.
+            DuckDbResourcePolicy.closeIdlePoolForTesting();
+            for (String verifyOp : new String[]{"export-verify", "compaction-verify"}) {
+                java.sql.Connection verifyConn;
+                try (DuckDbResourcePolicy.Session verify = DuckDbResourcePolicy.open(config, verifyOp);
+                     Statement stmt = verify.connection().createStatement()) {
+                    verifyConn = verify.connection();
+                    assertEquals("false", textSetting(stmt, "parquet_metadata_cache"));
+                }
+                assertTrue(verifyOp + " must close connection instead of returning it to pool", verifyConn.isClosed());
+                assertEquals(0, DuckDbResourcePolicy.idlePoolSizeForTesting());
+            }
         } finally {
             DuckDbResourcePolicy.closeIdlePoolForTesting();
         }
