@@ -438,7 +438,10 @@ public class PostgisDataStreamStoreImpl extends PostgisStore<QueryBuilderDataStr
                 int rows = preparedStatement.executeUpdate();
                 if (rows > 0) {
                     // update cache by invalidate old entry
-                    cache.invalidate(dataStreamKey.getInternalID().getIdAsLong());
+                    long dsId = dataStreamKey.getInternalID().getIdAsLong();
+                    cache.invalidate(dsId);
+                    if (obsStore instanceof OscarTieredObsStore tiered)
+                        tiered.evictDataStreamCaches(dsId);
                     return iDataStreamInfo;
                 } else {
                     throw new RuntimeException("Cannot update datastream ");
@@ -535,6 +538,8 @@ public class PostgisDataStreamStoreImpl extends PostgisStore<QueryBuilderDataStr
                 }
                 connection.commit();
                 cache.invalidate(dataStreamId);
+                if (this.obsStore instanceof OscarTieredObsStore tiered)
+                    tiered.evictDataStreamCaches(dataStreamId);
                 return data;
             } catch (Exception error) {
                 try {
@@ -695,6 +700,8 @@ public class PostgisDataStreamStoreImpl extends PostgisStore<QueryBuilderDataStr
 
     public void clearCache() {
         cache.invalidateAll();
+        if (obsStore instanceof OscarTieredObsStore tiered)
+            tiered.clearDataStreamCaches();
     }
 
     @Override

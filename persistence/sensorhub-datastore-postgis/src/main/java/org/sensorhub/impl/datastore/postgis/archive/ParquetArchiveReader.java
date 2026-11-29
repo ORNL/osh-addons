@@ -153,6 +153,7 @@ public final class ParquetArchiveReader {
             .build();
     private final AtomicLong cqlCountDuckDbSessionOpens = new AtomicLong();
     private final AtomicLong cqlCountCacheHits = new AtomicLong();
+    private final AtomicLong cqlCountBaseReuseHits = new AtomicLong();
     private final AtomicLong cqlCountZeroMatchPrunedGenerations = new AtomicLong();
     private final AtomicLong cqlCountScannedGenerations = new AtomicLong();
     private final AtomicLong authorizeColdStatCount = new AtomicLong();
@@ -339,6 +340,10 @@ public final class ParquetArchiveReader {
 
     public long cqlCountCacheHitsForTesting() {
         return cqlCountCacheHits.get();
+    }
+
+    public long cqlCountBaseReuseHitsForTesting() {
+        return cqlCountBaseReuseHits.get();
     }
 
     public long cqlCountZeroMatchPrunedGenerationsForTesting() {
@@ -543,6 +548,15 @@ public final class ParquetArchiveReader {
     public ParquetArchiveReader(Path root, TieredArchiveConfig config) {
         this.root = root.toAbsolutePath().normalize();
         this.config = Objects.requireNonNull(config, "config");
+    }
+
+    /**
+     * Eagerly initializes the configured private DuckDB scratch root and process
+     * lease so fresh deployments expose bounded scratch hygiene immediately at
+     * startup and reclaim any prior crash-era operation directories.
+     */
+    public void prepareScratchRoot() throws IOException {
+        DuckDbResourcePolicy.prepareTemporaryRoot(config);
     }
 
     private static TieredArchiveConfig defaultConfig(Path root) {
@@ -1514,7 +1528,7 @@ public final class ParquetArchiveReader {
                     total = Math.addExact(total, countCqlAuthorizedBatch(
                             duckSession, activeBatch, unprunedMap.size(), filter,
                             allowedDataStreams, allowedFois, exclusions, batchSortedExclusions,
-                            exactPredicate, null));
+                            exactPredicate, null, null));
                     if (total >= filter.getLimit()) {
                         duckSession.close();
                         duckSession = null;
@@ -1611,28 +1625,73 @@ public final class ParquetArchiveReader {
         long total = 0;
         List<ArchiveGeneration> uncached = new ArrayList<>(generations.size());
         Map<UUID, CqlGenerationCountKey> cacheKeyByGenId = cacheAllowed ? new HashMap<>() : Map.of();
+        Map<UUID, CqlGenerationCountKey> baseCacheKeyByGenId = cacheAllowed ? new HashMap<>() : Map.of();
+        List<ArchiveGeneration> baseReuseGenerations = new ArrayList<>();
+        Map<UUID, Long> baseReuseBaseCounts = new HashMap<>();
+        Map<UUID, Set<Long>> baseReuseExcludedIds = new HashMap<>();
+        Map<UUID, CqlGenerationCountKey> baseReuseExactKeys = new HashMap<>();
 
         for (ArchiveGeneration generation : generations) {
             if (!filenameByGenId.containsKey(generation.id()))
                 continue;
             if (cacheAllowed && isEligibleForCqlCountCache(generation, filter)) {
-                String excludedIdsDigest = resolveGenerationExcludedIdsDigest(
+                CqlGenerationCountKey baseKey = new CqlGenerationCountKey(
+                        generation.sha256(), streamsKey, foisKey, cqlKey,
+                        nonNullPhenomenonRequired, nonNullResultTimeRequired, "");
+                Set<Long> genExcludedIds = resolveGenerationExcludedIds(
                         generation, excludedIdsByGeneration, excludedNav);
-                CqlGenerationCountKey key = new CqlGenerationCountKey(
+                if (genExcludedIds.isEmpty()) {
+                    Long cached = cqlGenerationCounts.getIfPresent(baseKey);
+                    if (cached != null) {
+                        cqlCountCacheHits.incrementAndGet();
+                        total = Math.addExact(total, cached);
+                        continue;
+                    }
+                    if (isGuaranteedZeroMatch(generation, filter.getCQLFilter(), summariesByGeneration)) {
+                        cqlCountZeroMatchPrunedGenerations.incrementAndGet();
+                        cqlGenerationCounts.put(baseKey, 0L);
+                        continue;
+                    }
+                    cacheKeyByGenId.put(generation.id(), baseKey);
+                    baseCacheKeyByGenId.put(generation.id(), baseKey);
+                    uncached.add(generation);
+                    continue;
+                }
+                String excludedIdsDigest = computeExcludedIdsDigest(genExcludedIds);
+                CqlGenerationCountKey exactKey = new CqlGenerationCountKey(
                         generation.sha256(), streamsKey, foisKey, cqlKey,
                         nonNullPhenomenonRequired, nonNullResultTimeRequired, excludedIdsDigest);
-                Long cached = cqlGenerationCounts.getIfPresent(key);
-                if (cached != null) {
+                Long exactCached = cqlGenerationCounts.getIfPresent(exactKey);
+                if (exactCached != null) {
                     cqlCountCacheHits.incrementAndGet();
-                    total = Math.addExact(total, cached);
+                    total = Math.addExact(total, exactCached);
                     continue;
                 }
                 if (isGuaranteedZeroMatch(generation, filter.getCQLFilter(), summariesByGeneration)) {
                     cqlCountZeroMatchPrunedGenerations.incrementAndGet();
-                    cqlGenerationCounts.put(key, 0L);
+                    cqlGenerationCounts.put(baseKey, 0L);
+                    cqlGenerationCounts.put(exactKey, 0L);
                     continue;
                 }
-                cacheKeyByGenId.put(generation.id(), key);
+                Long baseCached = cqlGenerationCounts.getIfPresent(baseKey);
+                if (baseCached != null) {
+                    if (baseCached <= 0L) {
+                        cqlGenerationCounts.put(exactKey, 0L);
+                        cqlCountCacheHits.incrementAndGet();
+                        cqlCountBaseReuseHits.incrementAndGet();
+                        continue;
+                    }
+                    long sparseLimit = Math.max(2_000L, generation.rowCount() / 2L);
+                    if (genExcludedIds.size() <= sparseLimit) {
+                        baseReuseGenerations.add(generation);
+                        baseReuseBaseCounts.put(generation.id(), baseCached);
+                        baseReuseExcludedIds.put(generation.id(), genExcludedIds);
+                        baseReuseExactKeys.put(generation.id(), exactKey);
+                        continue;
+                    }
+                }
+                cacheKeyByGenId.put(generation.id(), exactKey);
+                baseCacheKeyByGenId.put(generation.id(), baseKey);
                 uncached.add(generation);
                 continue;
             }
@@ -1641,6 +1700,20 @@ public final class ParquetArchiveReader {
                 continue;
             }
             uncached.add(generation);
+        }
+
+        if (!baseReuseGenerations.isEmpty()) {
+            Map<UUID, Long> deltaByGen = countMatchingIdsCqlByGeneration(
+                    baseReuseGenerations, baseReuseExcludedIds, filter, allowedDataStreams, allowedFois);
+            for (ArchiveGeneration generation : baseReuseGenerations) {
+                long baseCount = baseReuseBaseCounts.get(generation.id());
+                long excludedMatches = deltaByGen.getOrDefault(generation.id(), 0L);
+                long net = Math.max(0L, Math.subtractExact(baseCount, excludedMatches));
+                cqlGenerationCounts.put(baseReuseExactKeys.get(generation.id()), net);
+                cqlCountCacheHits.incrementAndGet();
+                cqlCountBaseReuseHits.incrementAndGet();
+                total = Math.addExact(total, net);
+            }
         }
 
         if (uncached.isEmpty())
@@ -1700,18 +1773,27 @@ public final class ParquetArchiveReader {
                         : null;
                 cqlCountScannedGenerations.addAndGet(batchMap.size());
                 Map<UUID, Long> perGenCounts = cacheKeyByGenId.isEmpty() ? null : new HashMap<>(batchMap.size() * 2);
+                Map<UUID, Long> perGenBaseCounts = baseCacheKeyByGenId.isEmpty() ? null : new HashMap<>(batchMap.size() * 2);
                 AuthorizedObjects batchObjects = new AuthorizedObjects(batchMap, allAuthorized.stampsByGenId());
                 List<Long> batchSortedExclusions = resolveBatchSortedExclusions(
                         batchMap.values(), allSortedExclusions, excludedIdsByGeneration);
                 long batchTotal = countCqlAuthorizedBatch(
                         duckSession, batchObjects, batchMap.size(), filter, allowedDataStreams, allowedFois,
-                        exclusions, batchSortedExclusions, exactPredicate, perGenCounts);
+                        exclusions, batchSortedExclusions, exactPredicate, perGenCounts, perGenBaseCounts);
                 total = Math.addExact(total, batchTotal);
                 if (perGenCounts != null) {
                     for (ArchiveGeneration generation : batchMap.values()) {
                         CqlGenerationCountKey key = cacheKeyByGenId.get(generation.id());
                         if (key != null) {
                             cqlGenerationCounts.put(key, perGenCounts.getOrDefault(generation.id(), 0L));
+                        }
+                    }
+                }
+                if (perGenBaseCounts != null) {
+                    for (ArchiveGeneration generation : batchMap.values()) {
+                        CqlGenerationCountKey baseKey = baseCacheKeyByGenId.get(generation.id());
+                        if (baseKey != null) {
+                            cqlGenerationCounts.put(baseKey, perGenBaseCounts.getOrDefault(generation.id(), 0L));
                         }
                     }
                 }
@@ -1748,6 +1830,23 @@ public final class ParquetArchiveReader {
             return false;
         GenerationSummary summary = summariesByGeneration.get(generation.id());
         return summary != null && JsonCqlEvaluator.isGuaranteedZeroMatchBySummary(cqlFilter, summary);
+    }
+
+    private static Set<Long> resolveGenerationExcludedIds(
+            ArchiveGeneration generation,
+            Map<UUID, Set<Long>> excludedIdsByGeneration,
+            NavigableSet<Long> excludedNav) {
+        if (excludedIdsByGeneration != null) {
+            Set<Long> genIds = excludedIdsByGeneration.get(generation.id());
+            return genIds == null ? Set.of() : genIds;
+        }
+        if (excludedNav == null || generation.rowCount() <= 0L ||
+                generation.minimumId() > generation.maximumId()) {
+            return Set.of();
+        }
+        NavigableSet<Long> slice = excludedNav.subSet(
+                generation.minimumId(), true, generation.maximumId(), true);
+        return slice.isEmpty() ? Set.of() : slice;
     }
 
     private static String resolveGenerationExcludedIdsDigest(
@@ -2010,6 +2109,8 @@ public final class ParquetArchiveReader {
                 appendIn(sql, "foi_id", explicitFois, parameters);
             }
         }
+        appendTime(sql, "phenomenon_time", filter.getPhenomenonTime(), parameters);
+        appendTime(sql, "result_time", filter.getResultTime(), parameters);
         if (hasCql)
             JsonCqlEvaluator.appendDuckDbPrefilter(filter.getCQLFilter(), "result_json", mode, sql, parameters);
         return new QueryPlan(sql.toString(), parameters);
@@ -2058,8 +2159,10 @@ public final class ParquetArchiveReader {
             Set<Long> excludedIds,
             List<Long> batchSortedExclusions,
             JsonCqlEvaluator.ExactDuckDbPredicate exactPredicate,
-            Map<UUID, Long> perGenCounts) {
+            Map<UUID, Long> perGenCounts,
+            Map<UUID, Long> perGenBaseCounts) {
         boolean useExactAggregate = exactPredicate != null;
+        boolean collectBaseCounts = perGenBaseCounts != null;
         try {
             if (shouldProactivelyStage(objects, duckSession.operationDirectory())) {
                 AuthorizedObjects staged = stageAuthorizedObjectsLocally(objects, duckSession.operationDirectory());
@@ -2069,11 +2172,11 @@ public final class ParquetArchiveReader {
                                     duckSession,
                                     cqlExactAggregateCountPlan(
                                             staged, filter, allowedDataStreams, allowedFois,
-                                            batchSortedExclusions, exactPredicate),
-                                    staged, filter, batchSortedExclusions, false, perGenCounts)
+                                            batchSortedExclusions, exactPredicate, collectBaseCounts),
+                                    staged, filter, batchSortedExclusions, false, perGenCounts, perGenBaseCounts)
                             : executeCountCqlPlan(
                                     duckSession, cqlCountPlan(staged, filter, allowedDataStreams, allowedFois),
-                                    staged, filter, excludedIds, false, perGenCounts);
+                                    staged, filter, excludedIds, false, perGenCounts, perGenBaseCounts);
                 } finally {
                     cleanupStagedBatchObjects(staged);
                 }
@@ -2084,16 +2187,18 @@ public final class ParquetArchiveReader {
                                 duckSession,
                                 cqlExactAggregateCountPlan(
                                         objects, filter, allowedDataStreams, allowedFois,
-                                        batchSortedExclusions, exactPredicate),
-                                objects, filter, batchSortedExclusions, true, perGenCounts)
+                                        batchSortedExclusions, exactPredicate, collectBaseCounts),
+                                objects, filter, batchSortedExclusions, true, perGenCounts, perGenBaseCounts)
                         : executeCountCqlPlan(
                                 duckSession, cqlCountPlan(objects, filter, allowedDataStreams, allowedFois),
-                                objects, filter, excludedIds, true, perGenCounts);
+                                objects, filter, excludedIds, true, perGenCounts, perGenBaseCounts);
             } catch (Exception directError) {
                 if (!isTransientReadMemoryError(directError))
                     throw directError;
                 if (perGenCounts != null)
                     perGenCounts.clear();
+                if (perGenBaseCounts != null)
+                    perGenBaseCounts.clear();
                 AuthorizedObjects staged = stageAuthorizedObjectsLocally(objects, duckSession.operationDirectory());
                 try {
                     return useExactAggregate
@@ -2101,11 +2206,11 @@ public final class ParquetArchiveReader {
                                     duckSession,
                                     cqlExactAggregateCountPlan(
                                             staged, filter, allowedDataStreams, allowedFois,
-                                            batchSortedExclusions, exactPredicate),
-                                    staged, filter, batchSortedExclusions, false, perGenCounts)
+                                            batchSortedExclusions, exactPredicate, collectBaseCounts),
+                                    staged, filter, batchSortedExclusions, false, perGenCounts, perGenBaseCounts)
                             : executeCountCqlPlan(
                                     duckSession, cqlCountPlan(staged, filter, allowedDataStreams, allowedFois),
-                                    staged, filter, excludedIds, false, perGenCounts);
+                                    staged, filter, excludedIds, false, perGenCounts, perGenBaseCounts);
                 } finally {
                     cleanupStagedBatchObjects(staged);
                 }
@@ -2126,18 +2231,25 @@ public final class ParquetArchiveReader {
                 }
                 Map<UUID, Long> leftCounts = perGenCounts != null ? new HashMap<>(mid * 2) : null;
                 Map<UUID, Long> rightCounts = perGenCounts != null ? new HashMap<>((entries.size() - mid) * 2) : null;
+                Map<UUID, Long> leftBaseCounts = perGenBaseCounts != null ? new HashMap<>(mid * 2) : null;
+                Map<UUID, Long> rightBaseCounts = perGenBaseCounts != null ? new HashMap<>((entries.size() - mid) * 2) : null;
                 long leftTotal = countCqlAuthorizedBatch(
                         duckSession, new AuthorizedObjects(leftMap, objects.stampsByGenId()), leftMap.size(),
                         filter, allowedDataStreams, allowedFois, excludedIds, batchSortedExclusions,
-                        exactPredicate, leftCounts);
+                        exactPredicate, leftCounts, leftBaseCounts);
                 long rightTotal = countCqlAuthorizedBatch(
                         duckSession, new AuthorizedObjects(rightMap, objects.stampsByGenId()), rightMap.size(),
                         filter, allowedDataStreams, allowedFois, excludedIds, batchSortedExclusions,
-                        exactPredicate, rightCounts);
+                        exactPredicate, rightCounts, rightBaseCounts);
                 if (perGenCounts != null) {
                     perGenCounts.clear();
                     perGenCounts.putAll(leftCounts);
                     perGenCounts.putAll(rightCounts);
+                }
+                if (perGenBaseCounts != null) {
+                    perGenBaseCounts.clear();
+                    perGenBaseCounts.putAll(leftBaseCounts);
+                    perGenBaseCounts.putAll(rightBaseCounts);
                 }
                 return Math.addExact(leftTotal, rightTotal);
             }
@@ -2170,20 +2282,36 @@ public final class ParquetArchiveReader {
             Set<Long> allowedDataStreams,
             Set<Long> allowedFois,
             List<Long> batchSortedExclusions,
-            JsonCqlEvaluator.ExactDuckDbPredicate exactPredicate) {
+            JsonCqlEvaluator.ExactDuckDbPredicate exactPredicate,
+            boolean collectBaseCounts) {
         recordBatchFileCount(objects.byFilename().size());
         String fileList = objects.byFilename().keySet().stream()
                 .map(path -> "'" + sqlLiteral(path) + "'")
                 .collect(Collectors.joining(","));
+        boolean hasExclusions = !batchSortedExclusions.isEmpty();
         boolean useTempExclusions = batchSortedExclusions.size() > MAX_INLINE_MUTATION_EXCLUSIONS;
-        StringBuilder sql = new StringBuilder(useTempExclusions
-                ? "SELECT sub.filename, COUNT(*) FROM (SELECT filename, id_value FROM read_parquet(["
-                : "SELECT filename, COUNT(*) FROM read_parquet([")
-                .append(fileList).append("], filename=true, union_by_name=true) WHERE true");
+        boolean dualCounts = collectBaseCounts && hasExclusions;
         List<Object> parameters = new ArrayList<>();
+        StringBuilder sql = new StringBuilder();
+        if (dualCounts) {
+            if (useTempExclusions) {
+                sql.append("SELECT sub.filename, CAST(SUM(CASE WHEN ex.id_value IS NULL THEN 1 ELSE 0 END) AS BIGINT), ")
+                        .append("CAST(COUNT(*) AS BIGINT) FROM (SELECT filename, id_value FROM read_parquet([");
+            } else {
+                sql.append("SELECT filename, CAST(SUM(CASE WHEN id_value IN (");
+                appendPlaceholders(sql, batchSortedExclusions.size());
+                parameters.addAll(batchSortedExclusions);
+                sql.append(") THEN 0 ELSE 1 END) AS BIGINT), CAST(COUNT(*) AS BIGINT) FROM read_parquet([");
+            }
+        } else {
+            sql.append(useTempExclusions
+                    ? "SELECT sub.filename, COUNT(*) FROM (SELECT filename, id_value FROM read_parquet(["
+                    : "SELECT filename, COUNT(*) FROM read_parquet([");
+        }
+        sql.append(fileList).append("], filename=true, union_by_name=true) WHERE true");
         if (filter.getInternalIDs() != null && !filter.getInternalIDs().isEmpty())
             appendIn(sql, "id_value", filter.getInternalIDs().stream().map(BigId::getIdAsLong).toList(), parameters);
-        if (!useTempExclusions && !batchSortedExclusions.isEmpty()) {
+        if (!dualCounts && !useTempExclusions && hasExclusions) {
             appendNotIn(sql, "id_value", batchSortedExclusions, parameters);
         }
         if (allowedDataStreams != null)
@@ -2211,7 +2339,10 @@ public final class ParquetArchiveReader {
             sql.append(" AND (").append(exactPredicate.sql()).append(')');
             parameters.addAll(exactPredicate.parameters());
         }
-        if (useTempExclusions) {
+        if (dualCounts && useTempExclusions) {
+            sql.append(") sub LEFT JOIN (SELECT DISTINCT id_value FROM oscar_cql_excluded_ids) ex ")
+                    .append("ON ex.id_value = sub.id_value GROUP BY sub.filename");
+        } else if (useTempExclusions) {
             sql.append(") sub WHERE sub.id_value NOT IN (SELECT id_value FROM oscar_cql_excluded_ids) GROUP BY sub.filename");
         } else {
             sql.append(" GROUP BY filename");
@@ -2257,10 +2388,12 @@ public final class ParquetArchiveReader {
             ObsFilter filter,
             List<Long> batchSortedExclusions,
             boolean directRead,
-            Map<UUID, Long> perGenCounts) throws Exception {
+            Map<UUID, Long> perGenCounts,
+            Map<UUID, Long> perGenBaseCounts) throws Exception {
         if (directRead)
             maybeInjectDirectReadFault(objects);
         boolean usedTempExclusions = batchSortedExclusions.size() > MAX_INLINE_MUTATION_EXCLUSIONS;
+        boolean dualCounts = perGenBaseCounts != null && !batchSortedExclusions.isEmpty();
         if (usedTempExclusions) {
             populateTempExcludedIds(duckSession.connection(), batchSortedExclusions);
         }
@@ -2273,10 +2406,17 @@ public final class ParquetArchiveReader {
                     while (nextCancellable(result)) {
                         String filename = result.getString(1);
                         long fileCount = result.getLong(2);
+                        long baseCount = dualCounts ? result.getLong(3) : fileCount;
+                        ArchiveGeneration generation = null;
+                        if (perGenBaseCounts != null && baseCount > 0L) {
+                            generation = generationForFilename(objects, filename);
+                            perGenBaseCounts.merge(generation.id(), baseCount, Math::addExact);
+                        }
                         if (fileCount <= 0L)
                             continue;
                         if (perGenCounts != null) {
-                            ArchiveGeneration generation = generationForFilename(objects, filename);
+                            if (generation == null)
+                                generation = generationForFilename(objects, filename);
                             perGenCounts.merge(generation.id(), fileCount, Math::addExact);
                         }
                         matched = Math.addExact(matched, fileCount);
@@ -2335,7 +2475,8 @@ public final class ParquetArchiveReader {
                                      ObsFilter filter,
                                      Set<Long> excludedIds,
                                      boolean directRead,
-                                     Map<UUID, Long> perGenCounts) throws Exception {
+                                     Map<UUID, Long> perGenCounts,
+                                     Map<UUID, Long> perGenBaseCounts) throws Exception {
         if (directRead)
             maybeInjectDirectReadFault(objects);
         Predicate<String> cqlMatcher = JsonCqlEvaluator.compileMatcher(filter.getCQLFilter());
@@ -2347,16 +2488,24 @@ public final class ParquetArchiveReader {
                 while (nextCancellable(result)) {
                     String filename = result.getString(1);
                     long id = result.getLong(2);
-                    if (excludedIds.contains(id))
+                    boolean excluded = excludedIds.contains(id);
+                    if (excluded && perGenBaseCounts == null)
                         continue;
                     if (cqlMatcher.test(result.getString(3))) {
-                        if (perGenCounts != null) {
-                            ArchiveGeneration generation = generationForFilename(objects, filename);
-                            perGenCounts.merge(generation.id(), 1L, Math::addExact);
+                        ArchiveGeneration generation = (perGenCounts != null || perGenBaseCounts != null)
+                                ? generationForFilename(objects, filename)
+                                : null;
+                        if (perGenBaseCounts != null && generation != null) {
+                            perGenBaseCounts.merge(generation.id(), 1L, Math::addExact);
                         }
-                        matched = Math.addExact(matched, 1L);
-                        if (filter.getLimit() != Long.MAX_VALUE && matched >= filter.getLimit())
-                            return filter.getLimit();
+                        if (!excluded) {
+                            if (perGenCounts != null && generation != null) {
+                                perGenCounts.merge(generation.id(), 1L, Math::addExact);
+                            }
+                            matched = Math.addExact(matched, 1L);
+                            if (filter.getLimit() != Long.MAX_VALUE && matched >= filter.getLimit())
+                                return filter.getLimit();
+                        }
                     }
                 }
             }

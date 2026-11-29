@@ -134,21 +134,61 @@ public class TestCqlMutatedGenerationCountCache {
 
         long updatedCount = reader.countCql(generations, alarmHighGamma, Set.of(10L), null, updatedExcludedIds);
         assertEquals(expectedAfterAdjudication, updatedCount);
-        assertEquals("Only 1 new DuckDB session may open for the single invalidated generation",
-                2L, reader.cqlCountDuckDbSessionOpensForTesting());
-        assertEquals("11 of 12 generations must hit cache when only generation #4 gained an exclusion",
-                23L, reader.cqlCountCacheHitsForTesting());
-        assertEquals("Only generation #4 may be rescanned in DuckDB",
-                13L, reader.cqlCountScannedGenerationsForTesting());
+        assertEquals("Base-count + sparse delta reuse must open 0 full-generation DuckDB count sessions",
+                1L, reader.cqlCountDuckDbSessionOpensForTesting());
+        assertEquals("All 12 generations must hit cache (11 exact + 1 base-count reuse)",
+                24L, reader.cqlCountCacheHitsForTesting());
+        assertEquals("Generation #4 must reuse its cached immutable base count with 1 base-reuse hit",
+                1L, reader.cqlCountBaseReuseHitsForTesting());
+        assertEquals("Zero full-generation DuckDB rescans may occur when only generation #4 gained an exclusion",
+                12L, reader.cqlCountScannedGenerationsForTesting());
 
-        // Subsequent poll with updatedExcludedIds hits cache across all 12 generations with 0 DuckDB sessions.
+        // Subsequent poll with updatedExcludedIds hits exact cache across all 12 generations with 0 DuckDB sessions.
         try (DuckDbResourcePolicy.Session occupied = DuckDbResourcePolicy.open(config, "export")) {
             assertNotEquals(null, occupied.connection());
             assertEquals(15L, reader.countCql(generations, alarmHighGamma, Set.of(10L), null, updatedExcludedIds));
         }
-        assertEquals(2L, reader.cqlCountDuckDbSessionOpensForTesting());
-        assertEquals(35L, reader.cqlCountCacheHitsForTesting());
-        assertEquals(13L, reader.cqlCountScannedGenerationsForTesting());
+        assertEquals(1L, reader.cqlCountDuckDbSessionOpensForTesting());
+        assertEquals(36L, reader.cqlCountCacheHitsForTesting());
+        assertEquals(1L, reader.cqlCountBaseReuseHitsForTesting());
+        assertEquals(12L, reader.cqlCountScannedGenerationsForTesting());
+    }
+
+    @Test
+    public void zeroBaseMatchCountReusesZeroWithoutOpeningDuckDbAfterNewOverlayMutation() throws Exception {
+        Path root = temporary.newFolder("cql-zero-base-reuse-root").toPath();
+        Path duckTmp = temporary.getRoot().toPath().resolve("cql-zero-base-reuse-ducktmp");
+        TieredArchiveConfig config = singleSessionConfig(root, duckTmp);
+        ParquetArchiveReader reader = new ParquetArchiveReader(root, config);
+
+        Instant winStart = Instant.parse("2026-11-17T00:00:00Z");
+        Instant winEnd = winStart.plusSeconds(1_800L);
+        List<FixtureRow> rows = List.of(
+                new FixtureRow(701L, 10L, winStart.plusSeconds(30), winStart.plusSeconds(31),
+                        occupancyJson(winStart.plusSeconds(25), winStart.plusSeconds(30), true, false, 40.0, 0)),
+                new FixtureRow(702L, 10L, winStart.plusSeconds(60), winStart.plusSeconds(61),
+                        occupancyJson(winStart.plusSeconds(55), winStart.plusSeconds(60), true, false, 45.0, 0)));
+        ArchiveGeneration gen = writeParquetGeneration(
+                root, "datasets/observations/date=2026-11-17/profile=RAW_GATED/gen-zero-base.parquet",
+                winStart, winEnd, rows);
+
+        ObsFilter highThreshold = new ObsFilter.Builder()
+                .withDataStreams(BigId.fromLong(4, 10L))
+                .withPhenomenonTime(new TemporalFilter.Builder().withRange(winStart, winEnd).build())
+                .withCQLFilter("maxGamma >= 500")
+                .build();
+
+        // First query scans once and seeds baseKey -> 0L and exactKey({701}) -> 0L.
+        assertEquals(0L, reader.countCql(List.of(gen), highThreshold, Set.of(10L), null, Set.of(701L)));
+        assertEquals(1L, reader.cqlCountScannedGenerationsForTesting());
+
+        // Hold sole DuckDB permit busy; after adding 702L overlay, baseKey == 0L must short-circuit with 0 DuckDB opens!
+        try (DuckDbResourcePolicy.Session occupied = DuckDbResourcePolicy.open(config, "export")) {
+            assertNotEquals(null, occupied.connection());
+            assertEquals(0L, reader.countCql(List.of(gen), highThreshold, Set.of(10L), null, Set.of(701L, 702L)));
+        }
+        assertEquals(1L, reader.cqlCountScannedGenerationsForTesting());
+        assertEquals(1L, reader.cqlCountBaseReuseHitsForTesting());
     }
 
     @Test

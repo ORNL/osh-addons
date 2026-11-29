@@ -29,6 +29,7 @@ import org.sensorhub.impl.datastore.DataStoreFiltersTypeAdapterFactory;
 import org.sensorhub.impl.datastore.postgis.RuntimeTypeAdapterFactory;
 import org.sensorhub.impl.service.consys.SWECommonUtils;
 import org.vast.cdm.common.DataStreamWriter;
+import org.vast.data.DataBlockList;
 import org.vast.ogc.gml.GeoJsonBindings;
 import org.vast.ogc.gml.IFeature;
 import org.vast.sensorML.SMLJsonBindings;
@@ -48,7 +49,9 @@ import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.sensorhub.impl.datastore.postgis.utils.PostgisUtils.MAX_INSTANT;
 import static org.sensorhub.impl.datastore.postgis.utils.PostgisUtils.MIN_INSTANT;
@@ -71,6 +74,11 @@ public abstract class SerializerUtils {
     private static final  ThreadLocal<SWEJsonBindings> sweJsonBindings = ThreadLocal.withInitial(() -> new SWEJsonBindings(false));
 
     private static final  ThreadLocal<SMLJsonBindings> smlJsonBindings  = ThreadLocal.withInitial(() -> new SMLJsonBindings(false));
+    private static final  ThreadLocal<DateTimeFormat> dateTimeFormat = ThreadLocal.withInitial(DateTimeFormat::new);
+
+    private static final int DIRECT_SCHEMA_UNSUPPORTED = 0;
+    private static final int DIRECT_SCHEMA_FIXED = 1;
+    private static final int DIRECT_SCHEMA_VAR_SIZE = 2;
 
     private SerializerUtils() {
     }
@@ -148,27 +156,261 @@ public abstract class SerializerUtils {
     }
 
     public static DataBlock readDataBlockFromJson(DataComponent dataComponent, String json) {
-        JsonDataParserGson jsonDataParserGson = new JsonDataParserGson();
-        jsonDataParserGson.setDataComponents(dataComponent);
-
-        // Parse raw JSON into a JsonObject
+        // Parse raw JSON into a JsonObject once.
         JsonElement element = JsonParser.parseString(json);
         if (!element.isJsonObject()) {
             throw new IllegalArgumentException("Expected top-level JSON object for SWE parsing.");
         }
         JsonObject inputObj = element.getAsJsonObject();
 
+        // Single-pass direct decode avoids deepCopy + JSON re-serialization + second parse
+        // on all standard SWE record/vector/array/scalar schemas.
+        DataBlock direct = tryDirectDecode(dataComponent, inputObj);
+        if (direct != null) {
+            return direct;
+        }
+        return readDataBlockFromJsonLegacy(dataComponent, inputObj);
+    }
+
+    /**
+     * Populates a {@link DataBlock} directly from a parsed {@link JsonObject} in
+     * a single pass without reordering, deep-copying, or re-serializing JSON.
+     * Returns {@code null} for any unsupported SWE component type or structural
+     * mismatch so callers fall back cleanly to {@link JsonDataParserGson}.
+     */
+    public static DataBlock tryDirectDecode(DataComponent schema, JsonObject root) {
+        if (schema == null || root == null || !(schema instanceof DataRecord || schema instanceof Vector))
+            return null;
+        int schemaKind = classifyDirectSchema(schema);
+        if (schemaKind == DIRECT_SCHEMA_UNSUPPORTED)
+            return null;
+        try {
+            // Only copy the schema when variable-size arrays require updateSize()/setData()
+            // so shared DataComponent schemas stay strictly thread-safe.
+            DataComponent working = (schemaKind == DIRECT_SCHEMA_VAR_SIZE) ? schema.copy() : schema;
+            DataBlock data = working.createDataBlock();
+            if (schemaKind == DIRECT_SCHEMA_VAR_SIZE)
+                working.setData(data);
+            Map<String, Integer> countsById = (schemaKind == DIRECT_SCHEMA_VAR_SIZE) ? new HashMap<>(4) : null;
+            int consumed = decodeComponentDirect(working, root, data, 0, countsById);
+            if (consumed != data.getAtomCount())
+                return null;
+            return data;
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    public static DataBlock readDataBlockFromJsonLegacy(DataComponent dataComponent, JsonObject inputObj) {
+        JsonDataParserGson jsonDataParserGson = new JsonDataParserGson();
+        jsonDataParserGson.setDataComponents(dataComponent);
+
         // Reorder JSON so fields follow the DataComponent schema order
         JsonElement orderedElement = reorderBySchema(dataComponent, inputObj);
         String orderedJson = orderedElement.toString();
 
         // Parse the ordered JSON block
-        try (ByteArrayInputStream bis = new ByteArrayInputStream(orderedJson.getBytes())) {
+        try (ByteArrayInputStream bis = new ByteArrayInputStream(orderedJson.getBytes(StandardCharsets.UTF_8))) {
             jsonDataParserGson.setInput(bis);
             return jsonDataParserGson.parseNextBlock();
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    private static int classifyDirectSchema(DataComponent comp) {
+        if (comp instanceof DataRecord || comp instanceof Vector) {
+            int kind = DIRECT_SCHEMA_FIXED;
+            int count = comp.getComponentCount();
+            for (int i = 0; i < count; i++) {
+                int childKind = classifyDirectSchema(comp.getComponent(i));
+                if (childKind == DIRECT_SCHEMA_UNSUPPORTED)
+                    return DIRECT_SCHEMA_UNSUPPORTED;
+                if (childKind == DIRECT_SCHEMA_VAR_SIZE)
+                    kind = DIRECT_SCHEMA_VAR_SIZE;
+            }
+            return kind;
+        }
+        if (comp instanceof DataArray array && !(comp instanceof Matrix)) {
+            if (array.isImplicitSize())
+                return DIRECT_SCHEMA_UNSUPPORTED;
+            int elemKind = classifyDirectSchema(array.getElementType());
+            if (elemKind == DIRECT_SCHEMA_UNSUPPORTED)
+                return DIRECT_SCHEMA_UNSUPPORTED;
+            return (array.isVariableSize() || elemKind == DIRECT_SCHEMA_VAR_SIZE)
+                    ? DIRECT_SCHEMA_VAR_SIZE
+                    : DIRECT_SCHEMA_FIXED;
+        }
+        if (comp instanceof net.opengis.swe.v20.Boolean
+                || comp instanceof Count
+                || comp instanceof Quantity
+                || comp instanceof Time
+                || comp instanceof Text
+                || comp instanceof Category) {
+            return DIRECT_SCHEMA_FIXED;
+        }
+        return DIRECT_SCHEMA_UNSUPPORTED;
+    }
+
+    private static int decodeComponentDirect(DataComponent comp, JsonElement elem,
+                                             DataBlock data, int index,
+                                             Map<String, Integer> countsById) {
+        if (comp instanceof DataRecord || comp instanceof Vector) {
+            if (elem == null || !elem.isJsonObject())
+                return -1;
+            JsonObject obj = elem.getAsJsonObject();
+            int count = comp.getComponentCount();
+            for (int i = 0; i < count; i++) {
+                DataComponent child = comp.getComponent(i);
+                String name = child.getName();
+                JsonElement childElem = obj.get(name);
+                if (childElem == null && "rpmMessage".equals(name)) {
+                    childElem = obj.has("rapiscanMessage")
+                            ? obj.get("rapiscanMessage")
+                            : obj.get("aspectMessage");
+                }
+                if (childElem == null)
+                    return -1;
+                index = decodeComponentDirect(child, childElem, data, index, countsById);
+                if (index < 0)
+                    return -1;
+            }
+            return index;
+        }
+        if (comp instanceof DataArray array) {
+            if (elem == null || !elem.isJsonArray())
+                return -1;
+            JsonArray jsonArray = elem.getAsJsonArray();
+            int arraySize;
+            if (array.isVariableSize()) {
+                Count sizeComp = array.getArraySizeComponent();
+                if (sizeComp == null || !sizeComp.isSetId() || countsById == null)
+                    return -1;
+                Integer expected = countsById.get(sizeComp.getId());
+                if (expected == null || expected < 0 || expected != jsonArray.size())
+                    return -1;
+                arraySize = expected;
+                array.updateSize(arraySize);
+            } else {
+                arraySize = array.getComponentCount();
+                if (arraySize != jsonArray.size())
+                    return -1;
+            }
+            DataComponent elementSchema = array.getElementType();
+            if (array.isVariableSize() && array.hasData() && array.getData() instanceof DataBlockList arrayData) {
+                int globalIdx = index;
+                for (int i = 0; i < arraySize; i++) {
+                    DataBlock itemData = arrayData.get(i);
+                    elementSchema.setData(itemData);
+                    int consumed = decodeComponentDirect(
+                            elementSchema, jsonArray.get(i), itemData, 0, countsById);
+                    if (consumed < 0)
+                        return -1;
+                    globalIdx += consumed;
+                }
+                data.updateAtomCount();
+                return globalIdx;
+            }
+            for (int i = 0; i < arraySize; i++) {
+                index = decodeComponentDirect(elementSchema, jsonArray.get(i), data, index, countsById);
+                if (index < 0)
+                    return -1;
+            }
+            return index;
+        }
+        if (comp instanceof net.opengis.swe.v20.Boolean) {
+            if (elem == null || !elem.isJsonPrimitive())
+                return -1;
+            JsonPrimitive prim = elem.getAsJsonPrimitive();
+            if (!prim.isBoolean())
+                return -1;
+            data.setBooleanValue(index, prim.getAsBoolean());
+            return index + 1;
+        }
+        if (comp instanceof Count count) {
+            if (elem == null || !elem.isJsonPrimitive())
+                return -1;
+            JsonPrimitive prim = elem.getAsJsonPrimitive();
+            if (!prim.isNumber())
+                return -1;
+            double d = prim.getAsDouble();
+            int val = (int) d;
+            if (!Double.isFinite(d) || d != (double) val)
+                return -1;
+            data.setIntValue(index, val);
+            if (countsById != null && count.isSetId())
+                countsById.put(count.getId(), val);
+            return index + 1;
+        }
+        if (comp instanceof Quantity) {
+            Double val = parseSweDouble(elem);
+            if (val == null)
+                return -1;
+            data.setDoubleValue(index, val);
+            return index + 1;
+        }
+        if (comp instanceof Time time) {
+            if (!time.isIsoTime()) {
+                Double val = parseSweDouble(elem);
+                if (val == null)
+                    return -1;
+                data.setDoubleValue(index, val);
+                return index + 1;
+            }
+            double val;
+            if (elem == null || elem.isJsonNull()) {
+                val = Double.NaN;
+            } else if (elem.isJsonPrimitive() && elem.getAsJsonPrimitive().isString()) {
+                String str = elem.getAsString();
+                if ("NaN".equals(str))
+                    val = Double.NaN;
+                else if ("+INF".equals(str) || "INF".equals(str))
+                    val = Double.POSITIVE_INFINITY;
+                else if ("-INF".equals(str))
+                    val = Double.NEGATIVE_INFINITY;
+                else {
+                    try {
+                        val = dateTimeFormat.get().parseIso(str);
+                    } catch (Exception ignored) {
+                        return -1;
+                    }
+                }
+            } else {
+                return -1;
+            }
+            data.setDoubleValue(index, val);
+            return index + 1;
+        }
+        if (comp instanceof Text || comp instanceof Category) {
+            if (elem == null || elem.isJsonNull()) {
+                data.setStringValue(index, null);
+                return index + 1;
+            }
+            if (elem.isJsonPrimitive()) {
+                data.setStringValue(index, elem.getAsString());
+                return index + 1;
+            }
+            return -1;
+        }
+        return -1;
+    }
+
+    private static Double parseSweDouble(JsonElement elem) {
+        if (elem == null || !elem.isJsonPrimitive())
+            return null;
+        JsonPrimitive prim = elem.getAsJsonPrimitive();
+        if (prim.isNumber())
+            return prim.getAsDouble();
+        if (prim.isString()) {
+            String str = prim.getAsString();
+            if ("NaN".equals(str))
+                return Double.NaN;
+            if ("+INF".equals(str) || "INF".equals(str))
+                return Double.POSITIVE_INFINITY;
+            if ("-INF".equals(str))
+                return Double.NEGATIVE_INFINITY;
+        }
+        return null;
     }
 
     public static String writeIFeatureToJson(IFeature feature) throws IOException {

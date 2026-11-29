@@ -714,4 +714,133 @@ public class TestSerializeDeserialize {
         System.out.println(orderedJsonStr);
     }
 
+    @Test
+    public void testDirectDecodeMatchesLegacyAcrossOscarSchemas() {
+        SWEHelper fac = new SWEHelper();
+
+        // 1. OSCAR occupancy-like schema with scalars, ISO & epoch Time, Text, Category,
+        //    Boolean, Quantity, Count, and two variable-size DataArrays.
+        var adjCount = fac.createCount().name("adjudicatedIdsCount").id("ADJ_COUNT").build();
+        var videoCount = fac.createCount().name("videoPathCount").id("VIDEO_COUNT").build();
+        DataComponent occSchema = fac.createRecord()
+                .name("occupancy")
+                .addField("eventId", fac.createText())
+                .addField("startTime", fac.createTime().asSamplingTimeIsoUTC())
+                .addField("endTime", fac.createTime().uomCode("s"))
+                .addField("gammaAlarm", fac.createBoolean())
+                .addField("neutronAlarm", fac.createBoolean())
+                .addField("maxGamma", fac.createQuantity())
+                .addField("maxNeutron", fac.createQuantity())
+                .addField("alarmCategory", fac.createCategory())
+                .addField("rpmMessage", fac.createText())
+                .addField("adjudicatedIdsCount", adjCount)
+                .addField("adjudicatedIds", fac.createArray()
+                        .withVariableSize("ADJ_COUNT")
+                        .withElement("adjId", fac.createText().build()))
+                .addField("videoPathCount", videoCount)
+                .addField("videoPaths", fac.createArray()
+                        .withVariableSize("VIDEO_COUNT")
+                        .withElement("path", fac.createText().build()))
+                .build();
+
+        // Populated variable arrays + unordered keys (PostgreSQL JSONB alphabetical order)
+        // + legacy rapiscanMessage -> rpmMessage fallback + special floating-point NaN
+        String occJsonPopulated = """
+        {
+            "adjudicatedIds": ["adj-1", "adj-2"],
+            "adjudicatedIdsCount": 2,
+            "alarmCategory": "GAMMA",
+            "endTime": 1732800060.5,
+            "eventId": "evt-001",
+            "gammaAlarm": true,
+            "maxGamma": 142.75,
+            "maxNeutron": "NaN",
+            "neutronAlarm": false,
+            "rapiscanMessage": "LEGACY_RPM_PAYLOAD",
+            "startTime": "2026-11-28T16:00:00Z",
+            "videoPathCount": 1,
+            "videoPaths": ["/media/lane1/clip.mp4"]
+        }
+        """;
+        assertDirectMatchesLegacy(occSchema, occJsonPopulated, "populated occupancy");
+
+        // Empty variable arrays + legacy aspectMessage -> rpmMessage fallback + null text/number
+        String occJsonEmpty = """
+        {
+            "adjudicatedIds": [],
+            "adjudicatedIdsCount": 0,
+            "alarmCategory": "NONE",
+            "aspectMessage": "ASPECT_MSG",
+            "endTime": 1732800120.0,
+            "eventId": "evt-002",
+            "gammaAlarm": false,
+            "maxGamma": "+INF",
+            "maxNeutron": "-INF",
+            "neutronAlarm": false,
+            "startTime": "2026-11-28T16:01:00Z",
+            "videoPathCount": 0,
+            "videoPaths": []
+        }
+        """;
+        assertDirectMatchesLegacy(occSchema, occJsonEmpty, "empty occupancy");
+
+        // 2. Location schema with Vector + fixed-size DataArray
+        DataComponent locSchema = fac.createRecord()
+                .name("location")
+                .addField("samplingTime", fac.createTime().asSamplingTimeIsoUTC())
+                .addField("loc", fac.createVector()
+                        .addCoordinate("lat", fac.createQuantity())
+                        .addCoordinate("lon", fac.createQuantity())
+                        .addCoordinate("alt", fac.createQuantity()))
+                .addField("counts", fac.createArray()
+                        .withFixedSize(3)
+                        .withElement("c", fac.createCount().build()))
+                .build();
+        String locJson = """
+        {
+            "counts": [10, 20, 30],
+            "loc": {"alt": 250.5, "lat": 35.93, "lon": -84.31},
+            "samplingTime": "2026-11-28T16:02:00.250Z"
+        }
+        """;
+        assertDirectMatchesLegacy(locSchema, locJson, "location with vector + fixed array");
+
+        // 3. Unsupported schema (QuantityRange) cleanly returns null from tryDirectDecode
+        //    and still decodes via readDataBlockFromJson legacy fallback.
+        DataComponent rangeSchema = fac.createRecord()
+                .name("rangeRec")
+                .addField("bounds", fac.createQuantityRange())
+                .build();
+        JsonObject rangeObj = JsonParser.parseString("{\"bounds\":[1.5, 9.5]}").getAsJsonObject();
+        assertNull("QuantityRange must decline direct fast path",
+                SerializerUtils.tryDirectDecode(rangeSchema, rangeObj));
+        DataBlock rangeDecoded = SerializerUtils.readDataBlockFromJson(
+                rangeSchema, rangeObj.toString());
+        assertEquals(1.5, rangeDecoded.getDoubleValue(0), 1e-9);
+        assertEquals(9.5, rangeDecoded.getDoubleValue(1), 1e-9);
+    }
+
+    private static void assertDirectMatchesLegacy(DataComponent schema, String json, String label) {
+        JsonObject root = JsonParser.parseString(json).getAsJsonObject();
+        DataBlock direct = SerializerUtils.tryDirectDecode(schema, root);
+        assertNotNull("Expected direct fast-path decode for " + label, direct);
+
+        DataBlock legacy = SerializerUtils.readDataBlockFromJsonLegacy(schema, root);
+        assertEquals("Atom count mismatch for " + label, legacy.getAtomCount(), direct.getAtomCount());
+
+        var encoding = new TextEncodingImpl();
+        String directRoundTrip = SerializerUtils.writeDataBlockToJson(schema.copy(), encoding, direct);
+        String legacyRoundTrip = SerializerUtils.writeDataBlockToJson(schema.copy(), encoding, legacy);
+        assertEquals("Round-trip JSON mismatch for " + label,
+                JsonParser.parseString(legacyRoundTrip),
+                JsonParser.parseString(directRoundTrip));
+
+        // Verify top-level readDataBlockFromJson matches as well
+        DataBlock viaPublic = SerializerUtils.readDataBlockFromJson(schema, json);
+        String publicRoundTrip = SerializerUtils.writeDataBlockToJson(schema.copy(), encoding, viaPublic);
+        assertEquals("Public API round-trip mismatch for " + label,
+                JsonParser.parseString(legacyRoundTrip),
+                JsonParser.parseString(publicRoundTrip));
+    }
+
 }

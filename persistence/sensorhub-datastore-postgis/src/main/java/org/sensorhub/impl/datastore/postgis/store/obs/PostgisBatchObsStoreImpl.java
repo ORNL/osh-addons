@@ -14,6 +14,7 @@ import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -33,6 +34,8 @@ public class PostgisBatchObsStoreImpl extends PostgisObsStoreImpl {
     private final Map<ObservationNaturalKey, PreparedObservation> pending =
             new LinkedHashMap<>(BATCH_SIZE);
     private final Set<Long> pendingIds = new HashSet<>();
+    private boolean pendingMayContainStoredReplay = false;
+    private boolean currentBatchMayContainStoredReplay = true;
     private final Map<Long, Instant> phenomenonHighWaterByDataStream = new HashMap<>();
     private final Set<Long> initializedHighWaterDataStreams = new HashSet<>();
 
@@ -91,6 +94,7 @@ public class PostgisBatchObsStoreImpl extends PostgisObsStoreImpl {
                             snapshot.resultJson);
                     acceptedId = BigId.fromLong(idScope, previous.id);
                 } else if (mayAlreadyBeStored(snapshot)) {
+                    pendingMayContainStoredReplay = true;
                     // Batch add returns before the timed flush, so resolve an
                     // older/same-time identity now. This preserves IObsStore's
                     // contract that the returned ID addresses the logical row,
@@ -194,22 +198,20 @@ public class PostgisBatchObsStoreImpl extends PostgisObsStoreImpl {
         try (Connection connection = this.connectionManager.getConnection()) {
             boolean previousAutoCommit = connection.getAutoCommit();
             connection.setAutoCommit(false);
+            currentBatchMayContainStoredReplay = pendingMayContainStoredReplay;
             try {
                 beforeObservationWrite(connection, pending.values());
-                try (PreparedStatement statement = connection.prepareStatement(preparedObservationUpsertQuery())) {
-                    for (PreparedObservation observation : pending.values()) {
-                        bindPreparedObservation(statement, observation);
-                        statement.addBatch();
-                    }
-                    statement.executeBatch();
-                }
+                executeObservationUpsertBatch(connection, pending.values(), false);
                 reconcileProtectedObservations(connection, pending.values());
                 connection.commit();
+                afterObservationWriteCommitted();
                 pending.clear();
                 pendingIds.clear();
+                pendingMayContainStoredReplay = false;
                 logger.debug("Committed observation batch");
             } catch (Exception e) {
                 connection.rollback();
+                clearPreparedObservationWriteState();
                 // Isolate an unexpected deterministic integrity failure so it
                 // cannot poison unrelated observations, while retaining every
                 // row when the failure is transient.
@@ -218,6 +220,8 @@ public class PostgisBatchObsStoreImpl extends PostgisObsStoreImpl {
                 else
                     throw e;
             } finally {
+                clearPreparedObservationWriteState();
+                currentBatchMayContainStoredReplay = true;
                 connection.setAutoCommit(previousAutoCommit);
             }
         } catch (Exception e) {
@@ -227,13 +231,66 @@ public class PostgisBatchObsStoreImpl extends PostgisObsStoreImpl {
     }
 
     /**
+     * Returns whether any observation in the batch currently being flushed may
+     * already exist in PostgreSQL or cold archive storage (out-of-order
+     * phenomenon time, null phenomenon time, or conflict recovery).
+     */
+    protected boolean isCurrentBatchMayContainStoredReplay() {
+        return currentBatchMayContainStoredReplay;
+    }
+
+    /**
+     * Executes the guarded observation upsert statement(s) for the current
+     * transaction batch. Subclasses (such as tiered {@code PARQUET_PRIMARY}
+     * stores) may route immutable rows directly into their prepared staging
+     * child partitions while delegating mutable rows to this implementation.
+     */
+    protected void executeObservationUpsertBatch(Connection connection,
+                                                 Collection<PreparedObservation> observations,
+                                                 boolean singleRow) throws SQLException {
+        if (observations.isEmpty())
+            return;
+        try (PreparedStatement statement = connection.prepareStatement(preparedObservationUpsertQuery())) {
+            if (singleRow) {
+                for (PreparedObservation observation : observations) {
+                    bindPreparedObservation(statement, observation);
+                    statement.executeUpdate();
+                }
+            } else {
+                for (PreparedObservation observation : observations) {
+                    bindPreparedObservation(statement, observation);
+                    statement.addBatch();
+                }
+                statement.executeBatch();
+            }
+        }
+    }
+
+    /**
      * Transaction hook invoked before any observation row is inserted or
      * updated. Tiered stores use it to acquire their archive mutation locks in
      * the documented global order; ordinary PostgreSQL stores do nothing.
      */
     protected void beforeObservationWrite(Connection connection,
-                                          java.util.Collection<PreparedObservation> observations)
+                                          Collection<PreparedObservation> observations)
             throws Exception {
+        // no-op
+    }
+
+    /**
+     * Post-commit hook invoked only after {@link Connection#commit()} succeeds
+     * for the current observation batch. Subclasses use it to promote
+     * transaction-scoped route/range caches safely after durability is proven.
+     */
+    protected void afterObservationWriteCommitted() {
+        // no-op
+    }
+
+    /**
+     * Releases any thread-local or per-transaction write state prepared in
+     * {@link #beforeObservationWrite}, regardless of commit or rollback.
+     */
+    protected void clearPreparedObservationWriteState() {
         // no-op
     }
 
@@ -243,7 +300,7 @@ public class PostgisBatchObsStoreImpl extends PostgisObsStoreImpl {
      * and before the pending queue is cleared.
      */
     protected Set<Long> reconcileProtectedObservations(Connection connection,
-                                                        java.util.Collection<PreparedObservation> observations)
+                                                        Collection<PreparedObservation> observations)
             throws Exception {
         // Ordinary PostgreSQL stores have no immutable tier.
         return Set.of();
@@ -252,19 +309,18 @@ public class PostgisBatchObsStoreImpl extends PostgisObsStoreImpl {
     private void flushIndividuallyAfterConflict(Connection connection, Exception batchFailure) throws Exception {
         List<PreparedObservation> snapshot = new ArrayList<>(pending.values());
         ObservationConflictException firstConflict = null;
+        currentBatchMayContainStoredReplay = true;
         try {
             for (PreparedObservation observation : snapshot) {
                 try {
                     beforeObservationWrite(connection, List.of(observation));
-                    try (PreparedStatement statement = connection.prepareStatement(preparedObservationUpsertQuery())) {
-                        bindPreparedObservation(statement, observation);
-                        statement.executeUpdate();
-                    }
+                    executeObservationUpsertBatch(connection, List.of(observation), true);
                     Set<Long> protectedIds = reconcileProtectedObservations(
                             connection, List.of(observation));
                     if (!protectedIds.contains(observation.id))
                         validateInsertOutcomes(connection, List.of(observation));
                     connection.commit();
+                    afterObservationWriteCommitted();
                     pending.remove(ObservationNaturalKey.of(observation));
                 } catch (ObservationConflictException conflict) {
                     connection.rollback();
@@ -279,12 +335,15 @@ public class PostgisBatchObsStoreImpl extends PostgisObsStoreImpl {
                     if (firstConflict != null)
                         transientFailure.addSuppressed(firstConflict);
                     throw transientFailure;
+                } finally {
+                    clearPreparedObservationWriteState();
                 }
             }
         } finally {
             pendingIds.clear();
             for (PreparedObservation remaining : pending.values())
                 pendingIds.add(remaining.id);
+            pendingMayContainStoredReplay = !pending.isEmpty();
         }
         if (firstConflict != null) {
             firstConflict.addSuppressed(batchFailure);

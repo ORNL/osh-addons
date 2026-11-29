@@ -49,9 +49,7 @@ public class OscarTieredObsSystemDatabase extends PostgisObsSystemDatabase {
             thread.setDaemon(true);
             return thread;
         });
-        long delay = Math.max(1L, archive.isParquetPrimary()
-                ? archive.parquetPrimaryIntervalMinutes
-                : archive.intervalMinutes);
+        long delay = Math.max(1L, archive.parquetPrimaryIntervalMinutes);
         // Run once immediately so a restarted or newly upgraded installation
         // begins bounded catch-up without waiting for the first interval.
         archiveExecutor.scheduleWithFixedDelay(this::runArchiveCycleSafely, 0L, delay, TimeUnit.MINUTES);
@@ -75,73 +73,51 @@ public class OscarTieredObsSystemDatabase extends PostgisObsSystemDatabase {
             store.maintainArchiveLifecycle();
             boolean stagedLegacy = store.stageLegacyAllowlistedRowsBatch();
             drainedLegacyAny |= stagedLegacy;
-            boolean hasBacklogPartitions = archive.isParquetPrimary()
-                    && store.getImmutableStagePartitions().size() > 2;
+            boolean hasBacklogPartitions = store.getImmutableStagePartitions().size() > 2;
             int generationBudget = (stagedLegacy || hasBacklogPartitions)
                     ? Math.max(16, Math.max(archive.maximumGenerationsPerCycle, archive.maximumStagePartitionsPerCycle))
-                    : (archive.isParquetPrimary()
-                            ? Math.max(4, archive.maximumGenerationsPerCycle)
-                            : archive.maximumGenerationsPerCycle);
+                    : Math.max(4, archive.maximumGenerationsPerCycle);
             int activated = 0;
             while (activated < generationBudget
                     && (stagedLegacy || hasBacklogPartitions || Instant.now().isBefore(deadline))) {
                 String selectedProfile = null;
                 Instant start = null;
                 Instant end = null;
-                if (archive.isParquetPrimary()) {
-                    // Drain any pre-upgrade retryable RAW_GATED job first so an upgrade from
-                    // 3.11.x never strands an interrupted job row, then split closed 30-minute
-                    // staging partitions window-by-window into RAW_EVENTS and RAW_TELEMETRY so
-                    // each completed stage partition retires immediately even during catch-up.
-                    var legacyRetry = store.nextRetryableArchiveWindow(cutoff, TieredArchiveConfig.PROFILE_RAW_GATED).orElse(null);
-                    if (legacyRetry != null) {
-                        selectedProfile = TieredArchiveConfig.PROFILE_RAW_GATED;
-                        start = legacyRetry.start();
-                        end = legacyRetry.end();
-                    } else {
-                        var eventRetry = store.nextRetryableArchiveWindow(cutoff, TieredArchiveConfig.PROFILE_RAW_EVENTS).orElse(null);
-                        var telRetry = store.nextRetryableArchiveWindow(cutoff, TieredArchiveConfig.PROFILE_RAW_TELEMETRY).orElse(null);
-                        if (eventRetry != null && (telRetry == null || !eventRetry.start().isAfter(telRetry.start()))) {
-                            selectedProfile = TieredArchiveConfig.PROFILE_RAW_EVENTS;
-                            start = eventRetry.start();
-                            end = eventRetry.end();
-                        } else if (telRetry != null) {
-                            selectedProfile = TieredArchiveConfig.PROFILE_RAW_TELEMETRY;
-                            start = telRetry.start();
-                            end = telRetry.end();
-                        } else {
-                            int windowMinutes = archive.immutableStageWindowMinutes;
-                            Instant oldestEvent = store.nextArchiveWindowStart(cutoff, TieredArchiveConfig.PROFILE_RAW_EVENTS).orElse(null);
-                            Instant oldestTel = store.nextArchiveWindowStart(cutoff, TieredArchiveConfig.PROFILE_RAW_TELEMETRY).orElse(null);
-                            Instant eventWin = oldestEvent == null ? null : utcWindowStart(oldestEvent, windowMinutes);
-                            Instant telWin = oldestTel == null ? null : utcWindowStart(oldestTel, windowMinutes);
-                            if (eventWin != null && (telWin == null || !eventWin.isAfter(telWin))) {
-                                selectedProfile = TieredArchiveConfig.PROFILE_RAW_EVENTS;
-                                start = eventWin;
-                            } else if (telWin != null) {
-                                selectedProfile = TieredArchiveConfig.PROFILE_RAW_TELEMETRY;
-                                start = telWin;
-                            }
-                            if (start != null) {
-                                end = start.plus(windowMinutes, ChronoUnit.MINUTES);
-                                if (end.isAfter(cutoff))
-                                    end = cutoff;
-                            }
-                        }
-                    }
+                // Drain any pre-upgrade retryable RAW_GATED job first so an upgrade from
+                // 3.11.x never strands an interrupted job row, then split closed 30-minute
+                // staging partitions window-by-window into RAW_EVENTS and RAW_TELEMETRY so
+                // each completed stage partition retires immediately even during catch-up.
+                var legacyRetry = store.nextRetryableArchiveWindow(cutoff, TieredArchiveConfig.PROFILE_RAW_GATED).orElse(null);
+                if (legacyRetry != null) {
+                    selectedProfile = TieredArchiveConfig.PROFILE_RAW_GATED;
+                    start = legacyRetry.start();
+                    end = legacyRetry.end();
                 } else {
-                    // HOT_RETENTION preserves the established UTC-hour RAW_GATED windows.
-                    var retryable = store.nextRetryableArchiveWindow(cutoff, TieredArchiveConfig.PROFILE_RAW_GATED).orElse(null);
-                    if (retryable != null) {
-                        selectedProfile = TieredArchiveConfig.PROFILE_RAW_GATED;
-                        start = retryable.start();
-                        end = retryable.end();
+                    var eventRetry = store.nextRetryableArchiveWindow(cutoff, TieredArchiveConfig.PROFILE_RAW_EVENTS).orElse(null);
+                    var telRetry = store.nextRetryableArchiveWindow(cutoff, TieredArchiveConfig.PROFILE_RAW_TELEMETRY).orElse(null);
+                    if (eventRetry != null && (telRetry == null || !eventRetry.start().isAfter(telRetry.start()))) {
+                        selectedProfile = TieredArchiveConfig.PROFILE_RAW_EVENTS;
+                        start = eventRetry.start();
+                        end = eventRetry.end();
+                    } else if (telRetry != null) {
+                        selectedProfile = TieredArchiveConfig.PROFILE_RAW_TELEMETRY;
+                        start = telRetry.start();
+                        end = telRetry.end();
                     } else {
-                        Instant oldest = store.nextArchiveWindowStart(cutoff, TieredArchiveConfig.PROFILE_RAW_GATED).orElse(null);
-                        if (oldest != null) {
-                            selectedProfile = TieredArchiveConfig.PROFILE_RAW_GATED;
-                            start = utcWindowStart(oldest, 60);
-                            end = start.plus(60, ChronoUnit.MINUTES);
+                        int windowMinutes = archive.immutableStageWindowMinutes;
+                        Instant oldestEvent = store.nextArchiveWindowStart(cutoff, TieredArchiveConfig.PROFILE_RAW_EVENTS).orElse(null);
+                        Instant oldestTel = store.nextArchiveWindowStart(cutoff, TieredArchiveConfig.PROFILE_RAW_TELEMETRY).orElse(null);
+                        Instant eventWin = oldestEvent == null ? null : utcWindowStart(oldestEvent, windowMinutes);
+                        Instant telWin = oldestTel == null ? null : utcWindowStart(oldestTel, windowMinutes);
+                        if (eventWin != null && (telWin == null || !eventWin.isAfter(telWin))) {
+                            selectedProfile = TieredArchiveConfig.PROFILE_RAW_EVENTS;
+                            start = eventWin;
+                        } else if (telWin != null) {
+                            selectedProfile = TieredArchiveConfig.PROFILE_RAW_TELEMETRY;
+                            start = telWin;
+                        }
+                        if (start != null) {
+                            end = start.plus(windowMinutes, ChronoUnit.MINUTES);
                             if (end.isAfter(cutoff))
                                 end = cutoff;
                         }
@@ -160,10 +136,9 @@ public class OscarTieredObsSystemDatabase extends PostgisObsSystemDatabase {
             if (activated > 0)
                 getLogger().info("OSCAR archive cycle completed {} generation(s); remaining backlog will continue next cycle",
                         activated);
-            // In Parquet-primary mode, a successful export should be eligible for
-            // verification and staging retirement without waiting for the next
-            // scheduler tick. HOT_RETENTION keeps its historical one-pass cycle.
-            if (activated > 0 && archive.isParquetPrimary()) {
+            // A successful export should be eligible for verification and
+            // staging retirement without waiting for the next scheduler tick.
+            if (activated > 0) {
                 store.maintainArchiveLifecycle();
             }
             if (!stagedLegacy && activated == 0)
@@ -191,15 +166,13 @@ public class OscarTieredObsSystemDatabase extends PostgisObsSystemDatabase {
                 getLogger().info("Pruned {} completed transient command(s) older than 24 hours", prunedCommands);
             }
         }
-        if (archive.isParquetPrimary()) {
-            store.getOldestImmutableStageReceipt().ifPresent(oldest -> {
-                Duration residence = Duration.between(oldest, Instant.now());
-                if (residence.compareTo(Duration.ofHours(1)) >= 0)
-                    getLogger().warn("OSCAR immutable PostgreSQL staging SLO exceeded: " +
-                            "oldest row was received {} minutes ago; raw data is retained until " +
-                            "a verified Parquet generation can be activated", residence.toMinutes());
-            });
-        }
+        store.getOldestImmutableStageReceipt().ifPresent(oldest -> {
+            Duration residence = Duration.between(oldest, Instant.now());
+            if (residence.compareTo(Duration.ofHours(1)) >= 0)
+                getLogger().warn("OSCAR immutable PostgreSQL staging SLO exceeded: " +
+                        "oldest row was received {} minutes ago; raw data is retained until " +
+                        "a verified Parquet generation can be activated", residence.toMinutes());
+        });
     }
 
     /** Anchors every normal generation to a stable UTC Hive partition window. */

@@ -20,8 +20,12 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -36,9 +40,12 @@ import java.util.Set;
 import java.util.Spliterator;
 import java.util.Spliterators;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 
@@ -74,14 +81,34 @@ public final class ArchiveCatalog {
     static final long OVERLAY_REINDEX_BYTES_PER_LIVE_ROW = 8_192L;
     static final int OVERLAY_POST_COMPACTION_VACUUM_MIN_DELETED = 50;
     private static final long MIGRATION_LOCK = 0x4f5343415253544fL;
+    private static final long LATEST_WINDOW_END_CACHE_TTL_NANOS = TimeUnit.SECONDS.toNanos(15);
+    private static final int LATEST_WINDOW_END_CACHE_MAX_ENTRIES = 16_384;
+    private static final long MUTATION_BREAKDOWN_CACHE_TTL_NANOS = TimeUnit.SECONDS.toNanos(2);
+    private static final int MUTATION_BREAKDOWN_CACHE_MAX_ENTRIES = 128;
+    private static final Set<Long> ALL_STREAMS_CACHE_KEY = Set.of();
+
+    private record NamespaceKey(String storeKey, int idScope) {}
+    private record CachedWindowEnd(Optional<Instant> value, long epoch, long expiresAtNanos) {}
+    private record CachedMutationCounts(MutationCounts counts, long epoch, long expiresAtNanos) {}
+
+    private static final ConcurrentHashMap<NamespaceKey, AtomicLong> NAMESPACE_GENERATION_EPOCH =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<NamespaceKey, AtomicLong> NAMESPACE_MUTATION_EPOCH =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<NamespaceKey, AtomicReference<Instant>> NAMESPACE_CONSERVATIVE_MAX_WINDOW_END =
+            new ConcurrentHashMap<>();
 
     private final SqlConnectionProvider connections;
     private final String storeKey;
     private final int idScope;
+    private final NamespaceKey namespaceKey;
     private final TieredArchiveConfig resourceConfig;
     private final AtomicInteger openOverlayCursors = new AtomicInteger();
     private final AtomicLong overlayRowsRead = new AtomicLong();
-    private final Set<String> persistedSchemaBlobHashes = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final Set<String> persistedSchemaBlobHashes = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<Long, CachedWindowEnd> latestWindowEndByStreamCache = new ConcurrentHashMap<>();
+    private volatile CachedWindowEnd globalLatestWindowEndCache;
+    private final ConcurrentHashMap<Set<Long>, CachedMutationCounts> mutationBreakdownCache = new ConcurrentHashMap<>();
 
     /*
      * Lock ordering for every observation mutation is deliberately fixed:
@@ -114,7 +141,66 @@ public final class ArchiveCatalog {
         this.connections = connections;
         this.storeKey = safeIdentifier(storeKey);
         this.idScope = idScope;
+        this.namespaceKey = new NamespaceKey(this.storeKey, idScope);
         this.resourceConfig = java.util.Objects.requireNonNull(resourceConfig, "resourceConfig");
+    }
+
+    private long generationEpoch() {
+        AtomicLong counter = NAMESPACE_GENERATION_EPOCH.get(namespaceKey);
+        return counter == null ? 0L : counter.get();
+    }
+
+    private long mutationEpoch() {
+        AtomicLong counter = NAMESPACE_MUTATION_EPOCH.get(namespaceKey);
+        return counter == null ? 0L : counter.get();
+    }
+
+    private void advanceConservativeMaxActivatedWindowEnd(Instant windowEnd) {
+        if (windowEnd == null)
+            return;
+        NAMESPACE_CONSERVATIVE_MAX_WINDOW_END
+                .computeIfAbsent(namespaceKey, ignored -> new AtomicReference<>())
+                .accumulateAndGet(windowEnd, (cur, next) ->
+                        cur == null || next.isAfter(cur) ? next : cur);
+    }
+
+    /**
+     * Invalidates cached per-stream and global {@code latestWindowEnd} entries
+     * across all {@link ArchiveCatalog} instances sharing this store namespace.
+     */
+    public void invalidateGenerationCaches() {
+        NAMESPACE_GENERATION_EPOCH
+                .computeIfAbsent(namespaceKey, ignored -> new AtomicLong())
+                .incrementAndGet();
+        latestWindowEndByStreamCache.clear();
+        globalLatestWindowEndCache = null;
+    }
+
+    /**
+     * Invalidates cached {@link #countObservationMutationBreakdown(Set)} entries
+     * across all {@link ArchiveCatalog} instances sharing this store namespace.
+     */
+    public void invalidateMutationBreakdownCache() {
+        NAMESPACE_MUTATION_EPOCH
+                .computeIfAbsent(namespaceKey, ignored -> new AtomicLong())
+                .incrementAndGet();
+        mutationBreakdownCache.clear();
+    }
+
+    /**
+     * Returns a conservative upper bound on {@code max(window_end)} across all
+     * query-visible archive generations, or {@code null} when no generation is
+     * active/sealed yet. Advanced eagerly before {@link #activate} commits so
+     * concurrent live ingestion never skips reconciliation across an activation
+     * boundary.
+     */
+    public Instant cachedMaxActivatedWindowEnd() {
+        Instant loaded = latestWindowEnd().orElse(null);
+        AtomicReference<Instant> ref = NAMESPACE_CONSERVATIVE_MAX_WINDOW_END.get(namespaceKey);
+        Instant conservative = ref == null ? null : ref.get();
+        if (loaded == null)
+            return conservative;
+        return conservative != null && conservative.isAfter(loaded) ? conservative : loaded;
     }
 
     private static TieredArchiveConfig defaultResourceConfig() {
@@ -278,16 +364,21 @@ public final class ArchiveCatalog {
                 statement.execute("SELECT pg_advisory_xact_lock(" + MIGRATION_LOCK + ")");
                 statement.execute("CREATE TABLE IF NOT EXISTS oscar_storage_schema_version (" +
                         "version integer PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())");
+                int recordedMaxVersion = 0;
                 try (ResultSet result = statement.executeQuery(
                         "SELECT max(version) FROM oscar_storage_schema_version")) {
                     if (result.next()) {
                         int newest = result.getInt(1);
-                        if (!result.wasNull() && newest > SCHEMA_VERSION)
-                            throw new IllegalStateException(
-                                    "Storage schema version " + newest +
-                                            " is newer than supported version " + SCHEMA_VERSION);
+                        if (!result.wasNull()) {
+                            if (newest > SCHEMA_VERSION)
+                                throw new IllegalStateException(
+                                        "Storage schema version " + newest +
+                                                " is newer than supported version " + SCHEMA_VERSION);
+                            recordedMaxVersion = newest;
+                        }
                     }
                 }
+                boolean upgradingToV5 = recordedMaxVersion < SCHEMA_VERSION;
                 requireRecordedSchemaChecksum(connection, PREVIOUS_SCHEMA_VERSION,
                         PREVIOUS_SCHEMA_CHECKSUM);
                 requireRecordedSchemaChecksum(connection, SCHEMA_VERSION, SCHEMA_CHECKSUM);
@@ -307,24 +398,47 @@ public final class ArchiveCatalog {
                 statement.execute("ALTER TABLE oscar_archive_job ADD COLUMN IF NOT EXISTS revision integer NOT NULL DEFAULT 1");
                 statement.execute("ALTER TABLE oscar_archive_job ADD COLUMN IF NOT EXISTS store_key text NOT NULL DEFAULT 'legacy'");
                 statement.execute("ALTER TABLE oscar_archive_job ADD COLUMN IF NOT EXISTS id_scope integer NOT NULL DEFAULT -1");
-                statement.execute("ALTER TABLE oscar_archive_job ALTER COLUMN store_key DROP DEFAULT");
-                statement.execute("ALTER TABLE oscar_archive_job ALTER COLUMN id_scope DROP DEFAULT");
+                if (upgradingToV5) {
+                    statement.execute("ALTER TABLE oscar_archive_job ALTER COLUMN store_key DROP DEFAULT");
+                    statement.execute("ALTER TABLE oscar_archive_job ALTER COLUMN id_scope DROP DEFAULT");
+                }
                 statement.execute("ALTER TABLE oscar_archive_generation ADD COLUMN IF NOT EXISTS store_key text NOT NULL DEFAULT 'legacy'");
                 statement.execute("ALTER TABLE oscar_archive_generation ADD COLUMN IF NOT EXISTS id_scope integer NOT NULL DEFAULT -1");
                 statement.execute("ALTER TABLE oscar_archive_generation ADD COLUMN IF NOT EXISTS max_result_time timestamptz");
                 statement.execute("ALTER TABLE oscar_archive_generation ADD COLUMN IF NOT EXISTS min_result_time timestamptz");
                 statement.execute("ALTER TABLE oscar_archive_generation ADD COLUMN IF NOT EXISTS summary_backfill_flags smallint NOT NULL DEFAULT 0");
-                statement.execute("UPDATE oscar_archive_generation SET min_result_time = LEAST(window_start, max_result_time) " +
-                        "WHERE min_result_time IS NULL AND max_result_time IS NOT NULL");
-                statement.execute("ALTER TABLE oscar_archive_generation ALTER COLUMN store_key DROP DEFAULT");
-                statement.execute("ALTER TABLE oscar_archive_generation ALTER COLUMN id_scope DROP DEFAULT");
-                statement.execute("ALTER TABLE oscar_archive_job DROP CONSTRAINT IF EXISTS oscar_archive_job_profile_window_start_window_end_key");
-                statement.execute("ALTER TABLE oscar_archive_job DROP CONSTRAINT IF EXISTS oscar_archive_job_profile_window_start_window_end_revision_key");
-                statement.execute("ALTER TABLE oscar_archive_generation DROP CONSTRAINT IF EXISTS oscar_archive_generation_profile_window_start_window_end_key");
-                statement.execute("DROP INDEX IF EXISTS oscar_archive_job_window_revision_idx");
+                // ModuleRegistry.loadAllModules enforces a 60-second datastore startup timeout.
+                // On real multi-day/multi-year deployments (> 64 generations), defer multi-million-row
+                // oscar_archive_schema backfills to bounded newest-first committed batches on
+                // OscarTieredObsStore's background backfill thread so upgrades never timeout or crash-loop.
+                int inlineLimit = inlineMigrationMaxGenerations;
+                boolean tinyArchiveForInlineBackfill;
+                try (PreparedStatement genCountProbe = connection.prepareStatement(
+                        "SELECT count(*) <= ? FROM (SELECT 1 FROM oscar_archive_generation LIMIT ?) t")) {
+                    genCountProbe.setInt(1, inlineLimit);
+                    genCountProbe.setInt(2, inlineLimit + 1);
+                    try (ResultSet rs = genCountProbe.executeQuery()) {
+                        rs.next();
+                        tinyArchiveForInlineBackfill = rs.getBoolean(1);
+                    }
+                }
+                if (upgradingToV5 || tinyArchiveForInlineBackfill) {
+                    statement.execute("UPDATE oscar_archive_generation SET min_result_time = LEAST(window_start, max_result_time) " +
+                            "WHERE min_result_time IS NULL AND max_result_time IS NOT NULL");
+                }
+                if (upgradingToV5) {
+                    statement.execute("ALTER TABLE oscar_archive_generation ALTER COLUMN store_key DROP DEFAULT");
+                    statement.execute("ALTER TABLE oscar_archive_generation ALTER COLUMN id_scope DROP DEFAULT");
+                    statement.execute("ALTER TABLE oscar_archive_job DROP CONSTRAINT IF EXISTS oscar_archive_job_profile_window_start_window_end_key");
+                    statement.execute("ALTER TABLE oscar_archive_job DROP CONSTRAINT IF EXISTS oscar_archive_job_profile_window_start_window_end_revision_key");
+                    statement.execute("ALTER TABLE oscar_archive_generation DROP CONSTRAINT IF EXISTS oscar_archive_generation_profile_window_start_window_end_key");
+                    statement.execute("DROP INDEX IF EXISTS oscar_archive_job_window_revision_idx");
+                }
                 statement.execute("CREATE UNIQUE INDEX IF NOT EXISTS oscar_archive_job_window_revision_idx ON oscar_archive_job " +
                         "(store_key, id_scope, profile, window_start, window_end, revision)");
-                statement.execute("DROP INDEX IF EXISTS oscar_archive_generation_time_idx");
+                if (upgradingToV5) {
+                    statement.execute("DROP INDEX IF EXISTS oscar_archive_generation_time_idx");
+                }
                 statement.execute("CREATE INDEX IF NOT EXISTS oscar_archive_generation_time_idx ON oscar_archive_generation " +
                         "(store_key, id_scope, profile, window_start, window_end) WHERE state IN ('ACTIVE','SEALED')");
                 statement.execute("CREATE INDEX IF NOT EXISTS oscar_archive_generation_window_idx ON oscar_archive_generation " +
@@ -355,7 +469,9 @@ public final class ArchiveCatalog {
                         "PRIMARY KEY(generation_id, datastream_id))");
                 statement.execute("ALTER TABLE oscar_archive_schema ADD COLUMN IF NOT EXISTS " +
                         "schema_sha256 text REFERENCES oscar_archive_schema_blob(schema_sha256)");
-                statement.execute("ALTER TABLE oscar_archive_schema ALTER COLUMN schema_json DROP NOT NULL");
+                if (upgradingToV5 || isColumnNotNull(connection, "oscar_archive_schema", "schema_json")) {
+                    statement.execute("ALTER TABLE oscar_archive_schema ALTER COLUMN schema_json DROP NOT NULL");
+                }
                 statement.execute("ALTER TABLE oscar_archive_schema ADD COLUMN IF NOT EXISTS summary_populated boolean NOT NULL DEFAULT false");
                 statement.execute("ALTER TABLE oscar_archive_schema ADD COLUMN IF NOT EXISTS summary_version smallint");
                 statement.execute("ALTER TABLE oscar_archive_schema ADD COLUMN IF NOT EXISTS row_count bigint");
@@ -387,21 +503,10 @@ public final class ArchiveCatalog {
                 statement.execute("ALTER TABLE oscar_archive_schema ADD COLUMN IF NOT EXISTS ocr_bloom bytea");
                 statement.execute("ALTER TABLE oscar_archive_schema ADD COLUMN IF NOT EXISTS ocr_min_norm text");
                 statement.execute("ALTER TABLE oscar_archive_schema ADD COLUMN IF NOT EXISTS ocr_max_norm text");
-                // ModuleRegistry.loadAllModules enforces a 60-second datastore startup timeout.
-                // On real multi-day/multi-year deployments (> 64 generations), defer multi-million-row
-                // oscar_archive_schema backfills to bounded newest-first committed batches on
-                // OscarTieredObsStore's background backfill thread so upgrades never timeout or crash-loop.
-                int inlineLimit = inlineMigrationMaxGenerations;
-                boolean tinyArchiveForInlineBackfill;
-                try (PreparedStatement genCountProbe = connection.prepareStatement(
-                        "SELECT count(*) <= ? FROM (SELECT 1 FROM oscar_archive_generation LIMIT ?) t")) {
-                    genCountProbe.setInt(1, inlineLimit);
-                    genCountProbe.setInt(2, inlineLimit + 1);
-                    try (ResultSet rs = genCountProbe.executeQuery()) {
-                        rs.next();
-                        tinyArchiveForInlineBackfill = rs.getBoolean(1);
-                    }
-                }
+                statement.execute("ALTER TABLE oscar_archive_schema ADD COLUMN IF NOT EXISTS min_lat double precision");
+                statement.execute("ALTER TABLE oscar_archive_schema ADD COLUMN IF NOT EXISTS max_lat double precision");
+                statement.execute("ALTER TABLE oscar_archive_schema ADD COLUMN IF NOT EXISTS min_lon double precision");
+                statement.execute("ALTER TABLE oscar_archive_schema ADD COLUMN IF NOT EXISTS max_lon double precision");
                 if (tinyArchiveForInlineBackfill) {
                     statement.execute("UPDATE oscar_archive_schema SET " +
                             "unadjudicated_gamma_alarm_count = CASE " +
@@ -476,9 +581,19 @@ public final class ArchiveCatalog {
                         "generation_id uuid NOT NULL REFERENCES oscar_archive_generation(id) ON DELETE CASCADE, " +
                         "observation_id bigint NOT NULL, foi_id bigint, " +
                         "phenomenon_time timestamptz, result_time timestamptz, " +
-                        "result_json jsonb NOT NULL, schema_json jsonb NOT NULL, profile text NOT NULL, " +
+                        "result_json jsonb NOT NULL, schema_json jsonb, " +
+                        "schema_sha256 text REFERENCES oscar_archive_schema_blob(schema_sha256), profile text NOT NULL, " +
+                        "latest_lat double precision, latest_lon double precision, latest_alt double precision, " +
                         "updated_at timestamptz NOT NULL DEFAULT now(), " +
                         "PRIMARY KEY(store_key, id_scope, datastream_id))");
+                statement.execute("ALTER TABLE oscar_obs_latest ADD COLUMN IF NOT EXISTS schema_sha256 text " +
+                        "REFERENCES oscar_archive_schema_blob(schema_sha256)");
+                if (isColumnNotNull(connection, "oscar_obs_latest", "schema_json")) {
+                    statement.execute("ALTER TABLE oscar_obs_latest ALTER COLUMN schema_json DROP NOT NULL");
+                }
+                statement.execute("ALTER TABLE oscar_obs_latest ADD COLUMN IF NOT EXISTS latest_lat double precision");
+                statement.execute("ALTER TABLE oscar_obs_latest ADD COLUMN IF NOT EXISTS latest_lon double precision");
+                statement.execute("ALTER TABLE oscar_obs_latest ADD COLUMN IF NOT EXISTS latest_alt double precision");
                 if (tinyArchiveForInlineBackfill) {
                     statement.execute("INSERT INTO oscar_archive_schema_blob(schema_sha256, schema_json) " +
                             "SELECT DISTINCT encode(sha256(convert_to(schema_json::text, 'UTF8')), 'hex'), schema_json " +
@@ -518,31 +633,37 @@ public final class ArchiveCatalog {
                         "observation_id bigint NOT NULL, generation_id uuid REFERENCES oscar_archive_generation(id), " +
                         "state text NOT NULL DEFAULT 'ACTIVE', updated_at timestamptz NOT NULL DEFAULT now(), " +
                         "PRIMARY KEY(store_key, id_scope, public_id))");
-                statement.execute("ALTER TABLE oscar_event_locator ADD COLUMN IF NOT EXISTS store_key text NOT NULL DEFAULT 'legacy'");
-                statement.execute("ALTER TABLE oscar_event_locator ADD COLUMN IF NOT EXISTS id_scope integer NOT NULL DEFAULT -1");
-                statement.execute("ALTER TABLE oscar_event_locator ALTER COLUMN store_key DROP DEFAULT");
-                statement.execute("ALTER TABLE oscar_event_locator ALTER COLUMN id_scope DROP DEFAULT");
-                statement.execute("DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='oscar_event_locator'::regclass " +
-                        "AND conname='oscar_event_locator_pkey' AND pg_get_constraintdef(oid) NOT LIKE '%store_key%') THEN " +
-                        "ALTER TABLE oscar_event_locator DROP CONSTRAINT oscar_event_locator_pkey; " +
-                        "ALTER TABLE oscar_event_locator ADD CONSTRAINT oscar_event_locator_pkey " +
-                        "PRIMARY KEY(store_key, id_scope, public_id); END IF; END $$");
+                if (upgradingToV5) {
+                    statement.execute("ALTER TABLE oscar_event_locator ADD COLUMN IF NOT EXISTS store_key text NOT NULL DEFAULT 'legacy'");
+                    statement.execute("ALTER TABLE oscar_event_locator ADD COLUMN IF NOT EXISTS id_scope integer NOT NULL DEFAULT -1");
+                    statement.execute("ALTER TABLE oscar_event_locator ALTER COLUMN store_key DROP DEFAULT");
+                    statement.execute("ALTER TABLE oscar_event_locator ALTER COLUMN id_scope DROP DEFAULT");
+                    statement.execute("DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='oscar_event_locator'::regclass " +
+                            "AND conname='oscar_event_locator_pkey' AND pg_get_constraintdef(oid) NOT LIKE '%store_key%') THEN " +
+                            "ALTER TABLE oscar_event_locator DROP CONSTRAINT oscar_event_locator_pkey; " +
+                            "ALTER TABLE oscar_event_locator ADD CONSTRAINT oscar_event_locator_pkey " +
+                            "PRIMARY KEY(store_key, id_scope, public_id); END IF; END $$");
+                }
                 statement.execute("CREATE TABLE IF NOT EXISTS oscar_obs_overlay (" +
                         "store_key text NOT NULL, id_scope integer NOT NULL, observation_id bigint NOT NULL, generation_id uuid NOT NULL " +
                         "REFERENCES oscar_archive_generation(id), datastream_id bigint NOT NULL, foi_id bigint, " +
                         "phenomenon_time timestamptz, result_time timestamptz, result_json jsonb NOT NULL, " +
                         "schema_json jsonb NOT NULL, " +
                         "updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(store_key, id_scope, observation_id))");
-                statement.execute("ALTER TABLE oscar_obs_overlay ADD COLUMN IF NOT EXISTS store_key text NOT NULL DEFAULT 'legacy'");
-                statement.execute("ALTER TABLE oscar_obs_overlay ADD COLUMN IF NOT EXISTS id_scope integer NOT NULL DEFAULT -1");
-                statement.execute("ALTER TABLE oscar_obs_overlay ALTER COLUMN store_key DROP DEFAULT");
-                statement.execute("ALTER TABLE oscar_obs_overlay ALTER COLUMN id_scope DROP DEFAULT");
+                if (upgradingToV5) {
+                    statement.execute("ALTER TABLE oscar_obs_overlay ADD COLUMN IF NOT EXISTS store_key text NOT NULL DEFAULT 'legacy'");
+                    statement.execute("ALTER TABLE oscar_obs_overlay ADD COLUMN IF NOT EXISTS id_scope integer NOT NULL DEFAULT -1");
+                    statement.execute("ALTER TABLE oscar_obs_overlay ALTER COLUMN store_key DROP DEFAULT");
+                    statement.execute("ALTER TABLE oscar_obs_overlay ALTER COLUMN id_scope DROP DEFAULT");
+                }
                 statement.execute("ALTER TABLE oscar_obs_overlay ADD COLUMN IF NOT EXISTS generation_id uuid " +
                         "REFERENCES oscar_archive_generation(id)");
                 statement.execute("ALTER TABLE oscar_obs_overlay ADD COLUMN IF NOT EXISTS schema_json jsonb");
                 statement.execute("ALTER TABLE oscar_obs_overlay ADD COLUMN IF NOT EXISTS schema_sha256 text " +
                         "REFERENCES oscar_archive_schema_blob(schema_sha256)");
-                statement.execute("ALTER TABLE oscar_obs_overlay ALTER COLUMN schema_json DROP NOT NULL");
+                if (upgradingToV5 || isColumnNotNull(connection, "oscar_obs_overlay", "schema_json")) {
+                    statement.execute("ALTER TABLE oscar_obs_overlay ALTER COLUMN schema_json DROP NOT NULL");
+                }
                 statement.execute("ALTER TABLE oscar_obs_overlay ADD COLUMN IF NOT EXISTS base_summary_mask integer");
                 statement.execute("ALTER TABLE oscar_obs_overlay ADD COLUMN IF NOT EXISTS base_datastream_id bigint");
                 statement.execute("ALTER TABLE oscar_obs_overlay ADD COLUMN IF NOT EXISTS base_foi_id bigint");
@@ -591,11 +712,13 @@ public final class ArchiveCatalog {
                 }
                 statement.execute("CREATE INDEX IF NOT EXISTS oscar_obs_overlay_legacy_schema_idx " +
                         "ON oscar_obs_overlay(store_key, id_scope, observation_id) WHERE schema_json IS NOT NULL");
-                statement.execute("DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='oscar_obs_overlay'::regclass " +
-                        "AND conname='oscar_obs_overlay_pkey' AND pg_get_constraintdef(oid)='PRIMARY KEY (observation_id)') THEN " +
-                        "ALTER TABLE oscar_obs_overlay DROP CONSTRAINT oscar_obs_overlay_pkey; " +
-                        "ALTER TABLE oscar_obs_overlay ADD CONSTRAINT oscar_obs_overlay_pkey " +
-                        "PRIMARY KEY(store_key, id_scope, observation_id); END IF; END $$");
+                if (upgradingToV5) {
+                    statement.execute("DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='oscar_obs_overlay'::regclass " +
+                            "AND conname='oscar_obs_overlay_pkey' AND pg_get_constraintdef(oid)='PRIMARY KEY (observation_id)') THEN " +
+                            "ALTER TABLE oscar_obs_overlay DROP CONSTRAINT oscar_obs_overlay_pkey; " +
+                            "ALTER TABLE oscar_obs_overlay ADD CONSTRAINT oscar_obs_overlay_pkey " +
+                            "PRIMARY KEY(store_key, id_scope, observation_id); END IF; END $$");
+                }
                 statement.execute("CREATE INDEX IF NOT EXISTS oscar_obs_overlay_stream_result_idx " +
                         "ON oscar_obs_overlay(store_key, id_scope, datastream_id, result_time DESC)");
                 statement.execute("CREATE INDEX IF NOT EXISTS oscar_obs_overlay_generation_idx " +
@@ -609,23 +732,25 @@ public final class ArchiveCatalog {
                         "released_at timestamptz, released_by text, " +
                         "resolution_mode text NOT NULL)");
                 statement.execute("ALTER TABLE oscar_retention_hold ADD COLUMN IF NOT EXISTS released_by text");
-                statement.execute("ALTER TABLE oscar_retention_hold ADD COLUMN IF NOT EXISTS store_key text NOT NULL DEFAULT 'legacy'");
-                statement.execute("ALTER TABLE oscar_retention_hold ADD COLUMN IF NOT EXISTS id_scope integer NOT NULL DEFAULT -1");
-                statement.execute("ALTER TABLE oscar_retention_hold ADD COLUMN IF NOT EXISTS resolution_mode text " +
-                        "NOT NULL DEFAULT 'LEGACY_UNKNOWN'");
-                statement.execute("UPDATE oscar_retention_hold SET resolution_mode='GENERATION_EXACT' " +
-                        "WHERE subject_type='ARCHIVE_GENERATION' AND resolution_mode='LEGACY_UNKNOWN'");
-                statement.execute("ALTER TABLE oscar_retention_hold ALTER COLUMN resolution_mode DROP DEFAULT");
-                statement.execute("ALTER TABLE oscar_retention_hold DROP CONSTRAINT IF EXISTS " +
-                        "oscar_retention_hold_resolution_check");
-                statement.execute("ALTER TABLE oscar_retention_hold ADD CONSTRAINT " +
-                        "oscar_retention_hold_resolution_check CHECK " +
-                        "((subject_type='ARCHIVE_GENERATION' AND resolution_mode='GENERATION_EXACT') OR " +
-                        "(subject_type='OBSERVATION' AND resolution_mode IN " +
-                        "('HOT_EXACT','COLD_RANGE_CONSERVATIVE','LEGACY_UNKNOWN'))) ");
-                statement.execute("ALTER TABLE oscar_retention_hold ALTER COLUMN store_key DROP DEFAULT");
-                statement.execute("ALTER TABLE oscar_retention_hold ALTER COLUMN id_scope DROP DEFAULT");
-                statement.execute("DROP INDEX IF EXISTS oscar_retention_hold_active_idx");
+                if (upgradingToV5) {
+                    statement.execute("ALTER TABLE oscar_retention_hold ADD COLUMN IF NOT EXISTS store_key text NOT NULL DEFAULT 'legacy'");
+                    statement.execute("ALTER TABLE oscar_retention_hold ADD COLUMN IF NOT EXISTS id_scope integer NOT NULL DEFAULT -1");
+                    statement.execute("ALTER TABLE oscar_retention_hold ADD COLUMN IF NOT EXISTS resolution_mode text " +
+                            "NOT NULL DEFAULT 'LEGACY_UNKNOWN'");
+                    statement.execute("UPDATE oscar_retention_hold SET resolution_mode='GENERATION_EXACT' " +
+                            "WHERE subject_type='ARCHIVE_GENERATION' AND resolution_mode='LEGACY_UNKNOWN'");
+                    statement.execute("ALTER TABLE oscar_retention_hold ALTER COLUMN resolution_mode DROP DEFAULT");
+                    statement.execute("ALTER TABLE oscar_retention_hold DROP CONSTRAINT IF EXISTS " +
+                            "oscar_retention_hold_resolution_check");
+                    statement.execute("ALTER TABLE oscar_retention_hold ADD CONSTRAINT " +
+                            "oscar_retention_hold_resolution_check CHECK " +
+                            "((subject_type='ARCHIVE_GENERATION' AND resolution_mode='GENERATION_EXACT') OR " +
+                            "(subject_type='OBSERVATION' AND resolution_mode IN " +
+                            "('HOT_EXACT','COLD_RANGE_CONSERVATIVE','LEGACY_UNKNOWN'))) ");
+                    statement.execute("ALTER TABLE oscar_retention_hold ALTER COLUMN store_key DROP DEFAULT");
+                    statement.execute("ALTER TABLE oscar_retention_hold ALTER COLUMN id_scope DROP DEFAULT");
+                    statement.execute("DROP INDEX IF EXISTS oscar_retention_hold_active_idx");
+                }
                 statement.execute("CREATE INDEX IF NOT EXISTS oscar_retention_hold_active_idx ON oscar_retention_hold " +
                         "(store_key, id_scope, subject_type, subject_id) WHERE released_at IS NULL");
                 statement.execute("CREATE TABLE IF NOT EXISTS oscar_tombstone (" +
@@ -633,46 +758,48 @@ public final class ArchiveCatalog {
                         "subject_id text NOT NULL, deleted_at timestamptz NOT NULL DEFAULT now(), " +
                         "reason text NOT NULL, policy text NOT NULL, generation_id uuid " +
                         "REFERENCES oscar_archive_generation(id), PRIMARY KEY(subject_type, store_key, id_scope, subject_id))");
-                statement.execute("ALTER TABLE oscar_tombstone ADD COLUMN IF NOT EXISTS store_key text NOT NULL DEFAULT 'legacy'");
-                statement.execute("ALTER TABLE oscar_tombstone ADD COLUMN IF NOT EXISTS id_scope integer NOT NULL DEFAULT -1");
-                statement.execute("ALTER TABLE oscar_tombstone ALTER COLUMN store_key DROP DEFAULT");
-                statement.execute("ALTER TABLE oscar_tombstone ALTER COLUMN id_scope DROP DEFAULT");
-                statement.execute("DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='oscar_tombstone'::regclass " +
-                        "AND conname='oscar_tombstone_pkey' AND pg_get_constraintdef(oid)='PRIMARY KEY (subject_type, subject_id)') THEN " +
-                        "ALTER TABLE oscar_tombstone DROP CONSTRAINT oscar_tombstone_pkey; " +
-                        "ALTER TABLE oscar_tombstone ADD CONSTRAINT oscar_tombstone_pkey " +
-                        "PRIMARY KEY(subject_type, store_key, id_scope, subject_id); END IF; END $$");
                 statement.execute("CREATE TABLE IF NOT EXISTS oscar_tombstone_legacy_unowned (" +
                         "store_key text NOT NULL, id_scope integer NOT NULL, subject_type text NOT NULL, " +
                         "subject_id text NOT NULL, deleted_at timestamptz NOT NULL, reason text NOT NULL, " +
                         "policy text NOT NULL, quarantined_at timestamptz NOT NULL DEFAULT now())");
-                statement.execute("INSERT INTO oscar_tombstone_legacy_unowned(" +
-                        "store_key,id_scope,subject_type,subject_id,deleted_at,reason,policy) " +
-                        "SELECT store_key,id_scope,subject_type,subject_id,deleted_at,reason,policy " +
-                        "FROM oscar_tombstone WHERE subject_type='OBSERVATION' AND generation_id IS NULL");
-                statement.execute("DELETE FROM oscar_tombstone " +
-                        "WHERE subject_type='OBSERVATION' AND generation_id IS NULL");
-                statement.execute("ALTER TABLE oscar_tombstone DROP CONSTRAINT IF EXISTS oscar_tombstone_observation_owner_check");
-                statement.execute("ALTER TABLE oscar_tombstone ADD CONSTRAINT oscar_tombstone_observation_owner_check " +
-                        "CHECK (subject_type <> 'OBSERVATION' OR generation_id IS NOT NULL)");
                 statement.execute("ALTER TABLE oscar_tombstone ADD COLUMN IF NOT EXISTS datastream_id bigint");
                 statement.execute("ALTER TABLE oscar_tombstone ADD COLUMN IF NOT EXISTS base_summary_mask integer");
                 statement.execute("ALTER TABLE oscar_tombstone ADD COLUMN IF NOT EXISTS base_foi_id bigint");
                 statement.execute("ALTER TABLE oscar_tombstone ADD COLUMN IF NOT EXISTS base_generation_sha256 text");
-                statement.execute("UPDATE oscar_tombstone tombstone SET datastream_id=overlay_row.datastream_id " +
-                        "FROM oscar_obs_overlay overlay_row " +
-                        "WHERE tombstone.datastream_id IS NULL AND tombstone.subject_type='OBSERVATION' " +
-                        "AND tombstone.store_key=overlay_row.store_key AND tombstone.id_scope=overlay_row.id_scope " +
-                        "AND tombstone.subject_id=overlay_row.observation_id::text");
-                statement.execute("UPDATE oscar_tombstone tombstone SET " +
-                        "base_summary_mask=overlay_row.base_summary_mask, " +
-                        "base_foi_id=overlay_row.base_foi_id, " +
-                        "base_generation_sha256=overlay_row.base_generation_sha256 " +
-                        "FROM oscar_obs_overlay overlay_row " +
-                        "WHERE tombstone.base_summary_mask IS NULL AND overlay_row.base_summary_mask IS NOT NULL " +
-                        "AND tombstone.subject_type='OBSERVATION' " +
-                        "AND tombstone.store_key=overlay_row.store_key AND tombstone.id_scope=overlay_row.id_scope " +
-                        "AND tombstone.subject_id=overlay_row.observation_id::text");
+                if (upgradingToV5) {
+                    statement.execute("ALTER TABLE oscar_tombstone ADD COLUMN IF NOT EXISTS store_key text NOT NULL DEFAULT 'legacy'");
+                    statement.execute("ALTER TABLE oscar_tombstone ADD COLUMN IF NOT EXISTS id_scope integer NOT NULL DEFAULT -1");
+                    statement.execute("ALTER TABLE oscar_tombstone ALTER COLUMN store_key DROP DEFAULT");
+                    statement.execute("ALTER TABLE oscar_tombstone ALTER COLUMN id_scope DROP DEFAULT");
+                    statement.execute("DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='oscar_tombstone'::regclass " +
+                            "AND conname='oscar_tombstone_pkey' AND pg_get_constraintdef(oid)='PRIMARY KEY (subject_type, subject_id)') THEN " +
+                            "ALTER TABLE oscar_tombstone DROP CONSTRAINT oscar_tombstone_pkey; " +
+                            "ALTER TABLE oscar_tombstone ADD CONSTRAINT oscar_tombstone_pkey " +
+                            "PRIMARY KEY(subject_type, store_key, id_scope, subject_id); END IF; END $$");
+                    statement.execute("INSERT INTO oscar_tombstone_legacy_unowned(" +
+                            "store_key,id_scope,subject_type,subject_id,deleted_at,reason,policy) " +
+                            "SELECT store_key,id_scope,subject_type,subject_id,deleted_at,reason,policy " +
+                            "FROM oscar_tombstone WHERE subject_type='OBSERVATION' AND generation_id IS NULL");
+                    statement.execute("DELETE FROM oscar_tombstone " +
+                            "WHERE subject_type='OBSERVATION' AND generation_id IS NULL");
+                    statement.execute("ALTER TABLE oscar_tombstone DROP CONSTRAINT IF EXISTS oscar_tombstone_observation_owner_check");
+                    statement.execute("ALTER TABLE oscar_tombstone ADD CONSTRAINT oscar_tombstone_observation_owner_check " +
+                            "CHECK (subject_type <> 'OBSERVATION' OR generation_id IS NOT NULL)");
+                    statement.execute("UPDATE oscar_tombstone tombstone SET datastream_id=overlay_row.datastream_id " +
+                            "FROM oscar_obs_overlay overlay_row " +
+                            "WHERE tombstone.datastream_id IS NULL AND tombstone.subject_type='OBSERVATION' " +
+                            "AND tombstone.store_key=overlay_row.store_key AND tombstone.id_scope=overlay_row.id_scope " +
+                            "AND tombstone.subject_id=overlay_row.observation_id::text");
+                    statement.execute("UPDATE oscar_tombstone tombstone SET " +
+                            "base_summary_mask=overlay_row.base_summary_mask, " +
+                            "base_foi_id=overlay_row.base_foi_id, " +
+                            "base_generation_sha256=overlay_row.base_generation_sha256 " +
+                            "FROM oscar_obs_overlay overlay_row " +
+                            "WHERE tombstone.base_summary_mask IS NULL AND overlay_row.base_summary_mask IS NOT NULL " +
+                            "AND tombstone.subject_type='OBSERVATION' " +
+                            "AND tombstone.store_key=overlay_row.store_key AND tombstone.id_scope=overlay_row.id_scope " +
+                            "AND tombstone.subject_id=overlay_row.observation_id::text");
+                }
                 statement.execute("CREATE INDEX IF NOT EXISTS oscar_tombstone_generation_idx " +
                         "ON oscar_tombstone(generation_id) WHERE subject_type='OBSERVATION'");
                 statement.execute("CREATE INDEX IF NOT EXISTS oscar_tombstone_datastream_idx " +
@@ -693,35 +820,37 @@ public final class ArchiveCatalog {
                         "archive_generation_inventory_sha256 text NOT NULL, " +
                         "archive_generation_inventory_bytes bigint NOT NULL, " +
                         "manifest_path text, sha256 text, created_at timestamptz NOT NULL DEFAULT now(), verified_at timestamptz)");
-                statement.execute("ALTER TABLE oscar_backup_epoch ADD COLUMN IF NOT EXISTS " +
-                        "archive_generation_count bigint");
-                statement.execute("ALTER TABLE oscar_backup_epoch ADD COLUMN IF NOT EXISTS " +
-                        "archive_generation_inventory_sha256 text");
-                statement.execute("ALTER TABLE oscar_backup_epoch ADD COLUMN IF NOT EXISTS " +
-                        "archive_generation_inventory_bytes bigint");
-                migrateLegacyBackupGenerationInventory(connection);
-                statement.execute("ALTER TABLE oscar_backup_epoch DROP COLUMN IF EXISTS archive_generation_ids");
-                statement.execute("ALTER TABLE oscar_backup_epoch ALTER COLUMN archive_generation_count SET NOT NULL");
-                statement.execute("ALTER TABLE oscar_backup_epoch ALTER COLUMN " +
-                        "archive_generation_inventory_sha256 SET NOT NULL");
-                statement.execute("ALTER TABLE oscar_backup_epoch ALTER COLUMN " +
-                        "archive_generation_inventory_bytes SET NOT NULL");
-                statement.execute("ALTER TABLE oscar_backup_epoch DROP CONSTRAINT IF EXISTS " +
-                        "oscar_backup_epoch_archive_generation_count_check");
-                statement.execute("ALTER TABLE oscar_backup_epoch ADD CONSTRAINT " +
-                        "oscar_backup_epoch_archive_generation_count_check CHECK " +
-                        "(archive_generation_count BETWEEN 0 AND 1000000)");
-                statement.execute("ALTER TABLE oscar_backup_epoch DROP CONSTRAINT IF EXISTS " +
-                        "oscar_backup_epoch_archive_generation_inventory_sha256_check");
-                statement.execute("ALTER TABLE oscar_backup_epoch ADD CONSTRAINT " +
-                        "oscar_backup_epoch_archive_generation_inventory_sha256_check CHECK " +
-                        "(archive_generation_inventory_sha256 ~ '^[0-9a-f]{64}$')");
-                statement.execute("ALTER TABLE oscar_backup_epoch DROP CONSTRAINT IF EXISTS " +
-                        "oscar_backup_epoch_archive_generation_inventory_bytes_check");
-                statement.execute("ALTER TABLE oscar_backup_epoch ADD CONSTRAINT " +
-                        "oscar_backup_epoch_archive_generation_inventory_bytes_check CHECK " +
-                        "(archive_generation_inventory_bytes BETWEEN 0 AND 37000000 " +
-                        "AND archive_generation_inventory_bytes = archive_generation_count * 37)");
+                if (upgradingToV5) {
+                    statement.execute("ALTER TABLE oscar_backup_epoch ADD COLUMN IF NOT EXISTS " +
+                            "archive_generation_count bigint");
+                    statement.execute("ALTER TABLE oscar_backup_epoch ADD COLUMN IF NOT EXISTS " +
+                            "archive_generation_inventory_sha256 text");
+                    statement.execute("ALTER TABLE oscar_backup_epoch ADD COLUMN IF NOT EXISTS " +
+                            "archive_generation_inventory_bytes bigint");
+                    migrateLegacyBackupGenerationInventory(connection);
+                    statement.execute("ALTER TABLE oscar_backup_epoch DROP COLUMN IF EXISTS archive_generation_ids");
+                    statement.execute("ALTER TABLE oscar_backup_epoch ALTER COLUMN archive_generation_count SET NOT NULL");
+                    statement.execute("ALTER TABLE oscar_backup_epoch ALTER COLUMN " +
+                            "archive_generation_inventory_sha256 SET NOT NULL");
+                    statement.execute("ALTER TABLE oscar_backup_epoch ALTER COLUMN " +
+                            "archive_generation_inventory_bytes SET NOT NULL");
+                    statement.execute("ALTER TABLE oscar_backup_epoch DROP CONSTRAINT IF EXISTS " +
+                            "oscar_backup_epoch_archive_generation_count_check");
+                    statement.execute("ALTER TABLE oscar_backup_epoch ADD CONSTRAINT " +
+                            "oscar_backup_epoch_archive_generation_count_check CHECK " +
+                            "(archive_generation_count BETWEEN 0 AND 1000000)");
+                    statement.execute("ALTER TABLE oscar_backup_epoch DROP CONSTRAINT IF EXISTS " +
+                            "oscar_backup_epoch_archive_generation_inventory_sha256_check");
+                    statement.execute("ALTER TABLE oscar_backup_epoch ADD CONSTRAINT " +
+                            "oscar_backup_epoch_archive_generation_inventory_sha256_check CHECK " +
+                            "(archive_generation_inventory_sha256 ~ '^[0-9a-f]{64}$')");
+                    statement.execute("ALTER TABLE oscar_backup_epoch DROP CONSTRAINT IF EXISTS " +
+                            "oscar_backup_epoch_archive_generation_inventory_bytes_check");
+                    statement.execute("ALTER TABLE oscar_backup_epoch ADD CONSTRAINT " +
+                            "oscar_backup_epoch_archive_generation_inventory_bytes_check CHECK " +
+                            "(archive_generation_inventory_bytes BETWEEN 0 AND 37000000 " +
+                            "AND archive_generation_inventory_bytes = archive_generation_count * 37)");
+                }
                 statement.execute("CREATE TABLE IF NOT EXISTS oscar_archive_verification (" +
                         "generation_id uuid NOT NULL REFERENCES oscar_archive_generation(id) ON DELETE CASCADE, " +
                         "verification_type text NOT NULL, status text NOT NULL, expected_rows bigint, actual_rows bigint, " +
@@ -733,10 +862,12 @@ public final class ArchiveCatalog {
                         "estimated_rows bigint NOT NULL, estimated_bytes bigint NOT NULL, hold_count bigint NOT NULL, " +
                         "confirmation_hash text NOT NULL, requested_by text NOT NULL, confirmed_by text, " +
                         "created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL, confirmed_at timestamptz)");
-                statement.execute("ALTER TABLE oscar_deletion_plan ADD COLUMN IF NOT EXISTS store_key text NOT NULL DEFAULT 'legacy'");
-                statement.execute("ALTER TABLE oscar_deletion_plan ADD COLUMN IF NOT EXISTS id_scope integer NOT NULL DEFAULT -1");
-                statement.execute("ALTER TABLE oscar_deletion_plan ALTER COLUMN store_key DROP DEFAULT");
-                statement.execute("ALTER TABLE oscar_deletion_plan ALTER COLUMN id_scope DROP DEFAULT");
+                if (upgradingToV5) {
+                    statement.execute("ALTER TABLE oscar_deletion_plan ADD COLUMN IF NOT EXISTS store_key text NOT NULL DEFAULT 'legacy'");
+                    statement.execute("ALTER TABLE oscar_deletion_plan ADD COLUMN IF NOT EXISTS id_scope integer NOT NULL DEFAULT -1");
+                    statement.execute("ALTER TABLE oscar_deletion_plan ALTER COLUMN store_key DROP DEFAULT");
+                    statement.execute("ALTER TABLE oscar_deletion_plan ALTER COLUMN id_scope DROP DEFAULT");
+                }
                 statement.execute("CREATE INDEX IF NOT EXISTS oscar_deletion_plan_scope_idx ON oscar_deletion_plan " +
                         "(store_key, id_scope, state, created_at)");
                 statement.execute("CREATE TABLE IF NOT EXISTS oscar_deletion_plan_item (" +
@@ -749,53 +880,62 @@ public final class ArchiveCatalog {
                         "store_key text NOT NULL, id_scope integer NOT NULL, subject_type text NOT NULL, " +
                         "subject_id text NOT NULL, object_path text, outcome text NOT NULL, " +
                         "detail text, recorded_at timestamptz NOT NULL DEFAULT now())");
-                statement.execute("ALTER TABLE oscar_deletion_ledger ADD COLUMN IF NOT EXISTS store_key text NOT NULL DEFAULT 'legacy'");
-                statement.execute("ALTER TABLE oscar_deletion_ledger ADD COLUMN IF NOT EXISTS id_scope integer NOT NULL DEFAULT -1");
-                statement.execute("ALTER TABLE oscar_deletion_ledger ALTER COLUMN store_key DROP DEFAULT");
-                statement.execute("ALTER TABLE oscar_deletion_ledger ALTER COLUMN id_scope DROP DEFAULT");
+                if (upgradingToV5) {
+                    statement.execute("ALTER TABLE oscar_deletion_ledger ADD COLUMN IF NOT EXISTS store_key text NOT NULL DEFAULT 'legacy'");
+                    statement.execute("ALTER TABLE oscar_deletion_ledger ADD COLUMN IF NOT EXISTS id_scope integer NOT NULL DEFAULT -1");
+                    statement.execute("ALTER TABLE oscar_deletion_ledger ALTER COLUMN store_key DROP DEFAULT");
+                    statement.execute("ALTER TABLE oscar_deletion_ledger ALTER COLUMN id_scope DROP DEFAULT");
+                }
                 statement.execute("CREATE INDEX IF NOT EXISTS oscar_deletion_ledger_scope_idx ON oscar_deletion_ledger " +
                         "(store_key, id_scope, recorded_at)");
 
                 // Pre-v4 catalogs supported only one observation store. The
                 // first tiered store opened after upgrade adopts that legacy
                 // namespace; subsequent stores start clean and isolated.
-                String namespace = "store_key='" + storeKey + "', id_scope=" + idScope;
-                statement.execute("UPDATE oscar_archive_job SET " + namespace +
-                        " WHERE store_key='legacy' AND id_scope=-1");
-                statement.execute("UPDATE oscar_archive_generation generation SET " + namespace +
-                        " FROM oscar_archive_job job WHERE generation.job_id=job.id " +
-                        "AND generation.store_key='legacy' AND generation.id_scope=-1 " +
-                        "AND job.store_key='" + storeKey + "' AND job.id_scope=" + idScope);
-                statement.execute("UPDATE oscar_obs_overlay overlay_row SET " + namespace +
-                        " FROM oscar_archive_generation generation WHERE overlay_row.generation_id=generation.id " +
-                        "AND overlay_row.store_key='legacy' AND overlay_row.id_scope=-1 " +
-                        "AND generation.store_key='" + storeKey + "' AND generation.id_scope=" + idScope);
-                statement.execute("UPDATE oscar_tombstone tombstone SET " + namespace +
-                        " FROM oscar_archive_generation generation WHERE tombstone.generation_id=generation.id " +
-                        "AND tombstone.store_key='legacy' AND tombstone.id_scope=-1 " +
-                        "AND generation.store_key='" + storeKey + "' AND generation.id_scope=" + idScope);
-                statement.execute("UPDATE oscar_event_locator locator SET " + namespace +
-                        " FROM oscar_archive_generation generation WHERE locator.generation_id=generation.id " +
-                        "AND locator.store_key='legacy' AND locator.id_scope=-1 " +
-                        "AND generation.store_key='" + storeKey + "' AND generation.id_scope=" + idScope);
-                statement.execute("UPDATE oscar_retention_hold SET " + namespace +
-                        " WHERE store_key='legacy' AND id_scope=-1");
-                statement.execute("UPDATE oscar_deletion_plan SET " + namespace +
-                        " WHERE store_key='legacy' AND id_scope=-1");
-                statement.execute("UPDATE oscar_deletion_ledger ledger SET " + namespace +
-                        " FROM oscar_deletion_plan plan WHERE ledger.plan_id=plan.id " +
-                        "AND ledger.store_key='legacy' AND ledger.id_scope=-1 " +
-                        "AND plan.store_key='" + storeKey + "' AND plan.id_scope=" + idScope);
+                if (upgradingToV5) {
+                    String namespace = "store_key='" + storeKey + "', id_scope=" + idScope;
+                    statement.execute("UPDATE oscar_archive_job SET " + namespace +
+                            " WHERE store_key='legacy' AND id_scope=-1");
+                    statement.execute("UPDATE oscar_archive_generation generation SET " + namespace +
+                            " FROM oscar_archive_job job WHERE generation.job_id=job.id " +
+                            "AND generation.store_key='legacy' AND generation.id_scope=-1 " +
+                            "AND job.store_key='" + storeKey + "' AND job.id_scope=" + idScope);
+                    statement.execute("UPDATE oscar_obs_overlay overlay_row SET " + namespace +
+                            " FROM oscar_archive_generation generation WHERE overlay_row.generation_id=generation.id " +
+                            "AND overlay_row.store_key='legacy' AND overlay_row.id_scope=-1 " +
+                            "AND generation.store_key='" + storeKey + "' AND generation.id_scope=" + idScope);
+                    statement.execute("UPDATE oscar_tombstone tombstone SET " + namespace +
+                            " FROM oscar_archive_generation generation WHERE tombstone.generation_id=generation.id " +
+                            "AND tombstone.store_key='legacy' AND tombstone.id_scope=-1 " +
+                            "AND generation.store_key='" + storeKey + "' AND generation.id_scope=" + idScope);
+                    statement.execute("UPDATE oscar_event_locator locator SET " + namespace +
+                            " FROM oscar_archive_generation generation WHERE locator.generation_id=generation.id " +
+                            "AND locator.store_key='legacy' AND locator.id_scope=-1 " +
+                            "AND generation.store_key='" + storeKey + "' AND generation.id_scope=" + idScope);
+                    statement.execute("UPDATE oscar_retention_hold SET " + namespace +
+                            " WHERE store_key='legacy' AND id_scope=-1");
+                    statement.execute("UPDATE oscar_deletion_plan SET " + namespace +
+                            " WHERE store_key='legacy' AND id_scope=-1");
+                    statement.execute("UPDATE oscar_deletion_ledger ledger SET " + namespace +
+                            " FROM oscar_deletion_plan plan WHERE ledger.plan_id=plan.id " +
+                            "AND ledger.store_key='legacy' AND ledger.id_scope=-1 " +
+                            "AND plan.store_key='" + storeKey + "' AND plan.id_scope=" + idScope);
+                }
 
                 ensureAutovacuumReloptions(statement);
 
-                try (PreparedStatement insert = connection.prepareStatement(
-                        "INSERT INTO oscar_storage_schema_version(version, checksum) VALUES (?, ?) ON CONFLICT (version) DO NOTHING")) {
-                    insert.setInt(1, SCHEMA_VERSION);
-                    insert.setString(2, SCHEMA_CHECKSUM);
-                    insert.executeUpdate();
+                if (upgradingToV5) {
+                    try (PreparedStatement insert = connection.prepareStatement(
+                            "INSERT INTO oscar_storage_schema_version(version, checksum) VALUES (?, ?) ON CONFLICT (version) DO NOTHING")) {
+                        insert.setInt(1, SCHEMA_VERSION);
+                        insert.setString(2, SCHEMA_CHECKSUM);
+                        insert.executeUpdate();
+                    }
                 }
                 connection.commit();
+                NAMESPACE_CONSERVATIVE_MAX_WINDOW_END.remove(namespaceKey);
+                invalidateGenerationCaches();
+                invalidateMutationBreakdownCache();
             } catch (Exception e) {
                 connection.rollback();
                 throw e;
@@ -813,6 +953,19 @@ public final class ArchiveCatalog {
             }
         } catch (Exception e) {
             throw new IllegalStateException("Cannot migrate OSCAR archive catalog", e);
+        }
+    }
+
+    private static boolean isColumnNotNull(Connection connection, String tableName,
+                                           String columnName) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT attnotnull FROM pg_attribute " +
+                        "WHERE attrelid = to_regclass(?) AND attname = ? AND NOT attisdropped")) {
+            statement.setString(1, tableName);
+            statement.setString(2, columnName);
+            try (ResultSet rs = statement.executeQuery()) {
+                return rs.next() && rs.getBoolean(1);
+            }
         }
     }
 
@@ -955,9 +1108,7 @@ public final class ArchiveCatalog {
     }
 
     private int staleExportingTimeoutMinutes() {
-        return resourceConfig.isParquetPrimary()
-                ? Math.max(20, resourceConfig.maximumCycleMinutes * 2)
-                : 120;
+        return Math.max(20, resourceConfig.maximumCycleMinutes * 2);
     }
 
     /**
@@ -1111,120 +1262,105 @@ public final class ArchiveCatalog {
                          String manifestSha256, long manifestBytes, Path schemaPath, long schemaBytes,
                          String schemaSha256, List<SchemaSnapshot> schemas,
                          String observationTable, String dataStreamTable, List<String> outputNames) {
-        try (Connection connection = connections.open()) {
-            boolean oldAutoCommit = connection.getAutoCommit();
-            connection.setAutoCommit(false);
-            try {
-                String observations = safeIdentifier(observationTable);
-                String dataStreams = safeIdentifier(dataStreamTable);
-                ResultTimeBounds resultTimeBounds = stageExportedRows(connection, parquetPath, generation);
-                Instant maxResultTime = resultTimeBounds.maxResultTime();
-                Instant minResultTime = resultTimeBounds.minResultTime();
-                // Staging does not touch mutable PostgreSQL rows.  Acquire the
-                // exclusive store lock only for the activation transaction's
-                // critical section so ordinary ingestion is not blocked by
-                // Parquet decoding.  Exact row predicates below still reject
-                // every mutation that committed before this lock was granted.
-                lockForActivation(connection);
-                int marked;
-                if (resourceConfig.isParquetPrimary()) {
-                    marked = markParquetPrimaryStageOwners(connection, observations, generation);
-                } else {
-                    String markSql = "UPDATE " + observations + " o SET archivegenerationid=? " +
-                            "FROM oscar_archive_activation_row exported, " + dataStreams + " d " +
-                            "WHERE o.id=exported.observation_id AND d.id=o.datastreamid " +
-                            "AND o.archivegenerationid IS NULL " +
-                            "AND o.datastreamid=exported.datastream_id " +
-                            "AND o.foiid IS NOT DISTINCT FROM exported.foi_id " +
-                            "AND o.phenomenontime IS NOT DISTINCT FROM exported.phenomenon_time " +
-                            "AND o.resulttime IS NOT DISTINCT FROM exported.result_time " +
-                            "AND o.result IS NOT DISTINCT FROM exported.result_json " +
-                            "AND o.phenomenontime>=? AND o.phenomenontime<? " +
-                            "AND d.data->>'outputName'=ANY (?)";
-                    try (PreparedStatement mark = connection.prepareStatement(markSql)) {
-                        mark.setObject(1, generation.id());
-                        UtcJdbcTime.setInstant(mark, 2, generation.start());
-                        UtcJdbcTime.setInstant(mark, 3, generation.end());
-                        mark.setArray(4, connection.createArrayOf("text", outputNames.toArray()));
-                        marked = mark.executeUpdate();
+        try {
+            // Stream Parquet summaries and SHA-256 row digests before borrowing
+            // a PostgreSQL connection so activation never holds an idle
+            // transaction or writes PostgreSQL temp tables during DuckDB I/O.
+            StagedExportSummary staged = stageExportedRows(parquetPath, generation, true);
+            Instant maxResultTime = staged.maxResultTime();
+            Instant minResultTime = staged.minResultTime();
+            try (Connection connection = connections.open()) {
+                boolean oldAutoCommit = connection.getAutoCommit();
+                connection.setAutoCommit(false);
+                try {
+                    String observations = safeIdentifier(observationTable);
+                    safeIdentifier(dataStreamTable);
+                    // Acquire the exclusive store lock only for the activation
+                    // transaction's critical section so ordinary ingestion is
+                    // not blocked by Parquet decoding.  Exact SHA-256 row
+                    // predicates below still reject every mutation that
+                    // committed before this lock was granted.
+                    lockForActivation(connection);
+                    int marked = markParquetPrimaryStageOwners(
+                            connection, observations, generation, staged.activationRows());
+                    if (marked != generation.rowCount())
+                        throw new IllegalStateException("Archive snapshot changed before activation: expected " +
+                                generation.rowCount() + " exact rows but marked " + marked);
+                    try (PreparedStatement statement = connection.prepareStatement(
+                            "INSERT INTO oscar_archive_generation(id, job_id, store_key, id_scope, profile, window_start, window_end, state, " +
+                                    "object_path, manifest_path, sha256, row_count, min_id, max_id, max_result_time, min_result_time, summary_backfill_flags) " +
+                                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?, ?, ?, " + BACKFILL_FLAGS_ALL + ")")) {
+                        statement.setObject(1, generation.id());
+                        statement.setObject(2, jobId);
+                        statement.setString(3, storeKey);
+                        statement.setInt(4, idScope);
+                        statement.setString(5, generation.profile());
+                        UtcJdbcTime.setInstant(statement, 6, generation.start());
+                        UtcJdbcTime.setInstant(statement, 7, generation.end());
+                        statement.setString(8, generation.objectPath().toString());
+                        statement.setString(9, manifestPath.toString());
+                        statement.setString(10, generation.sha256());
+                        statement.setLong(11, generation.rowCount());
+                        statement.setLong(12, generation.minimumId());
+                        statement.setLong(13, generation.maximumId());
+                        if (maxResultTime == null)
+                            statement.setNull(14, Types.TIMESTAMP_WITH_TIMEZONE);
+                        else
+                            UtcJdbcTime.setInstant(statement, 14, maxResultTime);
+                        if (minResultTime == null)
+                            statement.setNull(15, Types.TIMESTAMP_WITH_TIMEZONE);
+                        else
+                            UtcJdbcTime.setInstant(statement, 15, minResultTime);
+                        statement.executeUpdate();
                     }
+                    try (PreparedStatement statement = connection.prepareStatement(
+                            "INSERT INTO oscar_archive_object(generation_id, relative_path, kind, sha256, bytes) VALUES (?, ?, ?, ?, ?)")) {
+                        statement.setObject(1, generation.id());
+                        statement.setString(2, generation.objectPath().toString());
+                        statement.setString(3, "OBSERVATIONS_PARQUET");
+                        statement.setString(4, generation.sha256());
+                        statement.setLong(5, bytes);
+                        statement.executeUpdate();
+                        statement.setObject(1, generation.id());
+                        statement.setString(2, manifestPath.toString());
+                        statement.setString(3, "GENERATION_MANIFEST");
+                        statement.setString(4, manifestSha256);
+                        statement.setLong(5, manifestBytes);
+                        statement.executeUpdate();
+                        statement.setObject(1, generation.id());
+                        statement.setString(2, schemaPath.toString());
+                        statement.setString(3, "DATASTREAM_SCHEMAS");
+                        statement.setString(4, schemaSha256);
+                        statement.setLong(5, schemaBytes);
+                        statement.executeUpdate();
+                    }
+                    try (PreparedStatement statement = connection.prepareStatement(
+                            "INSERT INTO oscar_archive_id_block(generation_id, min_id, max_id) VALUES (?, ?, ?)")) {
+                        statement.setObject(1, generation.id());
+                        statement.setLong(2, generation.minimumId());
+                        statement.setLong(3, generation.maximumId());
+                        statement.executeUpdate();
+                    }
+                    insertGenerationSchemasWithSummariesAndLatest(
+                            connection, generation, schemas, staged);
+                    try (PreparedStatement statement = connection.prepareStatement(
+                            "UPDATE oscar_archive_job SET state='ACTIVE', updated_at=now() " +
+                                    "WHERE id=? AND store_key=? AND id_scope=?")) {
+                        statement.setObject(1, jobId);
+                        statement.setString(2, storeKey);
+                        statement.setInt(3, idScope);
+                        statement.executeUpdate();
+                    }
+                    advanceConservativeMaxActivatedWindowEnd(generation.end());
+                    connection.commit();
+                    invalidateGenerationCaches();
+                    invalidateMutationBreakdownCache();
+                } catch (Exception e) {
+                    connection.rollback();
+                    throw e;
+                } finally {
+                    connection.setAutoCommit(oldAutoCommit);
                 }
-                if (marked != generation.rowCount())
-                    throw new IllegalStateException("Archive snapshot changed before activation: expected " +
-                            generation.rowCount() + " exact rows but marked " + marked);
-                try (PreparedStatement statement = connection.prepareStatement(
-                        "INSERT INTO oscar_archive_generation(id, job_id, store_key, id_scope, profile, window_start, window_end, state, " +
-                                "object_path, manifest_path, sha256, row_count, min_id, max_id, max_result_time, min_result_time, summary_backfill_flags) " +
-                                "VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?, ?, ?, " + BACKFILL_FLAGS_ALL + ")")) {
-                    statement.setObject(1, generation.id());
-                    statement.setObject(2, jobId);
-                    statement.setString(3, storeKey);
-                    statement.setInt(4, idScope);
-                    statement.setString(5, generation.profile());
-                    UtcJdbcTime.setInstant(statement, 6, generation.start());
-                    UtcJdbcTime.setInstant(statement, 7, generation.end());
-                    statement.setString(8, generation.objectPath().toString());
-                    statement.setString(9, manifestPath.toString());
-                    statement.setString(10, generation.sha256());
-                    statement.setLong(11, generation.rowCount());
-                    statement.setLong(12, generation.minimumId());
-                    statement.setLong(13, generation.maximumId());
-                    if (maxResultTime == null)
-                        statement.setNull(14, Types.TIMESTAMP_WITH_TIMEZONE);
-                    else
-                        UtcJdbcTime.setInstant(statement, 14, maxResultTime);
-                    if (minResultTime == null)
-                        statement.setNull(15, Types.TIMESTAMP_WITH_TIMEZONE);
-                    else
-                        UtcJdbcTime.setInstant(statement, 15, minResultTime);
-                    statement.executeUpdate();
-                }
-                try (PreparedStatement statement = connection.prepareStatement(
-                        "INSERT INTO oscar_archive_object(generation_id, relative_path, kind, sha256, bytes) VALUES (?, ?, ?, ?, ?)")) {
-                    statement.setObject(1, generation.id());
-                    statement.setString(2, generation.objectPath().toString());
-                    statement.setString(3, "OBSERVATIONS_PARQUET");
-                    statement.setString(4, generation.sha256());
-                    statement.setLong(5, bytes);
-                    statement.executeUpdate();
-                    statement.setObject(1, generation.id());
-                    statement.setString(2, manifestPath.toString());
-                    statement.setString(3, "GENERATION_MANIFEST");
-                    statement.setString(4, manifestSha256);
-                    statement.setLong(5, manifestBytes);
-                    statement.executeUpdate();
-                    statement.setObject(1, generation.id());
-                    statement.setString(2, schemaPath.toString());
-                    statement.setString(3, "DATASTREAM_SCHEMAS");
-                    statement.setString(4, schemaSha256);
-                    statement.setLong(5, schemaBytes);
-                    statement.executeUpdate();
-                }
-                try (PreparedStatement statement = connection.prepareStatement(
-                        "INSERT INTO oscar_archive_id_block(generation_id, min_id, max_id) VALUES (?, ?, ?)")) {
-                    statement.setObject(1, generation.id());
-                    statement.setLong(2, generation.minimumId());
-                    statement.setLong(3, generation.maximumId());
-                    statement.executeUpdate();
-                }
-                insertGenerationSchemasWithSummariesAndLatest(
-                        connection, generation, schemas, resultTimeBounds.ocrByStream());
-                try (PreparedStatement statement = connection.prepareStatement(
-                        "UPDATE oscar_archive_job SET state='ACTIVE', updated_at=now() " +
-                                "WHERE id=? AND store_key=? AND id_scope=?")) {
-                    statement.setObject(1, jobId);
-                    statement.setString(2, storeKey);
-                    statement.setInt(3, idScope);
-                    statement.executeUpdate();
-                }
-                connection.commit();
-            } catch (Exception e) {
-                connection.rollback();
-                throw e;
-            } finally {
-                connection.setAutoCommit(oldAutoCommit);
-            }
-            if (resourceConfig.isParquetPrimary()) {
                 try (Statement analyze = connection.createStatement()) {
                     analyze.execute("ANALYZE oscar_obs_stage_owner");
                 }
@@ -1234,41 +1370,234 @@ public final class ArchiveCatalog {
         }
     }
 
+    private static final int ACTIVATION_BATCH_SIZE = 5_000;
+
+    @FunctionalInterface
+    private interface ActivationBatchExecutor {
+        int execute(java.sql.Array obsIds, java.sql.Array dsIds, java.sql.Array foiIds,
+                    java.sql.Array phenTimes, java.sql.Array resTimes, java.sql.Array sha256s)
+                throws SQLException;
+    }
+
     /**
-     * Marks staged rows in each attached child partition directly rather than
-     * scanning the parent inheritance tree or joining {@code oscar_obs_stage_owner}
-     * against itself during {@code INSERT}. The primary-key {@code ON CONFLICT DO NOTHING}
-     * clause enforces exact single-owner assignment in O(n log n) via B-tree index
-     * lookup without triggering a quadratic sequential scan when {@code relpages=0}.
+     * Streams bounded {@code UNNEST} batches from {@link ActivationRowBuffer}
+     * with guaranteed JDBC {@link java.sql.Array} cleanup so both
+     * {@code PARQUET_PRIMARY} and legacy {@code HOT_RETENTION} activate
+     * generations with zero PostgreSQL temporary tables or temp-disk spills.
+     */
+    private static int executeActivationBatches(Connection connection, ActivationRowBuffer rows,
+                                                ActivationBatchExecutor executor) throws SQLException {
+        if (rows == null || rows.size() == 0)
+            return 0;
+        int total = 0;
+        for (int offset = 0; offset < rows.size(); offset += ACTIVATION_BATCH_SIZE) {
+            int len = Math.min(ACTIVATION_BATCH_SIZE, rows.size() - offset);
+            Long[] obsBatch = new Long[len];
+            Long[] dsBatch = new Long[len];
+            Long[] foiBatch = new Long[len];
+            String[] phenBatch = new String[len];
+            String[] resBatch = new String[len];
+            String[] shaBatch = new String[len];
+            rows.fillBatch(offset, len, obsBatch, dsBatch, foiBatch, phenBatch, resBatch, shaBatch);
+            java.sql.Array obsArr = null;
+            java.sql.Array dsArr = null;
+            java.sql.Array foiArr = null;
+            java.sql.Array phenArr = null;
+            java.sql.Array resArr = null;
+            java.sql.Array shaArr = null;
+            try {
+                obsArr = connection.createArrayOf("bigint", obsBatch);
+                dsArr = connection.createArrayOf("bigint", dsBatch);
+                foiArr = connection.createArrayOf("bigint", foiBatch);
+                phenArr = connection.createArrayOf("text", phenBatch);
+                resArr = connection.createArrayOf("text", resBatch);
+                shaArr = connection.createArrayOf("text", shaBatch);
+                total = Math.addExact(total, executor.execute(obsArr, dsArr, foiArr, phenArr, resArr, shaArr));
+            } finally {
+                freeQuietly(obsArr);
+                freeQuietly(dsArr);
+                freeQuietly(foiArr);
+                freeQuietly(phenArr);
+                freeQuietly(resArr);
+                freeQuietly(shaArr);
+            }
+        }
+        return total;
+    }
+
+    /**
+     * Marks staged rows in each attached child partition directly via bounded
+     * {@code UNNEST} batches with cryptographic SHA-256 payload verification,
+     * preserving exact {@code READ COMMITTED} optimistic concurrency protection
+     * against concurrent row mutations with zero PostgreSQL temporary tables.
      */
     private int markParquetPrimaryStageOwners(Connection connection, String observations,
-                                              ArchiveGeneration generation) throws SQLException {
-        List<String> attachedChildren = attachedStageChildTables(connection, observations, idScope);
+                                              ArchiveGeneration generation,
+                                              ActivationRowBuffer rows) throws SQLException {
+        if (rows == null || rows.size() == 0)
+            return 0;
+        List<String> attachedChildren = attachedStageChildTablesOverlapping(
+                connection, observations, idScope, generation.start(), generation.end());
         int marked = 0;
         for (String child : attachedChildren) {
+            if (marked >= generation.rowCount())
+                break;
             String ownSql = "INSERT INTO oscar_obs_stage_owner(" +
                     "store_key,id_scope,child_table,observation_id,generation_id) " +
                     "SELECT ?,?,?,o.id,? FROM ONLY " + child + " o " +
-                    "JOIN oscar_archive_activation_row exported ON o.id=exported.observation_id " +
+                    "JOIN UNNEST(?::bigint[], ?::bigint[], ?::bigint[], ?::text[], ?::text[], ?::text[]) " +
+                    "AS exported(observation_id, datastream_id, foi_id, phenomenon_time, result_time, result_sha256) " +
+                    "ON o.id=exported.observation_id " +
                     "WHERE o.datastreamid=exported.datastream_id " +
                     "AND o.foiid IS NOT DISTINCT FROM exported.foi_id " +
-                    "AND o.phenomenontime IS NOT DISTINCT FROM exported.phenomenon_time " +
-                    "AND o.resulttime IS NOT DISTINCT FROM exported.result_time " +
-                    "AND o.result IS NOT DISTINCT FROM exported.result_json " +
+                    "AND o.phenomenontime IS NOT DISTINCT FROM exported.phenomenon_time::timestamp " +
+                    "AND o.resulttime IS NOT DISTINCT FROM exported.result_time::timestamp " +
+                    "AND (CASE WHEN o.result IS NULL THEN NULL ELSE encode(sha256(convert_to(o.result::text, 'UTF8')), 'hex') END) " +
+                    "IS NOT DISTINCT FROM exported.result_sha256 " +
                     "AND o.phenomenontime>=? AND o.phenomenontime<? " +
                     "ON CONFLICT(store_key,id_scope,observation_id) DO NOTHING";
             try (PreparedStatement own = connection.prepareStatement(ownSql)) {
-                own.setString(1, observations);
-                own.setInt(2, idScope);
-                own.setString(3, child);
-                own.setObject(4, generation.id());
-                UtcJdbcTime.setInstant(own, 5, generation.start());
-                UtcJdbcTime.setInstant(own, 6, generation.end());
-                marked = Math.addExact(marked, own.executeUpdate());
+                marked = Math.addExact(marked, executeActivationBatches(
+                        connection, rows, (obsArr, dsArr, foiArr, phenArr, resArr, shaArr) -> {
+                            own.setString(1, observations);
+                            own.setInt(2, idScope);
+                            own.setString(3, child);
+                            own.setObject(4, generation.id());
+                            own.setArray(5, obsArr);
+                            own.setArray(6, dsArr);
+                            own.setArray(7, foiArr);
+                            own.setArray(8, phenArr);
+                            own.setArray(9, resArr);
+                            own.setArray(10, shaArr);
+                            UtcJdbcTime.setInstant(own, 11, generation.start());
+                            UtcJdbcTime.setInstant(own, 12, generation.end());
+                            return own.executeUpdate();
+                        }));
             }
         }
         return marked;
     }
+
+    private static void freeQuietly(java.sql.Array array) {
+        if (array != null) {
+            try {
+                array.free();
+            } catch (SQLException ignored) {
+            }
+        }
+    }
+
+    /**
+     * Compact flat-array buffer holding exported row identities and UTF-8 SHA-256
+     * result digests for zero-temp-table {@code PARQUET_PRIMARY} activation.
+     */
+    private static final class ActivationRowBuffer {
+        private static final HexFormat HEX = HexFormat.of();
+        private long[] obsIds;
+        private long[] dsIds;
+        private long[] foiIds;
+        private boolean[] hasFoi;
+        private long[] phenSec;
+        private int[] phenNano;
+        private boolean[] hasPhen;
+        private long[] resSec;
+        private int[] resNano;
+        private boolean[] hasRes;
+        private byte[] sha256Flat;
+        private boolean[] hasResult;
+        private int size;
+
+        ActivationRowBuffer(int initialCapacity) {
+            int cap = Math.max(16, initialCapacity);
+            this.obsIds = new long[cap];
+            this.dsIds = new long[cap];
+            this.foiIds = new long[cap];
+            this.hasFoi = new boolean[cap];
+            this.phenSec = new long[cap];
+            this.phenNano = new int[cap];
+            this.hasPhen = new boolean[cap];
+            this.resSec = new long[cap];
+            this.resNano = new int[cap];
+            this.hasRes = new boolean[cap];
+            this.sha256Flat = new byte[cap * 32];
+            this.hasResult = new boolean[cap];
+        }
+
+        void add(long obsId, long dsId, Long foiId, Instant phen, Instant res,
+                 String resultJson, MessageDigest sha256) {
+            if (size == obsIds.length) {
+                int next = obsIds.length + (obsIds.length >>> 1) + 16;
+                obsIds = Arrays.copyOf(obsIds, next);
+                dsIds = Arrays.copyOf(dsIds, next);
+                foiIds = Arrays.copyOf(foiIds, next);
+                hasFoi = Arrays.copyOf(hasFoi, next);
+                phenSec = Arrays.copyOf(phenSec, next);
+                phenNano = Arrays.copyOf(phenNano, next);
+                hasPhen = Arrays.copyOf(hasPhen, next);
+                resSec = Arrays.copyOf(resSec, next);
+                resNano = Arrays.copyOf(resNano, next);
+                hasRes = Arrays.copyOf(hasRes, next);
+                sha256Flat = Arrays.copyOf(sha256Flat, next * 32);
+                hasResult = Arrays.copyOf(hasResult, next);
+            }
+            int idx = size++;
+            obsIds[idx] = obsId;
+            dsIds[idx] = dsId;
+            if (foiId != null) {
+                hasFoi[idx] = true;
+                foiIds[idx] = foiId;
+            }
+            if (phen != null) {
+                hasPhen[idx] = true;
+                phenSec[idx] = phen.getEpochSecond();
+                phenNano[idx] = phen.getNano();
+            }
+            if (res != null) {
+                hasRes[idx] = true;
+                resSec[idx] = res.getEpochSecond();
+                resNano[idx] = res.getNano();
+            }
+            if (resultJson != null) {
+                hasResult[idx] = true;
+                sha256.reset();
+                byte[] digest = sha256.digest(resultJson.getBytes(StandardCharsets.UTF_8));
+                System.arraycopy(digest, 0, sha256Flat, idx * 32, 32);
+            }
+        }
+
+        int size() {
+            return size;
+        }
+
+        void fillBatch(int offset, int len,
+                       Long[] obsOut, Long[] dsOut, Long[] foiOut,
+                       String[] phenOut, String[] resOut, String[] shaOut) {
+            for (int i = 0; i < len; i++) {
+                int idx = offset + i;
+                obsOut[i] = obsIds[idx];
+                dsOut[i] = dsIds[idx];
+                foiOut[i] = hasFoi[idx] ? foiIds[idx] : null;
+                phenOut[i] = hasPhen[idx]
+                        ? DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(
+                                LocalDateTime.ofInstant(
+                                        Instant.ofEpochSecond(phenSec[idx], phenNano[idx]),
+                                        ZoneOffset.UTC))
+                        : null;
+                resOut[i] = hasRes[idx]
+                        ? DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(
+                                LocalDateTime.ofInstant(
+                                        Instant.ofEpochSecond(resSec[idx], resNano[idx]),
+                                        ZoneOffset.UTC))
+                        : null;
+                shaOut[i] = hasResult[idx]
+                        ? HEX.formatHex(sha256Flat, idx * 32, (idx + 1) * 32)
+                        : null;
+            }
+        }
+    }
+
+    /** Attached staging child relation paired with its half-open UTC phenomenon window. */
+    public record AttachedStagePartition(String childTable, Instant windowStart, Instant windowEnd) {}
 
     /**
      * Lists attached immutable staging partitions so stage-only queries can scan
@@ -1277,18 +1606,62 @@ public final class ArchiveCatalog {
      */
     public static List<String> attachedStageChildTables(Connection connection, String observations,
                                                         int idScope) throws SQLException {
+        return attachedStageChildTablesOverlapping(connection, observations, idScope, null, null);
+    }
+
+    /**
+     * Lists attached immutable staging partitions whose {@code [window_start, window_end)}
+     * interval overlaps {@code [windowStart, windowEnd)}. Null bounds leave the
+     * corresponding side unbounded; an empty interval ({@code windowStart >= windowEnd})
+     * returns an empty list without querying PostgreSQL.
+     */
+    public static List<String> attachedStageChildTablesOverlapping(Connection connection, String observations,
+                                                                   int idScope, Instant windowStart,
+                                                                   Instant windowEnd) throws SQLException {
+        List<AttachedStagePartition> partitions = attachedStagePartitionsOverlapping(
+                connection, observations, idScope, windowStart, windowEnd);
+        List<String> children = new ArrayList<>(partitions.size());
+        for (AttachedStagePartition partition : partitions)
+            children.add(partition.childTable());
+        return children;
+    }
+
+    /**
+     * Lists attached immutable staging partitions overlapping {@code [windowStart, windowEnd)}
+     * in chronological {@code window_start ASC, child_table ASC} order, including their
+     * cataloged window bounds so callers can short-circuit partition scans cleanly.
+     */
+    public static List<AttachedStagePartition> attachedStagePartitionsOverlapping(
+            Connection connection, String observations, int idScope,
+            Instant windowStart, Instant windowEnd) throws SQLException {
         String store = safeIdentifier(observations);
-        String sql = "SELECT child_table FROM oscar_obs_stage_partition " +
-                "WHERE store_key=? AND id_scope=? AND state='ATTACHED' " +
-                "AND to_regclass(child_table) IS NOT NULL " +
-                "ORDER BY window_start, child_table";
-        List<String> children = new ArrayList<>();
-        try (PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setString(1, store);
-            statement.setInt(2, idScope);
+        if (windowStart != null && windowEnd != null && !windowStart.isBefore(windowEnd))
+            return List.of();
+        StringBuilder sql = new StringBuilder(
+                "SELECT child_table, window_start, window_end FROM oscar_obs_stage_partition " +
+                        "WHERE store_key=? AND id_scope=? AND state='ATTACHED' " +
+                        "AND to_regclass(child_table) IS NOT NULL ");
+        if (windowEnd != null)
+            sql.append("AND window_start < ? ");
+        if (windowStart != null)
+            sql.append("AND window_end > ? ");
+        sql.append("ORDER BY window_start, child_table");
+        List<AttachedStagePartition> children = new ArrayList<>();
+        try (PreparedStatement statement = connection.prepareStatement(sql.toString())) {
+            int param = 1;
+            statement.setString(param++, store);
+            statement.setInt(param++, idScope);
+            if (windowEnd != null)
+                UtcJdbcTime.setInstant(statement, param++, windowEnd);
+            if (windowStart != null)
+                UtcJdbcTime.setInstant(statement, param++, windowStart);
             try (ResultSet result = statement.executeQuery()) {
-                while (result.next())
-                    children.add(safeIdentifier(result.getString(1)));
+                while (result.next()) {
+                    children.add(new AttachedStagePartition(
+                            safeIdentifier(result.getString(1)),
+                            UtcJdbcTime.getInstant(result, 2),
+                            UtcJdbcTime.getInstant(result, 3)));
+                }
             }
         }
         return children;
@@ -1314,46 +1687,52 @@ public final class ArchiveCatalog {
         return union.append(") o").toString();
     }
 
-    private record ResultTimeBounds(
+    private record StagedExportSummary(
             Instant minResultTime,
             Instant maxResultTime,
-            Map<Long, OcrBloomFilter.Snapshot> ocrByStream) {}
+            Map<Long, StreamSummaryCounters> streamSummaries,
+            List<StreamLatestCandidate> latestByStream,
+            List<EventLocatorCandidate> eventLocators,
+            ActivationRowBuffer activationRows) {}
 
     /**
-     * Streams the immutable export back into a transaction-local relation.
-     * Activation can then compare every mutable source value instead of
-     * treating a coarse ID/time range and a matching count as row ownership.
-     * Keeping the ledger in PostgreSQL also lets the final UPDATE lock and
-     * recheck each live tuple atomically under normal READ COMMITTED rules.
+     * Streams the immutable export from DuckDB in a single pass, computing all
+     * 26 per-stream summary counters, OCR Bloom sketches, event-UUID locators,
+     * latest-observation candidates, and optional WGS-84 spatial envelopes in
+     * memory without holding a PostgreSQL connection or creating temporary
+     * tables. When {@code collectActivationRows} is {@code true}, populates an
+     * in-memory {@link ActivationRowBuffer} with UTF-8 SHA-256 result digests so
+     * activation verifies exact row immutability via bounded {@code UNNEST}
+     * batches across both {@code PARQUET_PRIMARY} and legacy
+     * {@code HOT_RETENTION} stores.
      */
-    private ResultTimeBounds stageExportedRows(Connection postgres, Path parquetPath,
-                                               ArchiveGeneration generation) throws Exception {
-        try (Statement create = postgres.createStatement()) {
-            create.execute("CREATE TEMP TABLE oscar_archive_activation_row (" +
-                    "observation_id bigint PRIMARY KEY, datastream_id bigint NOT NULL, foi_id bigint, " +
-                    "phenomenon_time timestamp, result_time timestamp, result_json jsonb) ON COMMIT DROP");
-        }
+    private StagedExportSummary stageExportedRows(Path parquetPath,
+                                                  ArchiveGeneration generation,
+                                                  boolean collectActivationRows) throws Exception {
+        ActivationRowBuffer activationRows = collectActivationRows
+                ? new ActivationRowBuffer((int) Math.min(Math.max(16L, generation.rowCount()), 1_048_576L))
+                : null;
+        MessageDigest rowDigest = collectActivationRows ? MessageDigest.getInstance("SHA-256") : null;
 
-        String insert = "INSERT INTO oscar_archive_activation_row(" +
-                "observation_id,datastream_id,foi_id,phenomenon_time,result_time,result_json) " +
-                "VALUES (?,?,?,?::timestamp,?::timestamp,?::jsonb)";
         long count = 0;
         long minimumId = Long.MAX_VALUE;
         long maximumId = Long.MIN_VALUE;
         Instant maxResultTime = generation.maxResultTime();
         Instant minResultTime = generation.minResultTime();
-        Map<Long, OcrBloomFilter.Accumulator> ocrAccumulators = new HashMap<>();
+        boolean trackOcr = !TieredArchiveConfig.PROFILE_RAW_TELEMETRY.equals(generation.profile());
+        Map<Long, ArchiveStreamStatsAccumulator> accumulators = new HashMap<>();
+        Map<Long, StreamLatestCandidate> latestByStream = new HashMap<>();
+        Map<String, Long> eventLocatorMap = new HashMap<>();
         try (DuckDbResourcePolicy.Session duckSession = DuckDbResourcePolicy.open(
                 resourceConfig, "activation-stage")) {
-            Path localParquet = ArchiveExporter.stageToLocalDirectory(
+            Path localParquet = ArchiveExporter.stageIfNeeded(
                     parquetPath, duckSession.operationDirectory(), "activation-stage.parquet");
             String parquet = localParquet.toAbsolutePath().normalize().toString().replace("'", "''");
             String select = "SELECT id_scope, id_value, datastream_scope, datastream_id, foi_scope, foi_id, " +
                     "phenomenon_time, result_time, result_json, archive_version, profile " +
                     "FROM read_parquet('" + parquet + "')";
             try (Statement read = duckSession.connection().createStatement();
-                 ResultSet rows = read.executeQuery(select);
-                 PreparedStatement stage = postgres.prepareStatement(insert)) {
+                 ResultSet rows = read.executeQuery(select)) {
                 while (rows.next()) {
                     int exportedIdScope = rows.getInt(1);
                     long observationId = rows.getLong(2);
@@ -1369,22 +1748,8 @@ public final class ArchiveCatalog {
                             archiveVersion != expectedArchiveVersion || !generation.profile().equals(profile))
                         throw new IllegalStateException("Archive activation ledger metadata does not match its generation");
 
-                    stage.setLong(1, observationId);
-                    stage.setLong(2, dataStreamId);
-                    if (foiId == null)
-                        stage.setNull(3, Types.BIGINT);
-                    else
-                        stage.setLong(3, foiId);
-                    var phenomenonTime = UtcJdbcTime.getDuckDbInstant(rows, 7);
-                    if (phenomenonTime == null)
-                        stage.setNull(4, Types.TIMESTAMP);
-                    else
-                        UtcJdbcTime.setInstant(stage, 4, phenomenonTime);
-                    var resultTime = UtcJdbcTime.getDuckDbInstant(rows, 8);
-                    if (resultTime == null)
-                        stage.setNull(5, Types.TIMESTAMP);
-                    else
-                        UtcJdbcTime.setInstant(stage, 5, resultTime);
+                    Instant phenomenonTime = UtcJdbcTime.getDuckDbInstant(rows, 7);
+                    Instant resultTime = UtcJdbcTime.getDuckDbInstant(rows, 8);
                     Instant candidateResultTime = resultTime != null ? resultTime : phenomenonTime;
                     if (candidateResultTime != null) {
                         if (maxResultTime == null || candidateResultTime.isAfter(maxResultTime))
@@ -1393,307 +1758,373 @@ public final class ArchiveCatalog {
                             minResultTime = candidateResultTime;
                     }
                     String resultJson = rows.getString(9);
-                    if (!TieredArchiveConfig.PROFILE_RAW_TELEMETRY.equals(generation.profile())) {
-                        ocrAccumulators.computeIfAbsent(dataStreamId, ignored -> new OcrBloomFilter.Accumulator())
-                                .addFromResultJson(resultJson);
+
+                    ArchiveStreamStatsAccumulator acc = accumulators.computeIfAbsent(
+                            dataStreamId, ignored -> new ArchiveStreamStatsAccumulator());
+                    acc.observeRow(observationId, resultJson, eventLocatorMap, trackOcr);
+                    if (resultJson != null) {
+                        latestByStream.merge(
+                                dataStreamId,
+                                new StreamLatestCandidate(
+                                        dataStreamId,
+                                        observationId,
+                                        foiId,
+                                        phenomenonTime,
+                                        resultTime,
+                                        resultJson),
+                                ArchiveStreamStatsAccumulator::pickNewerLatest);
                     }
-                    if (resultJson == null)
-                        stage.setNull(6, Types.VARCHAR);
-                    else
-                        stage.setString(6, resultJson);
-                    stage.addBatch();
+
+                    if (activationRows != null) {
+                        activationRows.add(
+                                observationId, dataStreamId, foiId, phenomenonTime, resultTime,
+                                resultJson, rowDigest);
+                    }
 
                     count++;
                     minimumId = Math.min(minimumId, observationId);
                     maximumId = Math.max(maximumId, observationId);
-                    if (count % 5_000 == 0)
-                        stage.executeBatch();
                 }
-                stage.executeBatch();
             }
         }
         if (count != generation.rowCount() || minimumId != generation.minimumId() ||
                 maximumId != generation.maximumId())
             throw new IllegalStateException("Archive activation ledger count/range does not match its generation");
-        try (Statement analyze = postgres.createStatement()) {
-            analyze.execute("ANALYZE oscar_archive_activation_row");
+        Map<Long, StreamSummaryCounters> summaries = new HashMap<>(accumulators.size() * 2);
+        for (Map.Entry<Long, ArchiveStreamStatsAccumulator> entry : accumulators.entrySet()) {
+            summaries.put(entry.getKey(), entry.getValue().finish());
         }
-        Map<Long, OcrBloomFilter.Snapshot> ocrSnapshots = new HashMap<>(ocrAccumulators.size() * 2);
-        for (Map.Entry<Long, OcrBloomFilter.Accumulator> entry : ocrAccumulators.entrySet()) {
-            ocrSnapshots.put(entry.getKey(), entry.getValue().finish());
-        }
-        return new ResultTimeBounds(minResultTime, maxResultTime, ocrSnapshots);
+        List<EventLocatorCandidate> locators = eventLocatorMap.entrySet().stream()
+                .map(e -> new EventLocatorCandidate(e.getKey(), e.getValue()))
+                .toList();
+        return new StagedExportSummary(
+                minResultTime,
+                maxResultTime,
+                summaries,
+                new ArrayList<>(latestByStream.values()),
+                locators,
+                activationRows);
     }
 
-    private static final String ACTIVATION_SUMMARY_AGG_SUBQUERY =
-            "SELECT datastream_id, " +
-            "count(*)::bigint AS row_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND result_json->'gammaAlarm' = 'true'::jsonb AND result_json->'neutronAlarm' = 'false'::jsonb)::bigint AS gamma_alarm_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND result_json->'gammaAlarm' = 'false'::jsonb AND result_json->'neutronAlarm' = 'true'::jsonb)::bigint AS neutron_alarm_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND result_json->'gammaAlarm' = 'true'::jsonb AND result_json->'neutronAlarm' = 'true'::jsonb)::bigint AS gamma_neutron_alarm_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND result_json->'gammaAlarm' = 'false'::jsonb AND result_json->'neutronAlarm' = 'false'::jsonb)::bigint AS non_alarm_occupancy_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND result_json->'gammaAlarm' = 'true'::jsonb)::bigint AS gamma_true_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND result_json->'neutronAlarm' = 'true'::jsonb)::bigint AS neutron_true_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND (result_json->'gammaAlarm' = 'true'::jsonb OR result_json->'neutronAlarm' = 'true'::jsonb))::bigint AS any_alarm_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND (result_json->'gammaAlarm' = 'true'::jsonb OR result_json->'neutronAlarm' = 'true'::jsonb) AND " +
-            "((jsonb_typeof(result_json->'adjudicatedIds') = 'array' AND jsonb_array_length(result_json->'adjudicatedIds') = 0) OR (result_json->'adjudicatedIds' IS NULL AND COALESCE(result_json->>'adjudicatedIdsCount', '0') = '0')))::bigint AS unadjudicated_alarm_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND (result_json->'gammaAlarm' = 'true'::jsonb OR result_json->'neutronAlarm' = 'true'::jsonb) AND " +
-            "((jsonb_typeof(result_json->'adjudicatedIds') = 'array' AND jsonb_array_length(result_json->'adjudicatedIds') > 0) OR (result_json->'adjudicatedIds' IS NULL AND COALESCE(result_json->>'adjudicatedIdsCount', '0') <> '0')))::bigint AS adjudicated_alarm_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND result_json->'gammaAlarm' = 'true'::jsonb AND result_json->'neutronAlarm' = 'false'::jsonb AND " +
-            "((jsonb_typeof(result_json->'adjudicatedIds') = 'array' AND jsonb_array_length(result_json->'adjudicatedIds') = 0) OR (result_json->'adjudicatedIds' IS NULL AND COALESCE(result_json->>'adjudicatedIdsCount', '0') = '0')))::bigint AS unadjudicated_gamma_alarm_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND result_json->'gammaAlarm' = 'false'::jsonb AND result_json->'neutronAlarm' = 'true'::jsonb AND " +
-            "((jsonb_typeof(result_json->'adjudicatedIds') = 'array' AND jsonb_array_length(result_json->'adjudicatedIds') = 0) OR (result_json->'adjudicatedIds' IS NULL AND COALESCE(result_json->>'adjudicatedIdsCount', '0') = '0')))::bigint AS unadjudicated_neutron_alarm_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND result_json->'gammaAlarm' = 'true'::jsonb AND result_json->'neutronAlarm' = 'true'::jsonb AND " +
-            "((jsonb_typeof(result_json->'adjudicatedIds') = 'array' AND jsonb_array_length(result_json->'adjudicatedIds') = 0) OR (result_json->'adjudicatedIds' IS NULL AND COALESCE(result_json->>'adjudicatedIdsCount', '0') = '0')))::bigint AS unadjudicated_gamma_neutron_alarm_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND result_json->'gammaAlarm' = 'true'::jsonb AND result_json->'neutronAlarm' = 'false'::jsonb AND " +
-            "((jsonb_typeof(result_json->'adjudicatedIds') = 'array' AND jsonb_array_length(result_json->'adjudicatedIds') > 0) OR (result_json->'adjudicatedIds' IS NULL AND COALESCE(result_json->>'adjudicatedIdsCount', '0') <> '0')))::bigint AS adjudicated_gamma_alarm_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND result_json->'gammaAlarm' = 'false'::jsonb AND result_json->'neutronAlarm' = 'true'::jsonb AND " +
-            "((jsonb_typeof(result_json->'adjudicatedIds') = 'array' AND jsonb_array_length(result_json->'adjudicatedIds') > 0) OR (result_json->'adjudicatedIds' IS NULL AND COALESCE(result_json->>'adjudicatedIdsCount', '0') <> '0')))::bigint AS adjudicated_neutron_alarm_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND result_json->'gammaAlarm' = 'true'::jsonb AND result_json->'neutronAlarm' = 'true'::jsonb AND " +
-            "((jsonb_typeof(result_json->'adjudicatedIds') = 'array' AND jsonb_array_length(result_json->'adjudicatedIds') > 0) OR (result_json->'adjudicatedIds' IS NULL AND COALESCE(result_json->>'adjudicatedIdsCount', '0') <> '0')))::bigint AS adjudicated_gamma_neutron_alarm_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND result_json->'alarmState' = '\"Fault - Gamma High\"'::jsonb)::bigint AS gamma_high_fault_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND result_json->'alarmState' = '\"Fault - Gamma Low\"'::jsonb)::bigint AS gamma_low_fault_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND result_json->'alarmState' = '\"Fault - Neutron\"'::jsonb)::bigint AS neutron_fault_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND result_json->'alarmState' = '\"Fault - Neutron High\"'::jsonb)::bigint AS neutron_high_fault_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND result_json->'alarmState' = '\"Fault - Extended Occupancy\"'::jsonb)::bigint AS extended_occupancy_fault_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND result_json->'tamperStatus' = 'true'::jsonb)::bigint AS tamper_true_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND jsonb_typeof(result_json->'derivedData'->'alarmCategory') = 'string' AND result_json->'derivedData'->>'alarmCategory' LIKE '%Gamma%')::bigint AS rs350_gamma_alarm_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND jsonb_typeof(result_json->'derivedData'->'alarmCategory') = 'string' AND result_json->'derivedData'->>'alarmCategory' LIKE '%Neutron%')::bigint AS rs350_neutron_alarm_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND result_json->'alarmCategoryCode' = '\"Gamma\"'::jsonb)::bigint AS alarm_category_gamma_count, " +
-            "count(*) FILTER (WHERE jsonb_typeof(result_json) = 'object' AND result_json->'alarmCategoryCode' = '\"Neutron\"'::jsonb)::bigint AS alarm_category_neutron_count " +
-            "FROM oscar_archive_activation_row GROUP BY datastream_id";
+    private static void setNullableDouble(PreparedStatement stmt, int idx, Double value) throws SQLException {
+        if (value == null || !Double.isFinite(value))
+            stmt.setNull(idx, Types.DOUBLE);
+        else
+            stmt.setDouble(idx, value);
+    }
 
     /**
      * Inserts {@code oscar_archive_schema} rows for a newly activated generation
-     * in a single SQL {@code INSERT ... SELECT} pass with compact sparse-zero
-     * {@code summary_version = 2} counters ({@code NULLIF(count, 0)}) and inline
-     * OCR Bloom summaries so activation creates zero MVCC dead tuples.
+     * directly from streaming export accumulators with compact sparse-zero
+     * {@code summary_version = 2} counters, OCR Bloom sketches, and optional
+     * WGS-84 spatial bounds — creating zero MVCC dead tuples and zero
+     * PostgreSQL temporary-table scans or sorts.
      */
     private void insertGenerationSchemasWithSummariesAndLatest(
             Connection connection,
             ArchiveGeneration generation,
             List<SchemaSnapshot> schemas,
-            Map<Long, OcrBloomFilter.Snapshot> ocrByStream) throws SQLException {
-        try (Statement createStage = connection.createStatement()) {
-            createStage.execute("CREATE TEMP TABLE oscar_archive_schema_stage (" +
-                    "datastream_id bigint PRIMARY KEY, schema_sha256 text NOT NULL, " +
-                    "ocr_bloom bytea, ocr_min_norm text, ocr_max_norm text) ON COMMIT DROP");
-        }
+            StagedExportSummary staged) throws SQLException {
+        boolean isRawTelemetry = TieredArchiveConfig.PROFILE_RAW_TELEMETRY.equals(generation.profile());
         try (PreparedStatement blobStatement = connection.prepareStatement(
                 "INSERT INTO oscar_archive_schema_blob(schema_sha256, schema_json) " +
                         "VALUES (?, ?::jsonb) ON CONFLICT (schema_sha256) DO NOTHING");
-             PreparedStatement stageStatement = connection.prepareStatement(
-                "INSERT INTO oscar_archive_schema_stage(datastream_id, schema_sha256, ocr_bloom, ocr_min_norm, ocr_max_norm) " +
-                        "VALUES (?, ?, ?, ?, ?)")) {
+             PreparedStatement schemaStmt = connection.prepareStatement(
+                "INSERT INTO oscar_archive_schema(" +
+                        "generation_id, datastream_id, schema_sha256, summary_populated, summary_version, row_count, " +
+                        "gamma_alarm_count, neutron_alarm_count, gamma_neutron_alarm_count, non_alarm_occupancy_count, " +
+                        "gamma_true_count, neutron_true_count, any_alarm_count, " +
+                        "unadjudicated_alarm_count, adjudicated_alarm_count, " +
+                        "unadjudicated_gamma_alarm_count, unadjudicated_neutron_alarm_count, unadjudicated_gamma_neutron_alarm_count, " +
+                        "adjudicated_gamma_alarm_count, adjudicated_neutron_alarm_count, adjudicated_gamma_neutron_alarm_count, " +
+                        "gamma_high_fault_count, gamma_low_fault_count, neutron_fault_count, neutron_high_fault_count, extended_occupancy_fault_count, " +
+                        "tamper_true_count, rs350_gamma_alarm_count, rs350_neutron_alarm_count, " +
+                        "alarm_category_gamma_count, alarm_category_neutron_count, " +
+                        "ocr_bloom, ocr_min_norm, ocr_max_norm, min_lat, max_lat, min_lon, max_lon) " +
+                        "VALUES (?, ?, ?, true, " + SCHEMA_SUMMARY_VERSION_COMPACT + "::smallint, " +
+                        "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
             Set<String> insertedBlobs = new HashSet<>();
+            Map<Long, String> schemaHashByDs = new HashMap<>(schemas.size() * 2);
             for (SchemaSnapshot schema : schemas) {
                 String schemaHash = sha256Hex(schema.json());
+                schemaHashByDs.put(schema.dataStreamId(), schemaHash);
                 if (insertedBlobs.add(schemaHash)) {
                     blobStatement.setString(1, schemaHash);
                     blobStatement.setString(2, schema.json());
                     blobStatement.addBatch();
                 }
-                stageStatement.setLong(1, schema.dataStreamId());
-                stageStatement.setString(2, schemaHash);
-                OcrBloomFilter.Snapshot snap = ocrByStream != null ? ocrByStream.get(schema.dataStreamId()) : null;
-                if (snap == null) {
-                    stageStatement.setNull(3, Types.BINARY);
-                    stageStatement.setNull(4, Types.VARCHAR);
-                    stageStatement.setNull(5, Types.VARCHAR);
-                } else {
-                    stageStatement.setBytes(3, snap.bloomBytes());
-                    if (snap.minNorm() == null)
-                        stageStatement.setNull(4, Types.VARCHAR);
-                    else
-                        stageStatement.setString(4, snap.minNorm());
-                    if (snap.maxNorm() == null)
-                        stageStatement.setNull(5, Types.VARCHAR);
-                    else
-                        stageStatement.setString(5, snap.maxNorm());
-                }
-                stageStatement.addBatch();
+                StreamSummaryCounters stats = staged.streamSummaries().get(schema.dataStreamId());
+                bindSchemaSummaryInsert(schemaStmt, generation.id(), schema.dataStreamId(), schemaHash,
+                        stats, isRawTelemetry, true);
+                schemaStmt.addBatch();
             }
             blobStatement.executeBatch();
-            stageStatement.executeBatch();
+            schemaStmt.executeBatch();
+            upsertStreamingLocatorsAndLatest(connection, generation, schemaHashByDs,
+                    staged.latestByStream(), staged.eventLocators());
         }
-        String singlePassInsertSql = "INSERT INTO oscar_archive_schema(" +
-                "generation_id, datastream_id, schema_sha256, summary_populated, summary_version, row_count, " +
-                "gamma_alarm_count, neutron_alarm_count, gamma_neutron_alarm_count, non_alarm_occupancy_count, " +
-                "gamma_true_count, neutron_true_count, any_alarm_count, " +
-                "unadjudicated_alarm_count, adjudicated_alarm_count, " +
-                "unadjudicated_gamma_alarm_count, unadjudicated_neutron_alarm_count, unadjudicated_gamma_neutron_alarm_count, " +
-                "adjudicated_gamma_alarm_count, adjudicated_neutron_alarm_count, adjudicated_gamma_neutron_alarm_count, " +
-                "gamma_high_fault_count, gamma_low_fault_count, neutron_fault_count, neutron_high_fault_count, extended_occupancy_fault_count, " +
-                "tamper_true_count, rs350_gamma_alarm_count, rs350_neutron_alarm_count, " +
-                "alarm_category_gamma_count, alarm_category_neutron_count, " +
-                "ocr_bloom, ocr_min_norm, ocr_max_norm) " +
-                "SELECT ?, st.datastream_id, st.schema_sha256, true, " + SCHEMA_SUMMARY_VERSION_COMPACT + "::smallint, " +
-                "COALESCE(agg.row_count, 0), " +
-                "NULLIF(agg.gamma_alarm_count, 0), " +
-                "NULLIF(agg.neutron_alarm_count, 0), " +
-                "NULLIF(agg.gamma_neutron_alarm_count, 0), " +
-                "NULLIF(agg.non_alarm_occupancy_count, 0), " +
-                "NULLIF(agg.gamma_true_count, 0), " +
-                "NULLIF(agg.neutron_true_count, 0), " +
-                "NULLIF(agg.any_alarm_count, 0), " +
-                "NULLIF(agg.unadjudicated_alarm_count, 0), " +
-                "NULLIF(agg.adjudicated_alarm_count, 0), " +
-                "NULLIF(agg.unadjudicated_gamma_alarm_count, 0), " +
-                "NULLIF(agg.unadjudicated_neutron_alarm_count, 0), " +
-                "NULLIF(agg.unadjudicated_gamma_neutron_alarm_count, 0), " +
-                "NULLIF(agg.adjudicated_gamma_alarm_count, 0), " +
-                "NULLIF(agg.adjudicated_neutron_alarm_count, 0), " +
-                "NULLIF(agg.adjudicated_gamma_neutron_alarm_count, 0), " +
-                "NULLIF(agg.gamma_high_fault_count, 0), " +
-                "NULLIF(agg.gamma_low_fault_count, 0), " +
-                "NULLIF(agg.neutron_fault_count, 0), " +
-                "NULLIF(agg.neutron_high_fault_count, 0), " +
-                "NULLIF(agg.extended_occupancy_fault_count, 0), " +
-                "NULLIF(agg.tamper_true_count, 0), " +
-                "NULLIF(agg.rs350_gamma_alarm_count, 0), " +
-                "NULLIF(agg.rs350_neutron_alarm_count, 0), " +
-                "NULLIF(agg.alarm_category_gamma_count, 0), " +
-                "NULLIF(agg.alarm_category_neutron_count, 0), " +
-                "st.ocr_bloom, st.ocr_min_norm, st.ocr_max_norm " +
-                "FROM oscar_archive_schema_stage st " +
-                "LEFT JOIN (" + ACTIVATION_SUMMARY_AGG_SUBQUERY + ") agg ON agg.datastream_id = st.datastream_id";
-        try (PreparedStatement insertStmt = connection.prepareStatement(singlePassInsertSql)) {
-            insertStmt.setObject(1, generation.id());
-            insertStmt.executeUpdate();
+    }
+
+    private static void bindSchemaSummaryInsert(
+            PreparedStatement schemaStmt,
+            UUID generationId,
+            long dataStreamId,
+            String schemaHash,
+            StreamSummaryCounters stats,
+            boolean omitOcrBloom,
+            boolean useEmptyOcrSentinel) throws SQLException {
+        int p = 1;
+        schemaStmt.setObject(p++, generationId);
+        schemaStmt.setLong(p++, dataStreamId);
+        schemaStmt.setString(p++, schemaHash);
+        schemaStmt.setLong(p++, stats != null ? stats.rowCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.gammaAlarmCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.neutronAlarmCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.gammaNeutronAlarmCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.nonAlarmOccupancyCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.gammaTrueCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.neutronTrueCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.anyAlarmCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.unadjudicatedAlarmCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.adjudicatedAlarmCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.unadjudicatedGammaAlarmCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.unadjudicatedNeutronAlarmCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.unadjudicatedGammaNeutronAlarmCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.adjudicatedGammaAlarmCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.adjudicatedNeutronAlarmCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.adjudicatedGammaNeutronAlarmCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.gammaHighFaultCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.gammaLowFaultCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.neutronFaultCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.neutronHighFaultCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.extendedOccupancyFaultCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.tamperTrueCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.rs350GammaAlarmCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.rs350NeutronAlarmCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.alarmCategoryGammaCount() : 0L);
+        setNullablePositiveLong(schemaStmt, p++, stats != null ? stats.alarmCategoryNeutronCount() : 0L);
+        OcrBloomFilter.Snapshot ocr = (!omitOcrBloom && stats != null) ? stats.ocrSnapshot() : null;
+        if (ocr != null) {
+            schemaStmt.setBytes(p++, ocr.bloomBytes());
+            if (ocr.minNorm() == null)
+                schemaStmt.setNull(p++, Types.VARCHAR);
+            else
+                schemaStmt.setString(p++, ocr.minNorm());
+            if (ocr.maxNorm() == null)
+                schemaStmt.setNull(p++, Types.VARCHAR);
+            else
+                schemaStmt.setString(p++, ocr.maxNorm());
+        } else {
+            if (useEmptyOcrSentinel && !omitOcrBloom)
+                schemaStmt.setBytes(p++, OcrBloomFilter.EMPTY_INDEXED_SENTINEL);
+            else
+                schemaStmt.setNull(p++, Types.BINARY);
+            schemaStmt.setNull(p++, Types.VARCHAR);
+            schemaStmt.setNull(p++, Types.VARCHAR);
         }
-        upsertGenerationLocatorsAndLatest(connection, generation);
+        SpatialEnvelopeExtractor.SpatialBounds bounds = stats != null ? stats.spatialBounds() : null;
+        setNullableDouble(schemaStmt, p++, bounds != null ? bounds.minLat() : null);
+        setNullableDouble(schemaStmt, p++, bounds != null ? bounds.maxLat() : null);
+        setNullableDouble(schemaStmt, p++, bounds != null ? bounds.minLon() : null);
+        setNullableDouble(schemaStmt, p, bounds != null ? bounds.maxLon() : null);
     }
 
     private void populateGenerationSummariesAndLatest(
             Connection connection,
             ArchiveGeneration generation,
-            Map<Long, OcrBloomFilter.Snapshot> ocrByStream) throws SQLException {
-        String updateSummarySql = "UPDATE oscar_archive_schema s SET " +
-                "summary_populated = true, " +
-                "summary_version = " + SCHEMA_SUMMARY_VERSION_COMPACT + "::smallint, " +
-                "row_count = agg.row_count, " +
-                "gamma_alarm_count = NULLIF(agg.gamma_alarm_count, 0), " +
-                "neutron_alarm_count = NULLIF(agg.neutron_alarm_count, 0), " +
-                "gamma_neutron_alarm_count = NULLIF(agg.gamma_neutron_alarm_count, 0), " +
-                "non_alarm_occupancy_count = NULLIF(agg.non_alarm_occupancy_count, 0), " +
-                "gamma_true_count = NULLIF(agg.gamma_true_count, 0), " +
-                "neutron_true_count = NULLIF(agg.neutron_true_count, 0), " +
-                "any_alarm_count = NULLIF(agg.any_alarm_count, 0), " +
-                "unadjudicated_alarm_count = NULLIF(agg.unadjudicated_alarm_count, 0), " +
-                "adjudicated_alarm_count = NULLIF(agg.adjudicated_alarm_count, 0), " +
-                "unadjudicated_gamma_alarm_count = NULLIF(agg.unadjudicated_gamma_alarm_count, 0), " +
-                "unadjudicated_neutron_alarm_count = NULLIF(agg.unadjudicated_neutron_alarm_count, 0), " +
-                "unadjudicated_gamma_neutron_alarm_count = NULLIF(agg.unadjudicated_gamma_neutron_alarm_count, 0), " +
-                "adjudicated_gamma_alarm_count = NULLIF(agg.adjudicated_gamma_alarm_count, 0), " +
-                "adjudicated_neutron_alarm_count = NULLIF(agg.adjudicated_neutron_alarm_count, 0), " +
-                "adjudicated_gamma_neutron_alarm_count = NULLIF(agg.adjudicated_gamma_neutron_alarm_count, 0), " +
-                "gamma_high_fault_count = NULLIF(agg.gamma_high_fault_count, 0), " +
-                "gamma_low_fault_count = NULLIF(agg.gamma_low_fault_count, 0), " +
-                "neutron_fault_count = NULLIF(agg.neutron_fault_count, 0), " +
-                "neutron_high_fault_count = NULLIF(agg.neutron_high_fault_count, 0), " +
-                "extended_occupancy_fault_count = NULLIF(agg.extended_occupancy_fault_count, 0), " +
-                "tamper_true_count = NULLIF(agg.tamper_true_count, 0), " +
-                "rs350_gamma_alarm_count = NULLIF(agg.rs350_gamma_alarm_count, 0), " +
-                "rs350_neutron_alarm_count = NULLIF(agg.rs350_neutron_alarm_count, 0), " +
-                "alarm_category_gamma_count = NULLIF(agg.alarm_category_gamma_count, 0), " +
-                "alarm_category_neutron_count = NULLIF(agg.alarm_category_neutron_count, 0) " +
-                "FROM (" + ACTIVATION_SUMMARY_AGG_SUBQUERY + ") agg " +
-                "WHERE s.generation_id = ? AND s.datastream_id = agg.datastream_id";
-        try (PreparedStatement statement = connection.prepareStatement(updateSummarySql)) {
-            statement.setObject(1, generation.id());
-            statement.executeUpdate();
-        }
-        if (ocrByStream != null && !ocrByStream.isEmpty()) {
-            try (PreparedStatement updateOcr = connection.prepareStatement(
-                    "UPDATE oscar_archive_schema SET ocr_bloom = ?, ocr_min_norm = ?, ocr_max_norm = ? " +
-                            "WHERE generation_id = ? AND datastream_id = ?")) {
-                for (Map.Entry<Long, OcrBloomFilter.Snapshot> entry : ocrByStream.entrySet()) {
-                    OcrBloomFilter.Snapshot snap = entry.getValue();
-                    updateOcr.setBytes(1, snap.bloomBytes());
-                    if (snap.minNorm() == null)
-                        updateOcr.setNull(2, Types.VARCHAR);
-                    else
-                        updateOcr.setString(2, snap.minNorm());
-                    if (snap.maxNorm() == null)
-                        updateOcr.setNull(3, Types.VARCHAR);
-                    else
-                        updateOcr.setString(3, snap.maxNorm());
-                    updateOcr.setObject(4, generation.id());
-                    updateOcr.setLong(5, entry.getKey());
-                    updateOcr.addBatch();
+            StagedExportSummary staged) throws SQLException {
+        boolean isRawTelemetry = TieredArchiveConfig.PROFILE_RAW_TELEMETRY.equals(generation.profile());
+        Map<Long, String> schemaHashByDs = new HashMap<>();
+        Map<String, String> missingBlobs = new HashMap<>();
+        try (PreparedStatement loadSchemas = connection.prepareStatement(
+                "SELECT s.datastream_id, s.schema_sha256, s.schema_json::text " +
+                        "FROM oscar_archive_schema s " +
+                        "WHERE s.generation_id = ?")) {
+            loadSchemas.setObject(1, generation.id());
+            try (ResultSet rs = loadSchemas.executeQuery()) {
+                while (rs.next()) {
+                    long dsId = rs.getLong(1);
+                    String sha = rs.getString(2);
+                    if (sha != null && !sha.isBlank()) {
+                        schemaHashByDs.put(dsId, sha);
+                    } else {
+                        String json = rs.getString(3);
+                        if (json != null && !json.isBlank()) {
+                            String computedSha = sha256Hex(json);
+                            schemaHashByDs.put(dsId, computedSha);
+                            missingBlobs.putIfAbsent(computedSha, json);
+                        }
+                    }
                 }
-                updateOcr.executeBatch();
             }
         }
-        upsertGenerationLocatorsAndLatest(connection, generation);
+        if (!missingBlobs.isEmpty()) {
+            try (PreparedStatement blobStmt = connection.prepareStatement(
+                    "INSERT INTO oscar_archive_schema_blob(schema_sha256, schema_json) " +
+                            "VALUES (?, ?::jsonb) ON CONFLICT (schema_sha256) DO NOTHING")) {
+                for (Map.Entry<String, String> entry : missingBlobs.entrySet()) {
+                    blobStmt.setString(1, entry.getKey());
+                    blobStmt.setString(2, entry.getValue());
+                    blobStmt.addBatch();
+                }
+                blobStmt.executeBatch();
+            }
+        }
+        String updateSummarySql = "UPDATE oscar_archive_schema SET " +
+                "summary_populated = true, " +
+                "summary_version = " + SCHEMA_SUMMARY_VERSION_COMPACT + "::smallint, " +
+                "row_count = ?, " +
+                "gamma_alarm_count = ?, neutron_alarm_count = ?, gamma_neutron_alarm_count = ?, non_alarm_occupancy_count = ?, " +
+                "gamma_true_count = ?, neutron_true_count = ?, any_alarm_count = ?, " +
+                "unadjudicated_alarm_count = ?, adjudicated_alarm_count = ?, " +
+                "unadjudicated_gamma_alarm_count = ?, unadjudicated_neutron_alarm_count = ?, unadjudicated_gamma_neutron_alarm_count = ?, " +
+                "adjudicated_gamma_alarm_count = ?, adjudicated_neutron_alarm_count = ?, adjudicated_gamma_neutron_alarm_count = ?, " +
+                "gamma_high_fault_count = ?, gamma_low_fault_count = ?, neutron_fault_count = ?, neutron_high_fault_count = ?, extended_occupancy_fault_count = ?, " +
+                "tamper_true_count = ?, rs350_gamma_alarm_count = ?, rs350_neutron_alarm_count = ?, " +
+                "alarm_category_gamma_count = ?, alarm_category_neutron_count = ?, " +
+                "ocr_bloom = ?, ocr_min_norm = ?, ocr_max_norm = ?, " +
+                "min_lat = ?, max_lat = ?, min_lon = ?, max_lon = ? " +
+                "WHERE generation_id = ? AND datastream_id = ?";
+        try (PreparedStatement updateStmt = connection.prepareStatement(updateSummarySql)) {
+            for (Map.Entry<Long, StreamSummaryCounters> entry : staged.streamSummaries().entrySet()) {
+                StreamSummaryCounters stats = entry.getValue();
+                int p = 1;
+                updateStmt.setLong(p++, stats.rowCount());
+                setNullablePositiveLong(updateStmt, p++, stats.gammaAlarmCount());
+                setNullablePositiveLong(updateStmt, p++, stats.neutronAlarmCount());
+                setNullablePositiveLong(updateStmt, p++, stats.gammaNeutronAlarmCount());
+                setNullablePositiveLong(updateStmt, p++, stats.nonAlarmOccupancyCount());
+                setNullablePositiveLong(updateStmt, p++, stats.gammaTrueCount());
+                setNullablePositiveLong(updateStmt, p++, stats.neutronTrueCount());
+                setNullablePositiveLong(updateStmt, p++, stats.anyAlarmCount());
+                setNullablePositiveLong(updateStmt, p++, stats.unadjudicatedAlarmCount());
+                setNullablePositiveLong(updateStmt, p++, stats.adjudicatedAlarmCount());
+                setNullablePositiveLong(updateStmt, p++, stats.unadjudicatedGammaAlarmCount());
+                setNullablePositiveLong(updateStmt, p++, stats.unadjudicatedNeutronAlarmCount());
+                setNullablePositiveLong(updateStmt, p++, stats.unadjudicatedGammaNeutronAlarmCount());
+                setNullablePositiveLong(updateStmt, p++, stats.adjudicatedGammaAlarmCount());
+                setNullablePositiveLong(updateStmt, p++, stats.adjudicatedNeutronAlarmCount());
+                setNullablePositiveLong(updateStmt, p++, stats.adjudicatedGammaNeutronAlarmCount());
+                setNullablePositiveLong(updateStmt, p++, stats.gammaHighFaultCount());
+                setNullablePositiveLong(updateStmt, p++, stats.gammaLowFaultCount());
+                setNullablePositiveLong(updateStmt, p++, stats.neutronFaultCount());
+                setNullablePositiveLong(updateStmt, p++, stats.neutronHighFaultCount());
+                setNullablePositiveLong(updateStmt, p++, stats.extendedOccupancyFaultCount());
+                setNullablePositiveLong(updateStmt, p++, stats.tamperTrueCount());
+                setNullablePositiveLong(updateStmt, p++, stats.rs350GammaAlarmCount());
+                setNullablePositiveLong(updateStmt, p++, stats.rs350NeutronAlarmCount());
+                setNullablePositiveLong(updateStmt, p++, stats.alarmCategoryGammaCount());
+                setNullablePositiveLong(updateStmt, p++, stats.alarmCategoryNeutronCount());
+                OcrBloomFilter.Snapshot ocr = !isRawTelemetry ? stats.ocrSnapshot() : null;
+                if (ocr != null) {
+                    updateStmt.setBytes(p++, ocr.bloomBytes());
+                    if (ocr.minNorm() == null) updateStmt.setNull(p++, Types.VARCHAR); else updateStmt.setString(p++, ocr.minNorm());
+                    if (ocr.maxNorm() == null) updateStmt.setNull(p++, Types.VARCHAR); else updateStmt.setString(p++, ocr.maxNorm());
+                } else {
+                    if (!isRawTelemetry)
+                        updateStmt.setBytes(p++, OcrBloomFilter.EMPTY_INDEXED_SENTINEL);
+                    else
+                        updateStmt.setNull(p++, Types.BINARY);
+                    updateStmt.setNull(p++, Types.VARCHAR);
+                    updateStmt.setNull(p++, Types.VARCHAR);
+                }
+                SpatialEnvelopeExtractor.SpatialBounds bounds = stats.spatialBounds();
+                setNullableDouble(updateStmt, p++, bounds != null ? bounds.minLat() : null);
+                setNullableDouble(updateStmt, p++, bounds != null ? bounds.maxLat() : null);
+                setNullableDouble(updateStmt, p++, bounds != null ? bounds.minLon() : null);
+                setNullableDouble(updateStmt, p++, bounds != null ? bounds.maxLon() : null);
+                updateStmt.setObject(p++, generation.id());
+                updateStmt.setLong(p, entry.getKey());
+                updateStmt.addBatch();
+            }
+            updateStmt.executeBatch();
+        }
+        upsertStreamingLocatorsAndLatest(connection, generation, schemaHashByDs,
+                staged.latestByStream(), staged.eventLocators());
     }
 
-    private void upsertGenerationLocatorsAndLatest(
+    private void upsertStreamingLocatorsAndLatest(
             Connection connection,
-            ArchiveGeneration generation) throws SQLException {
-
-        String insertLocatorSql = "INSERT INTO oscar_event_locator(" +
-                "store_key, id_scope, public_id, observation_id, generation_id, state, updated_at) " +
-                "SELECT DISTINCT ON (exported.result_json->>'eventId') " +
-                "?, ?, exported.result_json->>'eventId', exported.observation_id, ?, 'ACTIVE', now() " +
-                "FROM oscar_archive_activation_row exported " +
-                "WHERE jsonb_typeof(exported.result_json) = 'object' " +
-                "AND jsonb_typeof(exported.result_json->'eventId') = 'string' " +
-                "AND length(exported.result_json->>'eventId') BETWEEN 1 AND 256 " +
-                "ORDER BY exported.result_json->>'eventId', exported.observation_id DESC " +
-                "ON CONFLICT (store_key, id_scope, public_id) DO UPDATE SET " +
-                "observation_id = EXCLUDED.observation_id, " +
-                "generation_id = EXCLUDED.generation_id, " +
-                "state = 'ACTIVE', " +
-                "updated_at = now()";
-        try (PreparedStatement statement = connection.prepareStatement(insertLocatorSql)) {
-            statement.setString(1, storeKey);
-            statement.setInt(2, idScope);
-            statement.setObject(3, generation.id());
-            statement.executeUpdate();
+            ArchiveGeneration generation,
+            Map<Long, String> schemaHashByDs,
+            List<StreamLatestCandidate> latestCandidates,
+            List<EventLocatorCandidate> eventLocators) throws SQLException {
+        if (eventLocators != null && !eventLocators.isEmpty()) {
+            try (PreparedStatement locStmt = connection.prepareStatement(
+                    "INSERT INTO oscar_event_locator(" +
+                            "store_key, id_scope, public_id, observation_id, generation_id, state, updated_at) " +
+                            "VALUES (?, ?, ?, ?, ?, 'ACTIVE', now()) " +
+                            "ON CONFLICT (store_key, id_scope, public_id) DO UPDATE SET " +
+                            "observation_id = EXCLUDED.observation_id, " +
+                            "generation_id = EXCLUDED.generation_id, " +
+                            "state = 'ACTIVE', " +
+                            "updated_at = now() " +
+                            "WHERE EXCLUDED.observation_id >= oscar_event_locator.observation_id")) {
+                for (EventLocatorCandidate loc : eventLocators) {
+                    locStmt.setString(1, storeKey);
+                    locStmt.setInt(2, idScope);
+                    locStmt.setString(3, loc.eventId());
+                    locStmt.setLong(4, loc.observationId());
+                    locStmt.setObject(5, generation.id());
+                    locStmt.addBatch();
+                }
+                locStmt.executeBatch();
+            }
         }
-
-        String upsertLatestSql = "INSERT INTO oscar_obs_latest(" +
-                "store_key, id_scope, datastream_id, generation_id, observation_id, " +
-                "foi_id, phenomenon_time, result_time, result_json, schema_json, profile, updated_at) " +
-                "SELECT DISTINCT ON (exported.datastream_id) " +
-                "?, ?, exported.datastream_id, ?, exported.observation_id, " +
-                "exported.foi_id, " +
-                "exported.phenomenon_time AT TIME ZONE 'UTC', " +
-                "exported.result_time AT TIME ZONE 'UTC', " +
-                "exported.result_json, " +
-                "COALESCE(s.schema_json, blob.schema_json), " +
-                "?, now() " +
-                "FROM oscar_archive_activation_row exported " +
-                "JOIN oscar_archive_schema s ON s.generation_id = ? AND s.datastream_id = exported.datastream_id " +
-                "LEFT JOIN oscar_archive_schema_blob blob ON blob.schema_sha256 = s.schema_sha256 " +
-                "WHERE COALESCE(s.schema_json, blob.schema_json) IS NOT NULL " +
-                "ORDER BY exported.datastream_id, " +
-                "exported.phenomenon_time DESC NULLS LAST, " +
-                "exported.result_time DESC NULLS LAST, " +
-                "exported.observation_id DESC " +
-                "ON CONFLICT (store_key, id_scope, datastream_id) DO UPDATE SET " +
-                "generation_id = EXCLUDED.generation_id, " +
-                "observation_id = EXCLUDED.observation_id, " +
-                "foi_id = EXCLUDED.foi_id, " +
-                "phenomenon_time = EXCLUDED.phenomenon_time, " +
-                "result_time = EXCLUDED.result_time, " +
-                "result_json = EXCLUDED.result_json, " +
-                "schema_json = EXCLUDED.schema_json, " +
-                "profile = EXCLUDED.profile, " +
-                "updated_at = now() " +
-                "WHERE oscar_obs_latest.phenomenon_time IS NULL " +
-                "OR (EXCLUDED.phenomenon_time IS NOT NULL AND (" +
-                "EXCLUDED.phenomenon_time > oscar_obs_latest.phenomenon_time " +
-                "OR (EXCLUDED.phenomenon_time = oscar_obs_latest.phenomenon_time " +
-                "AND EXCLUDED.observation_id >= oscar_obs_latest.observation_id)))";
-        try (PreparedStatement statement = connection.prepareStatement(upsertLatestSql)) {
-            statement.setString(1, storeKey);
-            statement.setInt(2, idScope);
-            statement.setObject(3, generation.id());
-            statement.setString(4, generation.profile());
-            statement.setObject(5, generation.id());
-            statement.executeUpdate();
+        if (latestCandidates != null && !latestCandidates.isEmpty()) {
+            try (PreparedStatement latStmt = connection.prepareStatement(
+                    "INSERT INTO oscar_obs_latest(" +
+                            "store_key, id_scope, datastream_id, generation_id, observation_id, " +
+                            "foi_id, phenomenon_time, result_time, result_json, schema_json, schema_sha256, profile, " +
+                            "latest_lat, latest_lon, latest_alt, updated_at) " +
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, NULL, ?, ?, ?, ?, ?, now()) " +
+                            "ON CONFLICT (store_key, id_scope, datastream_id) DO UPDATE SET " +
+                            "generation_id = EXCLUDED.generation_id, " +
+                            "observation_id = EXCLUDED.observation_id, " +
+                            "foi_id = EXCLUDED.foi_id, " +
+                            "phenomenon_time = EXCLUDED.phenomenon_time, " +
+                            "result_time = EXCLUDED.result_time, " +
+                            "result_json = EXCLUDED.result_json, " +
+                            "schema_json = NULL, " +
+                            "schema_sha256 = EXCLUDED.schema_sha256, " +
+                            "profile = EXCLUDED.profile, " +
+                            "latest_lat = EXCLUDED.latest_lat, " +
+                            "latest_lon = EXCLUDED.latest_lon, " +
+                            "latest_alt = EXCLUDED.latest_alt, " +
+                            "updated_at = now() " +
+                            "WHERE NOT (oscar_obs_latest.observation_id = EXCLUDED.observation_id " +
+                            "AND EXISTS (SELECT 1 FROM oscar_obs_overlay ov " +
+                            "  WHERE ov.store_key = oscar_obs_latest.store_key " +
+                            "    AND ov.id_scope = oscar_obs_latest.id_scope " +
+                            "    AND ov.observation_id = oscar_obs_latest.observation_id)) " +
+                            "AND (oscar_obs_latest.phenomenon_time IS NULL " +
+                            "OR (EXCLUDED.phenomenon_time IS NOT NULL AND (" +
+                            "EXCLUDED.phenomenon_time > oscar_obs_latest.phenomenon_time " +
+                            "OR (EXCLUDED.phenomenon_time = oscar_obs_latest.phenomenon_time " +
+                            "AND EXCLUDED.observation_id >= oscar_obs_latest.observation_id))))")) {
+                for (StreamLatestCandidate lat : latestCandidates) {
+                    String schemaHash = schemaHashByDs.get(lat.dataStreamId());
+                    if (schemaHash == null)
+                        continue;
+                    SpatialEnvelopeExtractor.SpatialPoint point = SpatialEnvelopeExtractor.extractPoint(lat.resultJson());
+                    latStmt.setString(1, storeKey);
+                    latStmt.setInt(2, idScope);
+                    latStmt.setLong(3, lat.dataStreamId());
+                    latStmt.setObject(4, generation.id());
+                    latStmt.setLong(5, lat.observationId());
+                    if (lat.foiId() == null) latStmt.setNull(6, Types.BIGINT); else latStmt.setLong(6, lat.foiId());
+                    if (lat.phenomenonTime() == null) latStmt.setNull(7, Types.TIMESTAMP_WITH_TIMEZONE); else UtcJdbcTime.setInstant(latStmt, 7, lat.phenomenonTime());
+                    if (lat.resultTime() == null) latStmt.setNull(8, Types.TIMESTAMP_WITH_TIMEZONE); else UtcJdbcTime.setInstant(latStmt, 8, lat.resultTime());
+                    latStmt.setString(9, lat.resultJson());
+                    latStmt.setString(10, schemaHash);
+                    latStmt.setString(11, generation.profile());
+                    setNullableDouble(latStmt, 12, point != null ? point.lat() : null);
+                    setNullableDouble(latStmt, 13, point != null ? point.lon() : null);
+                    setNullableDouble(latStmt, 14, point != null ? point.alt() : null);
+                    latStmt.addBatch();
+                }
+                latStmt.executeBatch();
+            }
         }
     }
 
@@ -2298,7 +2729,7 @@ public final class ArchiveCatalog {
             if (!oldAutoCommit)
                 connection.setAutoCommit(true);
             try (Statement statement = connection.createStatement()) {
-                if (resourceConfig.isParquetPrimary()) {
+                if (resourceConfig.enabled) {
                     deduplicateSingletonParentRows(statement, observations, dataStreams);
                     statement.execute("REINDEX TABLE CONCURRENTLY " + observations);
                     statement.execute("REINDEX TABLE CONCURRENTLY oscar_obs_stage_owner");
@@ -2359,7 +2790,7 @@ public final class ArchiveCatalog {
             if (!oldAutoCommit)
                 connection.setAutoCommit(true);
             try (Statement statement = connection.createStatement()) {
-                if (resourceConfig.isParquetPrimary()) {
+                if (resourceConfig.enabled) {
                     deduplicateSingletonParentRows(statement, observations, dataStreams);
                     statement.execute("VACUUM (FULL, ANALYZE) oscar_obs_stage_owner");
                 }
@@ -2801,37 +3232,39 @@ public final class ArchiveCatalog {
             }
         }
         for (ArchiveGeneration generation : stillPending) {
-            try (Connection connection = connections.open()) {
-                boolean oldAutoCommit = connection.getAutoCommit();
-                connection.setAutoCommit(false);
-                try {
-                    Path normalizedRoot = archiveRoot.toAbsolutePath().normalize();
-                    Path parquetPath = normalizedRoot.resolve(generation.objectPath()).normalize();
-                    if (!parquetPath.startsWith(normalizedRoot))
-                        throw new IllegalStateException("Archive object path escapes root");
-                    ResultTimeBounds bounds = stageExportedRows(connection, parquetPath, generation);
-                    if (bounds.minResultTime() != null || bounds.maxResultTime() != null) {
-                        try (PreparedStatement updateBounds = connection.prepareStatement(
-                                "UPDATE oscar_archive_generation " +
-                                        "SET min_result_time = COALESCE(min_result_time, ?), " +
-                                        "max_result_time = COALESCE(max_result_time, ?) " +
-                                        "WHERE id=? AND store_key=? AND id_scope=?")) {
-                            UtcJdbcTime.setInstant(updateBounds, 1, bounds.minResultTime());
-                            UtcJdbcTime.setInstant(updateBounds, 2, bounds.maxResultTime());
-                            updateBounds.setObject(3, generation.id());
-                            updateBounds.setString(4, storeKey);
-                            updateBounds.setInt(5, idScope);
-                            updateBounds.executeUpdate();
+            try {
+                Path normalizedRoot = archiveRoot.toAbsolutePath().normalize();
+                Path parquetPath = normalizedRoot.resolve(generation.objectPath()).normalize();
+                if (!parquetPath.startsWith(normalizedRoot))
+                    throw new IllegalStateException("Archive object path escapes root");
+                StagedExportSummary staged = stageExportedRows(parquetPath, generation, false);
+                try (Connection connection = connections.open()) {
+                    boolean oldAutoCommit = connection.getAutoCommit();
+                    connection.setAutoCommit(false);
+                    try {
+                        if (staged.minResultTime() != null || staged.maxResultTime() != null) {
+                            try (PreparedStatement updateBounds = connection.prepareStatement(
+                                    "UPDATE oscar_archive_generation " +
+                                            "SET min_result_time = COALESCE(min_result_time, ?), " +
+                                            "max_result_time = COALESCE(max_result_time, ?) " +
+                                            "WHERE id=? AND store_key=? AND id_scope=?")) {
+                                UtcJdbcTime.setInstant(updateBounds, 1, staged.minResultTime());
+                                UtcJdbcTime.setInstant(updateBounds, 2, staged.maxResultTime());
+                                updateBounds.setObject(3, generation.id());
+                                updateBounds.setString(4, storeKey);
+                                updateBounds.setInt(5, idScope);
+                                updateBounds.executeUpdate();
+                            }
                         }
+                        populateGenerationSummariesAndLatest(connection, generation, staged);
+                        markGenerationsBackfillFlag(connection, List.of(generation.id()), BACKFILL_FLAG_GEN_SUMMARY);
+                        connection.commit();
+                        backfilled++;
+                    } catch (Exception ignored) {
+                        connection.rollback();
+                    } finally {
+                        connection.setAutoCommit(oldAutoCommit);
                     }
-                    populateGenerationSummariesAndLatest(connection, generation, bounds.ocrByStream());
-                    markGenerationsBackfillFlag(connection, List.of(generation.id()), BACKFILL_FLAG_GEN_SUMMARY);
-                    connection.commit();
-                    backfilled++;
-                } catch (Exception ignored) {
-                    connection.rollback();
-                } finally {
-                    connection.setAutoCommit(oldAutoCommit);
                 }
             } catch (Exception ignored) {
                 // Best-effort background backfill; skips missing/corrupt test fixtures.
@@ -3228,6 +3661,12 @@ public final class ArchiveCatalog {
     }
 
     public Optional<Instant> latestWindowEnd(long dataStreamId) {
+        long epochBefore = generationEpoch();
+        long nowNanos = System.nanoTime();
+        CachedWindowEnd cached = latestWindowEndByStreamCache.get(dataStreamId);
+        if (cached != null && cached.epoch() == epochBefore && nowNanos < cached.expiresAtNanos()) {
+            return cached.value();
+        }
         try (Connection connection = connections.open(); PreparedStatement statement = connection.prepareStatement(
                 "SELECT max(g.window_end) FROM oscar_archive_generation g " +
                         "JOIN oscar_archive_schema s ON s.generation_id=g.id " +
@@ -3237,9 +3676,22 @@ public final class ArchiveCatalog {
             statement.setInt(2, idScope);
             statement.setLong(3, dataStreamId);
             try (ResultSet result = statement.executeQuery()) {
-                if (!result.next()) return Optional.empty();
-                Instant value = UtcJdbcTime.getInstant(result, 1);
-                return value == null ? Optional.empty() : Optional.of(value);
+                Optional<Instant> value;
+                if (!result.next()) {
+                    value = Optional.empty();
+                } else {
+                    Instant instant = UtcJdbcTime.getInstant(result, 1);
+                    value = instant == null ? Optional.empty() : Optional.of(instant);
+                }
+                if (generationEpoch() == epochBefore) {
+                    if (latestWindowEndByStreamCache.size() >= LATEST_WINDOW_END_CACHE_MAX_ENTRIES) {
+                        latestWindowEndByStreamCache.clear();
+                    }
+                    latestWindowEndByStreamCache.put(
+                            dataStreamId,
+                            new CachedWindowEnd(value, epochBefore, System.nanoTime() + LATEST_WINDOW_END_CACHE_TTL_NANOS));
+                }
+                return value;
             }
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot inspect datastream archive high-water mark", e);
@@ -3270,15 +3722,33 @@ public final class ArchiveCatalog {
      * cold identity probe for an out-of-order add and never skips one.
      */
     public Optional<Instant> latestWindowEnd() {
+        long epochBefore = generationEpoch();
+        long nowNanos = System.nanoTime();
+        CachedWindowEnd cached = globalLatestWindowEndCache;
+        if (cached != null && cached.epoch() == epochBefore && nowNanos < cached.expiresAtNanos()) {
+            return cached.value();
+        }
         try (Connection connection = connections.open(); PreparedStatement statement = connection.prepareStatement(
                 "SELECT max(window_end) FROM oscar_archive_generation " +
                         "WHERE store_key=? AND id_scope=? AND state IN ('ACTIVE','SEALED')")) {
             statement.setString(1, storeKey);
             statement.setInt(2, idScope);
             try (ResultSet result = statement.executeQuery()) {
-                if (!result.next()) return Optional.empty();
-                Instant value = UtcJdbcTime.getInstant(result, 1);
-                return value == null ? Optional.empty() : Optional.of(value);
+                Optional<Instant> value;
+                if (!result.next()) {
+                    value = Optional.empty();
+                } else {
+                    Instant instant = UtcJdbcTime.getInstant(result, 1);
+                    if (instant != null) {
+                        advanceConservativeMaxActivatedWindowEnd(instant);
+                    }
+                    value = instant == null ? Optional.empty() : Optional.of(instant);
+                }
+                if (generationEpoch() == epochBefore) {
+                    globalLatestWindowEndCache = new CachedWindowEnd(
+                            value, epochBefore, System.nanoTime() + LATEST_WINDOW_END_CACHE_TTL_NANOS);
+                }
+                return value;
             }
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot inspect archive high-water mark", e);
@@ -3348,38 +3818,6 @@ public final class ArchiveCatalog {
         }
     }
 
-    public List<ArchiveGeneration> readyForHotDeletion(Instant activatedBefore) {
-        return readyForHotDeletion(activatedBefore, 10);
-    }
-
-    public List<ArchiveGeneration> readyForHotDeletion(Instant activatedBefore, int limit) {
-        if (limit < 1)
-            throw new IllegalArgumentException("Hot-deletion generation limit must be positive");
-        List<ArchiveGeneration> generations = new ArrayList<>();
-        String sql = "SELECT g.id, g.profile, g.window_start, g.window_end, g.object_path, g.sha256, " +
-                "g.row_count, g.min_id, g.max_id, g.state, g.parity_verified, g.max_result_time, g.min_result_time " +
-                "FROM oscar_archive_generation g WHERE g.store_key=? AND g.id_scope=? " +
-                "AND g.state='ACTIVE' AND g.parity_verified=true " +
-                "AND g.activated_at <= ? AND NOT EXISTS (SELECT 1 FROM oscar_retention_hold h " +
-                "WHERE h.store_key=g.store_key AND h.id_scope=g.id_scope AND h.released_at IS NULL " +
-                "AND h.subject_type='ARCHIVE_GENERATION' AND h.subject_id=g.id::text) " +
-                "ORDER BY g.activated_at LIMIT ?";
-        try (Connection connection = connections.open(); PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setString(1, storeKey);
-            statement.setInt(2, idScope);
-            UtcJdbcTime.setInstant(statement, 3, activatedBefore);
-            statement.setInt(4, limit);
-            try (ResultSet result = statement.executeQuery()) {
-                while (result.next()) {
-                    generations.add(readGeneration(result));
-                }
-            }
-        } catch (SQLException e) {
-            throw new IllegalStateException("Cannot list generations ready for hot deletion", e);
-        }
-        return generations;
-    }
-
     public List<ArchiveGeneration> unverifiedGenerations(int limit) {
         List<ArchiveGeneration> generations = new ArrayList<>();
         String sql = "SELECT id, profile, window_start, window_end, object_path, sha256, row_count, min_id, max_id, state, parity_verified, max_result_time, min_result_time " +
@@ -3419,6 +3857,7 @@ public final class ArchiveCatalog {
                         throw new IllegalStateException("Generation is not eligible to seal: " + generationId);
                 }
                 connection.commit();
+                invalidateGenerationCaches();
             } catch (Exception error) {
                 connection.rollback();
                 throw error;
@@ -3906,10 +4345,12 @@ public final class ArchiveCatalog {
         }
         try (PreparedStatement latestUpdate = connection.prepareStatement(
                 "UPDATE oscar_obs_latest SET generation_id=?, foi_id=?, phenomenon_time=?, " +
-                        "result_time=?, result_json=?::jsonb, schema_json=?::jsonb, updated_at=now() " +
+                        "result_time=?, result_json=?::jsonb, schema_json=NULL, schema_sha256=?, " +
+                        "latest_lat=?, latest_lon=?, latest_alt=?, updated_at=now() " +
                         "WHERE store_key=? AND id_scope=? AND datastream_id=? AND observation_id=?")) {
             for (OverlayBatchItem item : items) {
                 ArchivedObservation observation = item.observation();
+                SpatialEnvelopeExtractor.SpatialPoint point = SpatialEnvelopeExtractor.extractPoint(observation.resultJson());
                 latestUpdate.setObject(1, item.generationId());
                 if (observation.foiId() == null)
                     latestUpdate.setNull(2, java.sql.Types.BIGINT);
@@ -3924,15 +4365,19 @@ public final class ArchiveCatalog {
                 else
                     UtcJdbcTime.setInstant(latestUpdate, 4, observation.resultTime());
                 latestUpdate.setString(5, observation.resultJson());
-                latestUpdate.setString(6, item.schemaJson());
-                latestUpdate.setString(7, storeKey);
-                latestUpdate.setInt(8, idScope);
-                latestUpdate.setLong(9, observation.dataStreamId());
-                latestUpdate.setLong(10, observation.id());
+                latestUpdate.setString(6, item.schemaSha256());
+                setNullableDouble(latestUpdate, 7, point != null ? point.lat() : null);
+                setNullableDouble(latestUpdate, 8, point != null ? point.lon() : null);
+                setNullableDouble(latestUpdate, 9, point != null ? point.alt() : null);
+                latestUpdate.setString(10, storeKey);
+                latestUpdate.setInt(11, idScope);
+                latestUpdate.setLong(12, observation.dataStreamId());
+                latestUpdate.setLong(13, observation.id());
                 latestUpdate.addBatch();
             }
             latestUpdate.executeBatch();
         }
+        invalidateMutationBreakdownCache();
     }
 
     public void upsertOverlay(UUID generationId, ArchivedObservation observation, String schemaJson) {
@@ -3946,6 +4391,7 @@ public final class ArchiveCatalog {
                 lockForMutation(connection, observation.id());
                 upsertOverlay(connection, generationId, observation, schemaJson, schemaHash);
                 connection.commit();
+                invalidateMutationBreakdownCache();
                 recordPersistedSchemaBlobHashes(List.of(schemaHash));
             } catch (Exception error) {
                 connection.rollback();
@@ -4100,6 +4546,42 @@ public final class ArchiveCatalog {
      * Returns separate active/sealed overlay and observation tombstone counts
      * affecting the requested {@code dataStreams} (or all streams when {@code null}).
      */
+    /**
+     * Returns separate active/sealed overlay and observation tombstone counts
+     * affecting the requested {@code dataStreams} (or all streams when {@code null})
+     * with a short 2-second TTL cache invalidated immediately across all
+     * {@link ArchiveCatalog} instances in the same store namespace whenever an
+     * overlay, tombstone, activation, compaction, or deletion commits.
+     */
+    public MutationCounts countObservationMutationBreakdownCached(Set<Long> dataStreams) {
+        if (dataStreams != null && dataStreams.isEmpty())
+            return new MutationCounts(0L, 0L);
+        Set<Long> cacheKey = dataStreams == null ? ALL_STREAMS_CACHE_KEY : Set.copyOf(dataStreams);
+        long epochBefore = mutationEpoch();
+        long nowNanos = System.nanoTime();
+        CachedMutationCounts cached = mutationBreakdownCache.get(cacheKey);
+        if (cached != null && cached.epoch() == epochBefore && nowNanos < cached.expiresAtNanos()) {
+            return cached.counts();
+        }
+        MutationCounts counts = countObservationMutationBreakdown(dataStreams);
+        if (mutationEpoch() == epochBefore) {
+            if (mutationBreakdownCache.size() >= MUTATION_BREAKDOWN_CACHE_MAX_ENTRIES) {
+                mutationBreakdownCache.clear();
+            }
+            mutationBreakdownCache.put(
+                    cacheKey,
+                    new CachedMutationCounts(
+                            counts,
+                            epochBefore,
+                            System.nanoTime() + MUTATION_BREAKDOWN_CACHE_TTL_NANOS));
+        }
+        return counts;
+    }
+
+    /**
+     * Returns separate active/sealed overlay and observation tombstone counts
+     * affecting the requested {@code dataStreams} (or all streams when {@code null}).
+     */
     public MutationCounts countObservationMutationBreakdown(Set<Long> dataStreams) {
         if (dataStreams != null && dataStreams.isEmpty())
             return new MutationCounts(0L, 0L);
@@ -4169,7 +4651,8 @@ public final class ArchiveCatalog {
                 "COALESCE(overlay_row.phenomenon_time, latest.phenomenon_time), " +
                 "COALESCE(overlay_row.result_time, latest.result_time), " +
                 "COALESCE(overlay_row.result_json, latest.result_json)::text, " +
-                "COALESCE(overlay_row.schema_json, overlay_schema_blob.schema_json, latest.schema_json)::text, " +
+                "COALESCE(overlay_row.schema_json, overlay_schema_blob.schema_json, " +
+                "latest.schema_json, latest_schema_blob.schema_json)::text, " +
                 "CASE WHEN overlay_row.observation_id IS NOT NULL THEN 'OVERLAY' ELSE latest.profile END " +
                 "FROM oscar_obs_latest latest " +
                 "JOIN oscar_archive_generation g ON g.id=latest.generation_id " +
@@ -4178,6 +4661,8 @@ public final class ArchiveCatalog {
                 "AND overlay_row.observation_id=latest.observation_id " +
                 "LEFT JOIN oscar_archive_schema_blob overlay_schema_blob " +
                 "ON overlay_schema_blob.schema_sha256=overlay_row.schema_sha256 " +
+                "LEFT JOIN oscar_archive_schema_blob latest_schema_blob " +
+                "ON latest_schema_blob.schema_sha256=latest.schema_sha256 " +
                 "WHERE latest.store_key=? AND latest.id_scope=? " +
                 "AND latest.datastream_id=ANY (?::bigint[]) " +
                 "AND g.store_key=latest.store_key AND g.id_scope=latest.id_scope " +
@@ -5455,6 +5940,7 @@ public final class ArchiveCatalog {
                 }
                 update.executeBatch();
                 connection.commit();
+                invalidateMutationBreakdownCache();
             } catch (Exception error) {
                 connection.rollback();
                 throw error;
@@ -5728,16 +6214,12 @@ public final class ArchiveCatalog {
      */
     public long countTieredRecords(String observationTable) {
         String observations = safeIdentifier(observationTable);
-        String overlap = resourceConfig.isParquetPrimary()
-                ? "overlap AS (SELECT count(*)::bigint count FROM " + observations + " o " +
+        String overlap = "overlap AS (SELECT count(*)::bigint count FROM " + observations + " o " +
                 "JOIN oscar_obs_stage_owner owner ON owner.store_key=? AND owner.id_scope=? " +
                 "AND owner.observation_id=o.id " +
                 "JOIN oscar_archive_generation g ON g.id=owner.generation_id " +
                 "WHERE g.store_key=owner.store_key AND g.id_scope=owner.id_scope " +
-                "AND g.state IN ('ACTIVE','SEALED')), "
-                : "overlap AS (SELECT count(*)::bigint count FROM " + observations + " o " +
-                "JOIN oscar_archive_generation g ON g.id=o.archivegenerationid " +
-                "WHERE g.store_key=? AND g.id_scope=? AND g.state IN ('ACTIVE','SEALED')), ";
+                "AND g.state IN ('ACTIVE','SEALED')), ";
         String sql = "WITH cold AS (" +
                 "SELECT COALESCE(sum(row_count), 0)::bigint count FROM oscar_archive_generation " +
                 "WHERE store_key=? AND id_scope=? AND state IN ('ACTIVE','SEALED')), " +
@@ -5807,6 +6289,7 @@ public final class ArchiveCatalog {
                 }
                 deleteFromLatestIfPresent(connection, observationId);
                 connection.commit();
+                invalidateMutationBreakdownCache();
             } catch (Exception error) {
                 connection.rollback();
                 throw error;
@@ -5933,6 +6416,7 @@ public final class ArchiveCatalog {
             int inserted = statement.executeUpdate();
             if (inserted == 1) {
                 deleteFromLatestIfPresent(connection, observationId);
+                invalidateMutationBreakdownCache();
                 return true;
             }
         }
@@ -6126,6 +6610,7 @@ public final class ArchiveCatalog {
                     tbStmt.executeBatch();
                 }
                 connection.commit();
+                invalidateMutationBreakdownCache();
             } catch (Exception e) {
                 connection.rollback();
                 throw e;
@@ -6394,7 +6879,330 @@ public final class ArchiveCatalog {
             long rs350NeutronAlarmCount,
             long alarmCategoryGammaCount,
             long alarmCategoryNeutronCount,
-            OcrBloomFilter.Snapshot ocrSnapshot) {}
+            OcrBloomFilter.Snapshot ocrSnapshot,
+            SpatialEnvelopeExtractor.SpatialBounds spatialBounds) {
+        public StreamSummaryCounters(
+                long rowCount,
+                long gammaAlarmCount,
+                long neutronAlarmCount,
+                long gammaNeutronAlarmCount,
+                long nonAlarmOccupancyCount,
+                long gammaTrueCount,
+                long neutronTrueCount,
+                long anyAlarmCount,
+                long unadjudicatedAlarmCount,
+                long adjudicatedAlarmCount,
+                long unadjudicatedGammaAlarmCount,
+                long unadjudicatedNeutronAlarmCount,
+                long unadjudicatedGammaNeutronAlarmCount,
+                long adjudicatedGammaAlarmCount,
+                long adjudicatedNeutronAlarmCount,
+                long adjudicatedGammaNeutronAlarmCount,
+                long gammaHighFaultCount,
+                long gammaLowFaultCount,
+                long neutronFaultCount,
+                long neutronHighFaultCount,
+                long extendedOccupancyFaultCount,
+                long tamperTrueCount,
+                long rs350GammaAlarmCount,
+                long rs350NeutronAlarmCount,
+                long alarmCategoryGammaCount,
+                long alarmCategoryNeutronCount,
+                OcrBloomFilter.Snapshot ocrSnapshot) {
+            this(rowCount, gammaAlarmCount, neutronAlarmCount, gammaNeutronAlarmCount,
+                    nonAlarmOccupancyCount, gammaTrueCount, neutronTrueCount, anyAlarmCount,
+                    unadjudicatedAlarmCount, adjudicatedAlarmCount,
+                    unadjudicatedGammaAlarmCount, unadjudicatedNeutronAlarmCount, unadjudicatedGammaNeutronAlarmCount,
+                    adjudicatedGammaAlarmCount, adjudicatedNeutronAlarmCount, adjudicatedGammaNeutronAlarmCount,
+                    gammaHighFaultCount, gammaLowFaultCount, neutronFaultCount, neutronHighFaultCount,
+                    extendedOccupancyFaultCount, tamperTrueCount, rs350GammaAlarmCount, rs350NeutronAlarmCount,
+                    alarmCategoryGammaCount, alarmCategoryNeutronCount, ocrSnapshot, null);
+        }
+    }
+
+    /**
+     * Latest known WGS-84 spatial observation for a datastream from {@code oscar_obs_latest},
+     * supporting sub-millisecond situational awareness, mobile detector tracking, and
+     * external CoT/TAK tactical feed fan-out without opening cold Parquet files.
+     */
+    public record LatestSpatialPosition(
+            long dataStreamId,
+            UUID generationId,
+            long observationId,
+            Long foiId,
+            Instant phenomenonTime,
+            Instant resultTime,
+            double lat,
+            double lon,
+            Double alt,
+            String resultJson) {}
+
+    /**
+     * Lists active/sealed archive generations that have at least one datastream
+     * whose stored WGS-84 spatial envelope intersects the requested bounding box.
+     * Supports both standard ({@code minLon <= maxLon}) and antimeridian-crossing
+     * ({@code minLon > maxLon}) bounding boxes. Generations without spatial bounds
+     * are pruned in PostgreSQL without opening DuckDB or Parquet files.
+     */
+    public List<ArchiveGeneration> listGenerationsIntersectingBbox(
+            Set<Long> dataStreamIds,
+            Instant start,
+            Instant end,
+            double minLat,
+            double maxLat,
+            double minLon,
+            double maxLon) {
+        if (!Double.isFinite(minLat) || !Double.isFinite(maxLat)
+                || !Double.isFinite(minLon) || !Double.isFinite(maxLon)
+                || minLat < -90.0 || maxLat > 90.0 || minLat > maxLat
+                || minLon < -180.0 || minLon > 180.0 || maxLon < -180.0 || maxLon > 180.0) {
+            throw new IllegalArgumentException("Invalid WGS-84 bounding box");
+        }
+        if (dataStreamIds != null && dataStreamIds.isEmpty())
+            return List.of();
+        if (start != null && end != null && !start.isBefore(end))
+            return List.of();
+        boolean filterStreams = dataStreamIds != null;
+        boolean crossesAntimeridian = minLon > maxLon;
+        String lonPredicate = crossesAntimeridian
+                ? "(s.max_lon >= ? OR s.min_lon <= ?)"
+                : "(s.max_lon >= ? AND s.min_lon <= ?)";
+        StringBuilder sql = new StringBuilder(
+                "SELECT g.id, g.profile, g.window_start, g.window_end, g.object_path, g.sha256, " +
+                "g.row_count, g.min_id, g.max_id, g.state, g.parity_verified, g.max_result_time, g.min_result_time " +
+                "FROM oscar_archive_generation g " +
+                "WHERE g.store_key=? AND g.id_scope=? AND g.state IN ('ACTIVE','SEALED') ");
+        if (end != null)
+            sql.append("AND g.window_start < ? ");
+        if (start != null)
+            sql.append("AND g.window_end > ? ");
+        sql.append("AND EXISTS (SELECT 1 FROM oscar_archive_schema s WHERE s.generation_id=g.id ")
+                .append("AND s.min_lat IS NOT NULL AND s.max_lat IS NOT NULL ")
+                .append("AND s.min_lon IS NOT NULL AND s.max_lon IS NOT NULL ")
+                .append("AND s.max_lat >= ? AND s.min_lat <= ? AND ")
+                .append(lonPredicate);
+        if (filterStreams)
+            sql.append(" AND s.datastream_id = ANY (?::bigint[])");
+        sql.append(") ORDER BY g.window_start, g.id");
+
+        List<ArchiveGeneration> out = new ArrayList<>();
+        try (Connection connection = connections.open()) {
+            boolean oldReadOnly = connection.isReadOnly();
+            connection.setReadOnly(true);
+            java.sql.Array streamArray = filterStreams
+                    ? connection.createArrayOf("bigint", dataStreamIds.toArray(Long[]::new))
+                    : null;
+            try (PreparedStatement stmt = connection.prepareStatement(sql.toString())) {
+                int p = 1;
+                stmt.setString(p++, storeKey);
+                stmt.setInt(p++, idScope);
+                if (end != null)
+                    UtcJdbcTime.setInstant(stmt, p++, end);
+                if (start != null)
+                    UtcJdbcTime.setInstant(stmt, p++, start);
+                stmt.setDouble(p++, minLat);
+                stmt.setDouble(p++, maxLat);
+                stmt.setDouble(p++, minLon);
+                stmt.setDouble(p++, maxLon);
+                if (streamArray != null)
+                    stmt.setArray(p, streamArray);
+                try (ResultSet rs = stmt.executeQuery()) {
+                    while (rs.next()) {
+                        out.add(readGeneration(rs));
+                    }
+                }
+            } finally {
+                if (streamArray != null)
+                    streamArray.free();
+                connection.setReadOnly(oldReadOnly);
+            }
+            return out;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot query archive generations by spatial bounding box", e);
+        }
+    }
+
+    /**
+     * Conservatively prunes candidate generations whose matching stream schemas
+     * all carry non-null WGS-84 spatial bounds strictly disjoint from the
+     * requested bounding box (including antimeridian wrap). Generations with
+     * {@code NULL} spatial bounds (non-spatial fixed portals or legacy schemas)
+     * are preserved so no matching observation can ever be falsely pruned.
+     */
+    public List<ArchiveGeneration> pruneDisjointSpatialGenerations(
+            List<ArchiveGeneration> candidates,
+            Set<Long> dataStreamIds,
+            double minLat,
+            double maxLat,
+            double minLon,
+            double maxLon) {
+        if (candidates == null || candidates.isEmpty())
+            return List.of();
+        if (!Double.isFinite(minLat) || !Double.isFinite(maxLat)
+                || !Double.isFinite(minLon) || !Double.isFinite(maxLon)
+                || minLat < -90.0 || maxLat > 90.0 || minLat > maxLat
+                || minLon < -180.0 || minLon > 180.0 || maxLon < -180.0 || maxLon > 180.0) {
+            return candidates;
+        }
+        if (dataStreamIds != null && dataStreamIds.isEmpty())
+            return List.of();
+        boolean filterStreams = dataStreamIds != null;
+        boolean crossesAntimeridian = minLon > maxLon;
+        String lonPredicate = crossesAntimeridian
+                ? "(s.max_lon >= ? OR s.min_lon <= ?)"
+                : "(s.max_lon >= ? AND s.min_lon <= ?)";
+        StringBuilder sql = new StringBuilder(
+                "SELECT DISTINCT s.generation_id FROM oscar_archive_schema s " +
+                "WHERE s.generation_id = ANY (?::uuid[]) ");
+        if (filterStreams)
+            sql.append("AND s.datastream_id = ANY (?::bigint[]) ");
+        sql.append("AND (s.min_lat IS NULL OR s.max_lat IS NULL OR s.min_lon IS NULL OR s.max_lon IS NULL ")
+                .append("OR (s.max_lat >= ? AND s.min_lat <= ? AND ").append(lonPredicate).append("))");
+        UUID[] candidateIds = candidates.stream().map(ArchiveGeneration::id).distinct().toArray(UUID[]::new);
+        Set<UUID> kept = new HashSet<>(candidateIds.length * 2);
+        try (Connection connection = connections.open()) {
+            boolean oldReadOnly = connection.isReadOnly();
+            connection.setReadOnly(true);
+            java.sql.Array genArray = connection.createArrayOf("uuid", candidateIds);
+            java.sql.Array streamArray = filterStreams
+                    ? connection.createArrayOf("bigint", dataStreamIds.toArray(Long[]::new))
+                    : null;
+            try (PreparedStatement stmt = connection.prepareStatement(sql.toString())) {
+                int p = 1;
+                stmt.setArray(p++, genArray);
+                if (streamArray != null)
+                    stmt.setArray(p++, streamArray);
+                stmt.setDouble(p++, minLat);
+                stmt.setDouble(p++, maxLat);
+                stmt.setDouble(p++, minLon);
+                stmt.setDouble(p, maxLon);
+                try (ResultSet rs = stmt.executeQuery()) {
+                    while (rs.next()) {
+                        kept.add(rs.getObject(1, UUID.class));
+                    }
+                }
+            } finally {
+                freeQuietly(genArray);
+                freeQuietly(streamArray);
+                connection.setReadOnly(oldReadOnly);
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot prune disjoint spatial archive generations", e);
+        }
+        if (kept.size() == candidateIds.length)
+            return candidates;
+        List<ArchiveGeneration> filtered = new ArrayList<>(kept.size());
+        for (ArchiveGeneration gen : candidates) {
+            if (kept.contains(gen.id()))
+                filtered.add(gen);
+        }
+        return filtered;
+    }
+
+    /**
+     * Returns the latest non-tombstoned spatial positions recorded in
+     * {@code oscar_obs_latest}, optionally filtered by datastream IDs and/or
+     * a WGS-84 bounding box.
+     */
+    public List<LatestSpatialPosition> selectLatestSpatialPositions(
+            Set<Long> dataStreamIds,
+            Double minLat,
+            Double maxLat,
+            Double minLon,
+            Double maxLon) {
+        if (dataStreamIds != null && dataStreamIds.isEmpty())
+            return List.of();
+        boolean hasAnyBbox = minLat != null || maxLat != null || minLon != null || maxLon != null;
+        if (hasAnyBbox) {
+            if (minLat == null || maxLat == null || minLon == null || maxLon == null
+                    || !Double.isFinite(minLat) || !Double.isFinite(maxLat)
+                    || !Double.isFinite(minLon) || !Double.isFinite(maxLon)
+                    || minLat < -90.0 || maxLat > 90.0 || minLat > maxLat
+                    || minLon < -180.0 || minLon > 180.0 || maxLon < -180.0 || maxLon > 180.0) {
+                throw new IllegalArgumentException("Invalid WGS-84 bounding box");
+            }
+        }
+        boolean filterStreams = dataStreamIds != null;
+        StringBuilder sql = new StringBuilder(
+                "SELECT latest.datastream_id, " +
+                "COALESCE(ov.generation_id, latest.generation_id), " +
+                "latest.observation_id, " +
+                "COALESCE(ov.foi_id, latest.foi_id), " +
+                "COALESCE(ov.phenomenon_time, latest.phenomenon_time), " +
+                "COALESCE(ov.result_time, latest.result_time), " +
+                "latest.latest_lat, latest.latest_lon, latest.latest_alt, " +
+                "COALESCE(ov.result_json, latest.result_json)::text " +
+                "FROM oscar_obs_latest latest " +
+                "JOIN oscar_archive_generation g ON g.id = latest.generation_id " +
+                "LEFT JOIN oscar_obs_overlay ov ON ov.store_key = latest.store_key " +
+                "AND ov.id_scope = latest.id_scope AND ov.observation_id = latest.observation_id " +
+                "WHERE latest.store_key=? AND latest.id_scope=? " +
+                "AND g.store_key = latest.store_key AND g.id_scope = latest.id_scope " +
+                "AND g.state IN ('ACTIVE','SEALED') " +
+                "AND latest.latest_lat IS NOT NULL AND latest.latest_lon IS NOT NULL " +
+                "AND NOT EXISTS (SELECT 1 FROM oscar_tombstone t " +
+                "JOIN oscar_archive_generation tg ON tg.id = t.generation_id " +
+                "WHERE t.store_key = latest.store_key AND t.id_scope = latest.id_scope " +
+                "AND t.subject_type = 'OBSERVATION' AND t.subject_id = latest.observation_id::text " +
+                "AND tg.store_key = t.store_key AND tg.id_scope = t.id_scope " +
+                "AND tg.state IN ('ACTIVE','SEALED')) ");
+        if (filterStreams)
+            sql.append("AND latest.datastream_id = ANY (?::bigint[]) ");
+        if (hasAnyBbox) {
+            sql.append("AND latest.latest_lat >= ? AND latest.latest_lat <= ? ");
+            if (minLon > maxLon)
+                sql.append("AND (latest.latest_lon >= ? OR latest.latest_lon <= ?) ");
+            else
+                sql.append("AND latest.latest_lon >= ? AND latest.latest_lon <= ? ");
+        }
+        sql.append("ORDER BY COALESCE(ov.phenomenon_time, latest.phenomenon_time) DESC NULLS LAST, latest.observation_id DESC");
+
+        List<LatestSpatialPosition> out = new ArrayList<>();
+        try (Connection connection = connections.open()) {
+            boolean oldReadOnly = connection.isReadOnly();
+            connection.setReadOnly(true);
+            java.sql.Array streamArray = filterStreams
+                    ? connection.createArrayOf("bigint", dataStreamIds.toArray(Long[]::new))
+                    : null;
+            try (PreparedStatement stmt = connection.prepareStatement(sql.toString())) {
+                int p = 1;
+                stmt.setString(p++, storeKey);
+                stmt.setInt(p++, idScope);
+                if (streamArray != null)
+                    stmt.setArray(p++, streamArray);
+                if (hasAnyBbox) {
+                    stmt.setDouble(p++, minLat);
+                    stmt.setDouble(p++, maxLat);
+                    stmt.setDouble(p++, minLon);
+                    stmt.setDouble(p, maxLon);
+                }
+                try (ResultSet rs = stmt.executeQuery()) {
+                    while (rs.next()) {
+                        double altVal = rs.getDouble(9);
+                        Double alt = rs.wasNull() ? null : altVal;
+                        out.add(new LatestSpatialPosition(
+                                rs.getLong(1),
+                                rs.getObject(2, UUID.class),
+                                rs.getLong(3),
+                                rs.getObject(4, Long.class),
+                                UtcJdbcTime.getInstant(rs, 5),
+                                UtcJdbcTime.getInstant(rs, 6),
+                                rs.getDouble(7),
+                                rs.getDouble(8),
+                                alt,
+                                rs.getString(10)));
+                    }
+                }
+            } finally {
+                if (streamArray != null)
+                    streamArray.free();
+                connection.setReadOnly(oldReadOnly);
+            }
+            return out;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot read latest spatial positions", e);
+        }
+    }
 
     public record StreamLatestCandidate(
             long dataStreamId,
@@ -7312,7 +8120,12 @@ public final class ArchiveCatalog {
                         markGenDeleting.executeUpdate();
                     }
 
+                    for (CompactedGenerationActivation target : targetActivations) {
+                        advanceConservativeMaxActivatedWindowEnd(target.generation().end());
+                    }
                     connection.commit();
+                    invalidateGenerationCaches();
+                    invalidateMutationBreakdownCache();
                     if (overlaysToDelete.size() >= OVERLAY_POST_COMPACTION_VACUUM_MIN_DELETED) {
                         vacuumOverlayBestEffort(connection);
                     }
@@ -7434,8 +8247,9 @@ public final class ArchiveCatalog {
                         "gamma_high_fault_count, gamma_low_fault_count, neutron_fault_count, neutron_high_fault_count, extended_occupancy_fault_count, " +
                         "tamper_true_count, rs350_gamma_alarm_count, rs350_neutron_alarm_count, " +
                         "alarm_category_gamma_count, alarm_category_neutron_count, " +
-                        "ocr_bloom, ocr_min_norm, ocr_max_norm) " +
-                        "VALUES (?, ?, ?, true, " + SCHEMA_SUMMARY_VERSION_COMPACT + "::smallint, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
+                        "ocr_bloom, ocr_min_norm, ocr_max_norm, min_lat, max_lat, min_lon, max_lon) " +
+                        "VALUES (?, ?, ?, true, " + SCHEMA_SUMMARY_VERSION_COMPACT + "::smallint, " +
+                        "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
             Set<String> insertedBlobs = new HashSet<>();
             for (SchemaSnapshot schema : schemas) {
                 StreamSummaryCounters stats = summaries.get(schema.dataStreamId());
@@ -7447,46 +8261,8 @@ public final class ArchiveCatalog {
                     blobStmt.setString(2, schema.json());
                     blobStmt.addBatch();
                 }
-                int p = 1;
-                schemaStmt.setObject(p++, generation.id());
-                schemaStmt.setLong(p++, schema.dataStreamId());
-                schemaStmt.setString(p++, schemaHash);
-                schemaStmt.setLong(p++, stats.rowCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.gammaAlarmCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.neutronAlarmCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.gammaNeutronAlarmCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.nonAlarmOccupancyCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.gammaTrueCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.neutronTrueCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.anyAlarmCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.unadjudicatedAlarmCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.adjudicatedAlarmCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.unadjudicatedGammaAlarmCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.unadjudicatedNeutronAlarmCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.unadjudicatedGammaNeutronAlarmCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.adjudicatedGammaAlarmCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.adjudicatedNeutronAlarmCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.adjudicatedGammaNeutronAlarmCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.gammaHighFaultCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.gammaLowFaultCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.neutronFaultCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.neutronHighFaultCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.extendedOccupancyFaultCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.tamperTrueCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.rs350GammaAlarmCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.rs350NeutronAlarmCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.alarmCategoryGammaCount());
-                setNullablePositiveLong(schemaStmt, p++, stats.alarmCategoryNeutronCount());
-                OcrBloomFilter.Snapshot ocr = stats.ocrSnapshot();
-                schemaStmt.setBytes(p++, ocr != null ? ocr.bloomBytes() : OcrBloomFilter.EMPTY_INDEXED_SENTINEL);
-                if (ocr == null || ocr.minNorm() == null)
-                    schemaStmt.setNull(p++, Types.VARCHAR);
-                else
-                    schemaStmt.setString(p++, ocr.minNorm());
-                if (ocr == null || ocr.maxNorm() == null)
-                    schemaStmt.setNull(p, Types.VARCHAR);
-                else
-                    schemaStmt.setString(p, ocr.maxNorm());
+                bindSchemaSummaryInsert(schemaStmt, generation.id(), schema.dataStreamId(), schemaHash,
+                        stats, false, true);
                 schemaStmt.addBatch();
             }
             blobStmt.executeBatch();
@@ -7528,15 +8304,33 @@ public final class ArchiveCatalog {
         }
 
         if (latestCandidates != null && !latestCandidates.isEmpty()) {
-            Map<Long, String> schemaByDs = new HashMap<>(schemas.size() * 2);
+            Map<Long, String> schemaHashByDs = new HashMap<>(schemas.size() * 2);
+            Map<String, String> blobsByHash = new HashMap<>();
             for (SchemaSnapshot s : schemas) {
-                schemaByDs.put(s.dataStreamId(), s.json());
+                if (s.json() == null)
+                    continue;
+                String hash = sha256Hex(s.json());
+                schemaHashByDs.put(s.dataStreamId(), hash);
+                blobsByHash.putIfAbsent(hash, s.json());
+            }
+            if (!blobsByHash.isEmpty()) {
+                try (PreparedStatement blobStmt = connection.prepareStatement(
+                        "INSERT INTO oscar_archive_schema_blob(schema_sha256, schema_json) " +
+                                "VALUES (?, ?::jsonb) ON CONFLICT (schema_sha256) DO NOTHING")) {
+                    for (Map.Entry<String, String> entry : blobsByHash.entrySet()) {
+                        blobStmt.setString(1, entry.getKey());
+                        blobStmt.setString(2, entry.getValue());
+                        blobStmt.addBatch();
+                    }
+                    blobStmt.executeBatch();
+                }
             }
             try (PreparedStatement latStmt = connection.prepareStatement(
                     "INSERT INTO oscar_obs_latest(" +
                             "store_key, id_scope, datastream_id, generation_id, observation_id, " +
-                            "foi_id, phenomenon_time, result_time, result_json, schema_json, profile, updated_at) " +
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?, now()) " +
+                            "foi_id, phenomenon_time, result_time, result_json, schema_json, schema_sha256, profile, " +
+                            "latest_lat, latest_lon, latest_alt, updated_at) " +
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, NULL, ?, ?, ?, ?, ?, now()) " +
                             "ON CONFLICT (store_key, id_scope, datastream_id) DO UPDATE SET " +
                             "generation_id = EXCLUDED.generation_id, " +
                             "observation_id = EXCLUDED.observation_id, " +
@@ -7544,8 +8338,12 @@ public final class ArchiveCatalog {
                             "phenomenon_time = EXCLUDED.phenomenon_time, " +
                             "result_time = EXCLUDED.result_time, " +
                             "result_json = EXCLUDED.result_json, " +
-                            "schema_json = EXCLUDED.schema_json, " +
+                            "schema_json = NULL, " +
+                            "schema_sha256 = EXCLUDED.schema_sha256, " +
                             "profile = EXCLUDED.profile, " +
+                            "latest_lat = EXCLUDED.latest_lat, " +
+                            "latest_lon = EXCLUDED.latest_lon, " +
+                            "latest_alt = EXCLUDED.latest_alt, " +
                             "updated_at = now() " +
                             "WHERE oscar_obs_latest.profile <> 'OVERLAY' " +
                             "AND NOT EXISTS (SELECT 1 FROM oscar_obs_overlay ov " +
@@ -7561,9 +8359,10 @@ public final class ArchiveCatalog {
                     if ((tombstonedIds != null && tombstonedIds.contains(lat.observationId())) ||
                             (liveOverlayIds != null && liveOverlayIds.contains(lat.observationId())))
                         continue;
-                    String schemaJson = schemaByDs.get(lat.dataStreamId());
-                    if (schemaJson == null)
+                    String schemaHash = schemaHashByDs.get(lat.dataStreamId());
+                    if (schemaHash == null)
                         continue;
+                    SpatialEnvelopeExtractor.SpatialPoint point = SpatialEnvelopeExtractor.extractPoint(lat.resultJson());
                     latStmt.setString(1, storeKey);
                     latStmt.setInt(2, idScope);
                     latStmt.setLong(3, lat.dataStreamId());
@@ -7582,8 +8381,11 @@ public final class ArchiveCatalog {
                     else
                         UtcJdbcTime.setInstant(latStmt, 8, lat.resultTime());
                     latStmt.setString(9, lat.resultJson());
-                    latStmt.setString(10, schemaJson);
+                    latStmt.setString(10, schemaHash);
                     latStmt.setString(11, generation.profile());
+                    setNullableDouble(latStmt, 12, point != null ? point.lat() : null);
+                    setNullableDouble(latStmt, 13, point != null ? point.lon() : null);
+                    setNullableDouble(latStmt, 14, point != null ? point.alt() : null);
                     latStmt.addBatch();
                 }
                 latStmt.executeBatch();
@@ -7683,6 +8485,10 @@ public final class ArchiveCatalog {
                     }
                 }
                 connection.commit();
+                if (deleted > 0) {
+                    invalidateGenerationCaches();
+                    invalidateMutationBreakdownCache();
+                }
                 return deleted > 0;
             } catch (Exception e) {
                 connection.rollback();
@@ -7847,6 +8653,8 @@ public final class ArchiveCatalog {
                     }
                 }
                 connection.commit();
+                invalidateGenerationCaches();
+                invalidateMutationBreakdownCache();
                 return new TelemetryPressureRetirementResult(selectedGenIds.size(), queuedBytes);
             } catch (Exception e) {
                 connection.rollback();

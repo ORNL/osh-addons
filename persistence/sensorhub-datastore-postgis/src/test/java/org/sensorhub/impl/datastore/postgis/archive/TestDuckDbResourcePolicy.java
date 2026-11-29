@@ -32,7 +32,9 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -1014,6 +1016,77 @@ public class TestDuckDbResourcePolicy {
                     bgDone.await(5, TimeUnit.SECONDS));
             assertNull("Queued background query should succeed after export closes", bgError.get());
         }
+    }
+
+    @Test
+    public void readSessionPoolReusesHealthyConnectionsAndDiscardsDirtyOrUnhealthySessions() throws Exception {
+        Path temporaryRoot = temporary.newFolder("read-pool-spill").toPath();
+        TieredArchiveConfig config = config(temporaryRoot);
+        DuckDbResourcePolicy.closeIdlePoolForTesting();
+        try {
+            java.sql.Connection firstConn;
+            Path firstOpDir;
+            try (DuckDbResourcePolicy.Session s1 = DuckDbResourcePolicy.open(config, "cold-query")) {
+                firstConn = s1.connection();
+                firstOpDir = s1.operationDirectory();
+                try (Statement st = firstConn.createStatement();
+                     ResultSet rs = st.executeQuery("SELECT 42")) {
+                    assertTrue(rs.next());
+                    assertEquals(42, rs.getInt(1));
+                }
+            }
+            assertFalse("Operation scratch dir must be deleted on session close", Files.exists(firstOpDir));
+            assertEquals("Healthy read session should return to idle pool",
+                    1, DuckDbResourcePolicy.idlePoolSizeForTesting());
+
+            // Second read session with matching config reuses exact connection with a fresh scratch dir.
+            java.sql.Connection secondConn;
+            Path secondOpDir;
+            try (DuckDbResourcePolicy.Session s2 = DuckDbResourcePolicy.open(config, "cold-query")) {
+                secondConn = s2.connection();
+                secondOpDir = s2.operationDirectory();
+                assertSame("Pooled DuckDB read connection must be reused", firstConn, secondConn);
+                assertNotEquals("Each session must receive a fresh operation directory", firstOpDir, secondOpDir);
+                assertTrue(Files.isDirectory(secondOpDir));
+                assertEquals("Pooled connection should be checked out", 0, DuckDbResourcePolicy.idlePoolSizeForTesting());
+                try (Statement st = secondConn.createStatement()) {
+                    assertEquals(secondOpDir.toAbsolutePath().normalize().toString(),
+                            textSetting(st, "temp_directory"));
+                    // Contaminate the session with a user table -> must be discarded on close.
+                    st.execute("CREATE TABLE dirty_user_state (id INT)");
+                }
+            }
+            assertFalse(Files.exists(secondOpDir));
+            assertEquals("Session with user-created tables must be discarded instead of pooled",
+                    0, DuckDbResourcePolicy.idlePoolSizeForTesting());
+            assertTrue("Discarded dirty connection must be closed", secondConn.isClosed());
+
+            // Unhealthy session is also discarded rather than returned to pool.
+            java.sql.Connection thirdConn;
+            try (DuckDbResourcePolicy.Session s3 = DuckDbResourcePolicy.open(config, "cold-query")) {
+                thirdConn = s3.connection();
+                assertNotSame("Fresh connection must be opened after dirty discard", secondConn, thirdConn);
+                s3.markUnhealthy();
+            }
+            assertEquals(0, DuckDbResourcePolicy.idlePoolSizeForTesting());
+            assertTrue(thirdConn.isClosed());
+
+            // Concurrent read sessions return up to 2 idle connections, and file-backed sessions never enter the pool.
+            try (DuckDbResourcePolicy.Session a = DuckDbResourcePolicy.open(config, "cold-query");
+                 DuckDbResourcePolicy.Session b = DuckDbResourcePolicy.open(config, "cold-query")) {
+                assertNotSame(a.connection(), b.connection());
+            }
+            assertEquals(2, DuckDbResourcePolicy.idlePoolSizeForTesting());
+
+            try (DuckDbResourcePolicy.Session fileBacked = DuckDbResourcePolicy.openFileBacked(config, "export")) {
+                assertTrue(Files.isDirectory(fileBacked.operationDirectory()));
+                assertTrue("openFileBacked should trim idle pool to preserve memory budget",
+                        DuckDbResourcePolicy.idlePoolSizeForTesting() <= 1);
+            }
+        } finally {
+            DuckDbResourcePolicy.closeIdlePoolForTesting();
+        }
+        assertEquals(0, DuckDbResourcePolicy.idlePoolSizeForTesting());
     }
 
     private static long byteSetting(Statement statement, String name) throws Exception {
