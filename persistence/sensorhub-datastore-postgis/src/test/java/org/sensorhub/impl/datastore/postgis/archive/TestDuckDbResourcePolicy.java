@@ -1084,9 +1084,9 @@ public class TestDuckDbResourcePolicy {
                         DuckDbResourcePolicy.idlePoolSizeForTesting() <= 1);
             }
 
-            // Verification sessions read mutable .partial paths and must bypass pooling and parquet_metadata_cache.
+            // Verification and pre-commit activation sessions must bypass pooling and parquet_metadata_cache.
             DuckDbResourcePolicy.closeIdlePoolForTesting();
-            for (String verifyOp : new String[]{"export-verify", "compaction-verify"}) {
+            for (String verifyOp : new String[]{"export-verify", "compaction-verify", "activation-stage", "parity-verify"}) {
                 java.sql.Connection verifyConn;
                 try (DuckDbResourcePolicy.Session verify = DuckDbResourcePolicy.open(config, verifyOp);
                      Statement stmt = verify.connection().createStatement()) {

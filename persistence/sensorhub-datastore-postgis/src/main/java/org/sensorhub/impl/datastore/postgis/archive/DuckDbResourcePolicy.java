@@ -80,14 +80,17 @@ final class DuckDbResourcePolicy {
     }
 
     /**
-     * Verification reads mutable {@code .partial} files whose deterministic path can be
-     * reused when a failed job retries within the same second. Verification therefore must
-     * never borrow pooled connections or enable {@code parquet_metadata_cache}, guaranteeing
-     * genuine cold on-disk footer and row-count validation.
+     * Verification and pre-commit activation read mutable {@code .partial} files,
+     * uncommitted deterministic generation paths that can be reused when a failed job
+     * retries within the same second, or hot-vs-cold cryptographic parity targets.
+     * These operations must never borrow pooled connections or enable
+     * {@code parquet_metadata_cache}, guaranteeing genuine cold on-disk reads.
      */
-    private static boolean isVerificationOperation(String operation) {
+    private static boolean bypassesReadPool(String operation) {
         return "export-verify".equals(operation)
-                || "compaction-verify".equals(operation);
+                || "compaction-verify".equals(operation)
+                || "activation-stage".equals(operation)
+                || "parity-verify".equals(operation);
     }
 
     static Session open(TieredArchiveConfig config, String operation) throws Exception {
@@ -152,7 +155,7 @@ final class DuckDbResourcePolicy {
                 connection = openFreshConnection(
                         "jdbc:duckdb:" + operationDirectory.resolve("work.duckdb"),
                         config, operationDirectory, true);
-            } else if (isVerificationOperation(operation)) {
+            } else if (bypassesReadPool(operation)) {
                 connection = openFreshConnection("jdbc:duckdb:", config, operationDirectory, false);
             } else {
                 poolKey = new ReadPoolKey(
