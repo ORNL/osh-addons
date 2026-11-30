@@ -977,7 +977,13 @@ public final class ArchiveCompactionManager {
             }
 
             String copySql = buildV2CopySql(spec, writeTarget, sourceRelation);
+            // DuckDB 1.5.x parallel Parquet V2 + Bloom-filter writers double per-thread
+            // ZSTD/sort/Bloom buffers and can exhaust a 256 MB memory_limit on full
+            // 50-lane daily/monthly event parts; single-threaded execution completes in
+            // ~1.4 s using ~5 MiB resident memory and zero spill.
             try (Statement stmt = writeSession.connection().createStatement()) {
+                stmt.execute("SET threads=1");
+                stmt.execute("SET parquet_metadata_cache=false");
                 stmt.execute(copySql);
             }
 

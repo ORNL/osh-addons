@@ -17,7 +17,6 @@ package org.sensorhub.impl.datastore.postgis.store.feature;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import net.postgis.jdbc.PGbox2d;
-import org.apache.commons.text.StringSubstitutor;
 import org.locationtech.jts.geom.Geometry;
 import org.locationtech.jts.io.WKBWriter;
 import org.postgresql.util.PGobject;
@@ -47,6 +46,7 @@ import java.sql.*;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
+import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
@@ -64,6 +64,8 @@ public abstract class PostgisBaseFeatureStoreImpl
 
     private static final Logger logger = LoggerFactory.getLogger(PostgisBaseFeatureStoreImpl.class);
     protected final Lock lock = new ReentrantLock();
+    protected final Lock batchCommitLock = new ReentrantLock();
+    protected final ConcurrentLinkedDeque<PreparedFeatureWrite> pendingFeatureBatch = new ConcurrentLinkedDeque<>();
     public ThreadLocal<WKBWriter> threadLocalWriter = ThreadLocal.withInitial(WKBWriter::new);
     public static final int BATCH_SIZE = 500;
     private PostgisObsStoreImpl obsStore;
@@ -147,65 +149,116 @@ public abstract class PostgisBaseFeatureStoreImpl
         return new PostgisFeatureKey(parentID, internalID, validStartTime);
     }
 
+    public static final class PreparedFeatureWrite {
+        public final long id;
+        public final long parentId;
+        public final byte[] geometryWkb;
+        public final String validTimeRange;
+        public final String featureJson;
+
+        public PreparedFeatureWrite(long id, long parentId, byte[] geometryWkb, String validTimeRange, String featureJson) {
+            this.id = id;
+            this.parentId = parentId;
+            this.geometryWkb = geometryWkb;
+            this.validTimeRange = validTimeRange;
+            this.featureJson = featureJson;
+        }
+    }
+
     public FeatureKey addOrUpdate(FeatureKey featureKey, BigId parentID, V value) throws DataStoreException {
         parentCache.invalidate(featureKey.getInternalID().getIdAsLong());
-        if (useBatch) {
-            try {
-                String sqlQuery = fillAddOrUpdateStatement(featureKey, parentID, value);
-                this.connectionManager.addBatch(sqlQuery);
-                this.connectionManager.tryCommit();
-                cache.put(featureKey, value);
-            } catch (Exception e) {
-                throw new DataStoreException("Cannot insert feature " + value.getName());
-            }
-        } else {
-            try (Connection connection = this.connectionManager.getConnection()) {
-                try (Statement statement = connection.createStatement()) {
-                    String sqlQuery = fillAddOrUpdateStatement(featureKey, parentID, value);
-                    statement.executeUpdate(sqlQuery);
+        try {
+            PreparedFeatureWrite prepared = prepareFeatureWrite(featureKey, parentID, value);
+            if (useBatch) {
+                pendingFeatureBatch.add(prepared);
+                if (pendingFeatureBatch.size() >= BATCH_SIZE) {
+                    commitFeatureBatch();
                 }
-            } catch (SQLException | IOException e) {
-                e.printStackTrace();
-                throw new DataStoreException("Cannot insert feature " + value.getName());
+                cache.put(featureKey, value);
+            } else {
+                try (Connection connection = this.connectionManager.getConnection();
+                     PreparedStatement statement = connection.prepareStatement(queryBuilder.addOrUpdateByIdPreparedQuery())) {
+                    bindPreparedFeatureWrite(statement, prepared);
+                    statement.executeUpdate();
+                }
             }
+        } catch (SQLException | IOException e) {
+            logger.error("Cannot insert feature {}", value.getName(), e);
+            throw new DataStoreException("Cannot insert feature " + value.getName(), e);
         }
         return featureKey;
     }
 
-    private String fillAddOrUpdateStatement(FeatureKey featureKey, BigId parentID, V value) throws SQLException, IOException {
-        Map<String, Object> values = new HashMap<>();
-
-        values.put("1","'"+featureKey.getInternalID().getIdAsLong()+"'::int8");
-        // statements for INSERT - parentId
-        var parentId = 0L;
-        if(featureKey instanceof PostgisFeatureKey) {
+    protected PreparedFeatureWrite prepareFeatureWrite(FeatureKey featureKey, BigId parentID, V value) throws SQLException, IOException {
+        long id = featureKey.getInternalID().getIdAsLong();
+        long parentId = 0L;
+        if (featureKey instanceof PostgisFeatureKey) {
             parentId = ((PostgisFeatureKey) featureKey).getParentID();
         } else if (parentID != null && parentID != BigId.NONE) {
             parentId = parentID.getIdAsLong();
         }
 
-        values.put("2", "'"+parentId+"'::int8");
+        byte[] geom = null;
         if (value.getGeometry() != null) {
             Geometry geometry = PostgisUtils.toJTSGeometry(value.getGeometry());
-            byte[] geom = threadLocalWriter.get().write(geometry);
-            String byteaGeom = PostgisUtils.convertBytesToBytea(geom);
-            values.put("3", "'"+byteaGeom+"'::bytea"); // insert
-            values.put("6", "'"+byteaGeom+"'::bytea"); // update
-        } else {
-            values.put("3", "NULL");
-            values.put("6", "NULL");
+            geom = threadLocalWriter.get().write(geometry);
         }
 
         PGobject pgValidTimeRange = this.createPGobjectValidTimeRange(featureKey, value);
-        values.put("4", "'"+pgValidTimeRange.getValue()+"'");
-        values.put("7", "'"+pgValidTimeRange.getValue()+"'");
+        String featureJson = this.writeFeature(value);
+        return new PreparedFeatureWrite(id, parentId, geom, pgValidTimeRange.getValue(), featureJson);
+    }
 
-        String feature = this.writeFeature(value);
-        values.put("5", "'"+feature+"'");
-        values.put("8", "'"+feature+"'");
-        StringSubstitutor sub = new StringSubstitutor(values);
+    public static void bindPreparedFeatureWrite(PreparedStatement ps, PreparedFeatureWrite write) throws SQLException {
+        ps.setLong(1, write.id);
+        ps.setLong(2, write.parentId);
+        if (write.geometryWkb != null) {
+            ps.setBytes(3, write.geometryWkb);
+        } else {
+            ps.setNull(3, Types.BINARY);
+        }
+        ps.setString(4, write.validTimeRange);
+        ps.setString(5, write.featureJson);
+    }
 
-        return sub.replace(queryBuilder.addOrUpdateByIdQuery());
+    protected void commitFeatureBatch() throws DataStoreException {
+        if (pendingFeatureBatch.isEmpty()) {
+            return;
+        }
+
+        List<PreparedFeatureWrite> batch = new ArrayList<>();
+        batchCommitLock.lock();
+        try {
+            PreparedFeatureWrite next;
+            while ((next = pendingFeatureBatch.poll()) != null) {
+                batch.add(next);
+            }
+            if (batch.isEmpty()) {
+                return;
+            }
+            try (Connection connection = this.connectionManager.getConnection();
+                 PreparedStatement statement = connection.prepareStatement(queryBuilder.addOrUpdateByIdPreparedQuery())) {
+                for (PreparedFeatureWrite item : batch) {
+                    bindPreparedFeatureWrite(statement, item);
+                    statement.addBatch();
+                }
+                statement.executeBatch();
+            } catch (SQLException e) {
+                // Re-queue failed items at the front so callers can retry on transient errors.
+                for (int i = batch.size() - 1; i >= 0; i--) {
+                    pendingFeatureBatch.addFirst(batch.get(i));
+                }
+                throw new DataStoreException("Cannot commit batched features", e);
+            }
+        } finally {
+            batchCommitLock.unlock();
+        }
+    }
+
+    @Override
+    public void commit() throws DataStoreException {
+        commitFeatureBatch();
+        super.commit();
     }
 
     public Stream<Entry<FeatureKey, V>> selectEntries(F filter, Set<VF> fields) {

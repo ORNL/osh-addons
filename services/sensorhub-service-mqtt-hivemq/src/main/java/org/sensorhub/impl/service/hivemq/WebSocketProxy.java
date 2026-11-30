@@ -14,12 +14,15 @@ Copyright (C) 2022 Sensia Software LLC. All Rights Reserved.
 
 package org.sensorhub.impl.service.hivemq;
 
+import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.StandardSocketOptions;
 import java.net.SocketAddress;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.channels.AsynchronousCloseException;
 import java.nio.channels.AsynchronousSocketChannel;
 import java.nio.channels.ClosedChannelException;
@@ -47,17 +50,27 @@ import org.slf4j.Logger;
  */
 public class WebSocketProxy implements WebSocketListener
 {
+    private static final int MQTT_PACKET_TYPE_CONNECT = 0x10;
+    private static final int MQTT_CONNECT_FLAG_USERNAME = 0x80;
+    private static final int MQTT_CONNECT_FLAG_PASSWORD = 0x40;
+    private static final int MAX_CONNECT_BUFFER_BYTES = 64 * 1024;
+
     final InetSocketAddress mqttHost;
     final Logger log;
     final String userID;
     Session session;
     volatile AsynchronousSocketChannel mqttSocket;
+    volatile InetAddress localMqttAddress;
+    volatile String activeProxyToken;
     ByteBuffer socketReadBuffer;
     CompletionHandler<Integer, Void> socketReadHandler;
     CompletionHandler<Integer, Void> socketWriteHandler;
 
     private final Queue<ByteBuffer> writeQueue = new ConcurrentLinkedQueue<>();
     private final AtomicBoolean writeInProgress = new AtomicBoolean(false);
+    private final Object connectLock = new Object();
+    private volatile boolean connectProcessed = false;
+    private ByteArrayOutputStream connectBuffer;
     
     
     WebSocketProxy(InetSocketAddress mqttHost, String userID, Logger logger)
@@ -120,10 +133,11 @@ public class WebSocketProxy implements WebSocketListener
                 mqttSocket.connect(mqttHost).get();
                 SocketAddress localAddress = mqttSocket.getLocalAddress();
                 if (localAddress instanceof InetSocketAddress)
-                    WebSocketProxyAuth.register(((InetSocketAddress)localAddress).getAddress(), userID);
+                    this.localMqttAddress = ((InetSocketAddress)localAddress).getAddress();
             }
             catch (Exception e)
             {
+                revokeActiveProxyToken();
                 WebSocketUtils.closeSession(session, StatusCode.SERVER_ERROR, "Cannot connect to MQTT backend", log);
                 return;
             }
@@ -207,6 +221,12 @@ public class WebSocketProxy implements WebSocketListener
     {
         try
         {
+            revokeActiveProxyToken();
+            synchronized (connectLock)
+            {
+                connectBuffer = null;
+                connectProcessed = true;
+            }
             writeQueue.clear();
             AsynchronousSocketChannel sock = mqttSocket;
             mqttSocket = null;
@@ -227,16 +247,214 @@ public class WebSocketProxy implements WebSocketListener
     }
 
 
+    private void revokeActiveProxyToken()
+    {
+        String token = activeProxyToken;
+        if (token != null)
+        {
+            activeProxyToken = null;
+            WebSocketProxyAuth.revoke(token);
+        }
+    }
+
+
     @Override
     public void onWebSocketBinary(byte[] payload, int offset, int len) {
         AsynchronousSocketChannel sock = mqttSocket;
-        if (sock == null || !sock.isOpen())
+        if (sock == null || !sock.isOpen() || len <= 0)
             return;
+
+        if (!connectProcessed) {
+            byte[] readyToSend = null;
+            synchronized (connectLock) {
+                if (!connectProcessed) {
+                    if (connectBuffer == null)
+                        connectBuffer = new ByteArrayOutputStream(Math.max(len, 256));
+                    connectBuffer.write(payload, offset, len);
+                    byte[] accumulated = connectBuffer.toByteArray();
+
+                    int connectEnd = inspectMqttConnectPacketEnd(accumulated);
+                    if (connectEnd == 0) {
+                        // Incomplete MQTT CONNECT header/payload; wait for next frame unless oversized
+                        if (accumulated.length > MAX_CONNECT_BUFFER_BYTES) {
+                            readyToSend = accumulated;
+                            connectBuffer = null;
+                            connectProcessed = true;
+                        } else {
+                            return;
+                        }
+                    } else if (connectEnd < 0) {
+                        // Not a valid CONNECT packet; forward as-is without injecting any proxy token
+                        readyToSend = accumulated;
+                        connectBuffer = null;
+                        connectProcessed = true;
+                    } else {
+                        byte[] connectPacket = Arrays.copyOf(accumulated, connectEnd);
+                        byte[] rewrittenConnect = injectProxyTokenIntoConnect(connectPacket);
+                        if (connectEnd < accumulated.length) {
+                            int trailingLen = accumulated.length - connectEnd;
+                            readyToSend = new byte[rewrittenConnect.length + trailingLen];
+                            System.arraycopy(rewrittenConnect, 0, readyToSend, 0, rewrittenConnect.length);
+                            System.arraycopy(accumulated, connectEnd, readyToSend, rewrittenConnect.length, trailingLen);
+                        } else {
+                            readyToSend = rewrittenConnect;
+                        }
+                        connectBuffer = null;
+                        connectProcessed = true;
+                    }
+                }
+            }
+            if (readyToSend != null) {
+                writeQueue.add(ByteBuffer.wrap(readyToSend));
+                tryWrite();
+                return;
+            }
+        }
 
         ByteBuffer buf = ByteBuffer.wrap(Arrays.copyOfRange(payload, offset, offset + len));
 
         writeQueue.add(buf);
         tryWrite();
+    }
+
+
+    /**
+     * Determines the byte length of an MQTT CONNECT packet at the start of {@code data}.
+     *
+     * @return total CONNECT packet length (&gt; 0) if complete, {@code 0} if more bytes are needed,
+     *         or {@code -1} if the bytes do not represent a valid MQTT CONNECT packet.
+     */
+    static int inspectMqttConnectPacketEnd(byte[] data)
+    {
+        if (data == null || data.length < 2)
+            return 0;
+
+        if ((data[0] & 0xF0) != MQTT_PACKET_TYPE_CONNECT)
+            return -1;
+
+        int multiplier = 1;
+        int remainingLength = 0;
+        int idx = 1;
+        while (true)
+        {
+            if (idx >= data.length)
+                return 0;
+            if (idx > 4)
+                return -1;
+            int encodedByte = data[idx++] & 0xFF;
+            remainingLength += (encodedByte & 0x7F) * multiplier;
+            if ((encodedByte & 0x80) == 0)
+                break;
+            multiplier *= 128;
+        }
+
+        long totalLen = (long)idx + remainingLength;
+        if (totalLen > MAX_CONNECT_BUFFER_BYTES)
+            return -1;
+        if (data.length < totalLen)
+            return 0;
+
+        return (int)totalLen;
+    }
+
+
+    private byte[] injectProxyTokenIntoConnect(byte[] connectPacket)
+    {
+        if (userID == null || userID.isEmpty() || localMqttAddress == null)
+            return connectPacket;
+
+        return rewriteConnectWithProxyToken(connectPacket, () -> {
+            String token = WebSocketProxyAuth.register(localMqttAddress, userID);
+            if (token != null)
+                this.activeProxyToken = token;
+            return token;
+        });
+    }
+
+
+    /**
+     * Rewrites a username-less MQTT 3.1 / 3.1.1 / 5.0 CONNECT packet by setting the
+     * User Name flag and appending a single-use proxy token as the MQTT username.
+     * Leaves packets that already supply an explicit username or password untouched.
+     */
+    static byte[] rewriteConnectWithProxyToken(byte[] connectPacket, java.util.function.Supplier<String> tokenSupplier)
+    {
+        int totalLen = inspectMqttConnectPacketEnd(connectPacket);
+        if (totalLen <= 0 || totalLen != connectPacket.length)
+            return connectPacket;
+
+        int remLenBytes = 0;
+        int remainingLength = 0;
+        int multiplier = 1;
+        for (int i = 1; i <= 4 && i < connectPacket.length; i++)
+        {
+            int b = connectPacket[i] & 0xFF;
+            remainingLength += (b & 0x7F) * multiplier;
+            remLenBytes++;
+            if ((b & 0x80) == 0)
+                break;
+            multiplier *= 128;
+        }
+
+        int varHdrOffset = 1 + remLenBytes;
+        if (varHdrOffset + 2 > connectPacket.length)
+            return connectPacket;
+
+        int protoNameLen = ((connectPacket[varHdrOffset] & 0xFF) << 8) | (connectPacket[varHdrOffset + 1] & 0xFF);
+        int flagsOffset = varHdrOffset + 2 + protoNameLen + 1;
+        if (flagsOffset + 3 > connectPacket.length)
+            return connectPacket;
+
+        int connectFlags = connectPacket[flagsOffset] & 0xFF;
+        // Only inject proxy identity when client did not provide MQTT username/password credentials.
+        if ((connectFlags & (MQTT_CONNECT_FLAG_USERNAME | MQTT_CONNECT_FLAG_PASSWORD)) != 0)
+            return connectPacket;
+
+        String token = tokenSupplier.get();
+        if (token == null || token.isEmpty())
+            return connectPacket;
+
+        byte[] tokenBytes = token.getBytes(StandardCharsets.UTF_8);
+        if (tokenBytes.length > 0xFFFF)
+            return connectPacket;
+
+        int newRemainingLength = remainingLength + 2 + tokenBytes.length;
+        byte[] newRemLenEncoded = encodeMqttVarInt(newRemainingLength);
+
+        byte[] rewritten = new byte[1 + newRemLenEncoded.length + newRemainingLength];
+        int pos = 0;
+        rewritten[pos++] = connectPacket[0];
+        System.arraycopy(newRemLenEncoded, 0, rewritten, pos, newRemLenEncoded.length);
+        pos += newRemLenEncoded.length;
+
+        int bodyStartInRewritten = pos;
+        int oldBodyLen = connectPacket.length - varHdrOffset;
+        System.arraycopy(connectPacket, varHdrOffset, rewritten, pos, oldBodyLen);
+        rewritten[bodyStartInRewritten + (flagsOffset - varHdrOffset)] = (byte)(connectFlags | MQTT_CONNECT_FLAG_USERNAME);
+        pos += oldBodyLen;
+
+        rewritten[pos++] = (byte)((tokenBytes.length >> 8) & 0xFF);
+        rewritten[pos++] = (byte)(tokenBytes.length & 0xFF);
+        System.arraycopy(tokenBytes, 0, rewritten, pos, tokenBytes.length);
+        return rewritten;
+    }
+
+
+    private static byte[] encodeMqttVarInt(int value)
+    {
+        byte[] tmp = new byte[4];
+        int count = 0;
+        int v = value;
+        do
+        {
+            int encoded = v % 128;
+            v /= 128;
+            if (v > 0)
+                encoded |= 0x80;
+            tmp[count++] = (byte)encoded;
+        }
+        while (v > 0 && count < 4);
+        return Arrays.copyOf(tmp, count);
     }
 
     private void tryWrite() {
@@ -334,6 +552,7 @@ public class WebSocketProxy implements WebSocketListener
     @Override
     public void onWebSocketError(Throwable cause)
     {
+        revokeActiveProxyToken();
         if (isExpectedDisconnect(cause))
             log.debug("WebSocket client disconnected: {}", cause.toString());
         else

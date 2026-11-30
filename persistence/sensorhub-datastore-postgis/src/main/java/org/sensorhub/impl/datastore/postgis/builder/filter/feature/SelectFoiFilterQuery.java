@@ -47,35 +47,18 @@ public class SelectFoiFilterQuery extends BaseFeatureFilterQuery<IFeature, FoiFi
     //TODO: move to parent?
     protected void handleParentFilter(FeatureFilter parentFilter) {
         if (parentFilter != null) {
-            if (parentFilter.getInternalIDs() != null && !parentFilter.getInternalIDs().isEmpty()) {
-                addCondition(tableName+".parentId in (" +
-                        parentFilter.getInternalIDs().stream().map(bigId -> String.valueOf(bigId.getIdAsLong())).collect(Collectors.joining(",")) +
-                        ")");
-            }
-            this.filterQueryGenerator.addInnerJoin(this.tableName+" t1 ON "+this.tableName + ".parentId" + " = t1.id");
-
-            if(parentFilter.getUniqueIDs() != null) {
-                for(String uid: parentFilter.getUniqueIDs()) {
-                    this.filterQueryGenerator.addCondition("t1.data->'properties'->>'uid' = '"+uid+"'");
-                }
-            }
+            handleParentInternalIDs(parentFilter.getInternalIDs());
+            this.filterQueryGenerator.addInnerJoin(this.tableName + " t1 ON " + this.tableName + ".parentId = t1.id");
+            addParentUidCondition("t1.data->'properties'->>'uid'", parentFilter.getUniqueIDs());
         }
     }
 
     protected void handleParentFilter(SystemFilter parentFilter) {
         if (parentFilter != null) {
-            if (parentFilter.getInternalIDs() != null && !parentFilter.getInternalIDs().isEmpty()) {
-                addCondition(tableName+".parentId in (" +
-                        parentFilter.getInternalIDs().stream().map(bigId -> String.valueOf(bigId.getIdAsLong())).collect(Collectors.joining(",")) +
-                        ")");
-            }
-
-            if(parentFilter.getUniqueIDs() != null) {
-                this.filterQueryGenerator.addInnerJoin(this.tableName+" t1 ON "+this.tableName + ".parentId" + " = t1.id");
-
-                for(String uid: parentFilter.getUniqueIDs()) {
-                    this.filterQueryGenerator.addCondition("t1.data->'properties'->>'uid' = '"+uid+"'");
-                }
+            handleParentInternalIDs(parentFilter.getInternalIDs());
+            if (parentFilter.getUniqueIDs() != null && !parentFilter.getUniqueIDs().isEmpty()) {
+                this.filterQueryGenerator.addInnerJoin(this.tableName + " t1 ON " + this.tableName + ".parentId = t1.id");
+                addParentUidCondition("t1.data->'properties'->>'uid'", parentFilter.getUniqueIDs());
             }
         }
     }

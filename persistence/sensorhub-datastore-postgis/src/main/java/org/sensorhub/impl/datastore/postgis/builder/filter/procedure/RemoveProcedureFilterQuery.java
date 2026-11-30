@@ -49,16 +49,8 @@ public class RemoveProcedureFilterQuery extends BaseFeatureFilterQuery<IProcedur
 
     protected void handleParentFilter(ProcedureFilter parentFilter) {
         if (parentFilter != null) {
-            if (parentFilter.getInternalIDs() != null && !parentFilter.getInternalIDs().isEmpty()) {
-                addCondition(tableName+".parentId in (" +
-                        parentFilter.getInternalIDs().stream().map(bigId -> String.valueOf(bigId.getIdAsLong())).collect(Collectors.joining(",")) +
-                        ")");
-            }
-            if(parentFilter.getUniqueIDs() != null) {
-                for(String uid: parentFilter.getUniqueIDs()) {
-                    this.filterQueryGenerator.addCondition(this.tableName+".data->'properties'->>'uid' = '"+uid+"'");
-                }
-            }
+            handleParentInternalIDs(parentFilter.getInternalIDs());
+            addParentUidCondition(this.tableName + ".data->'properties'->>'uid'", parentFilter.getUniqueIDs());
         }
     }
 }

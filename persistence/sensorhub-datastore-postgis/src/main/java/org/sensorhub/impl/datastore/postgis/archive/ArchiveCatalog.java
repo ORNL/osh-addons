@@ -7542,13 +7542,16 @@ public final class ArchiveCatalog {
         Map<Long, SchemaSnapshot> schemasByStream = new HashMap<>();
         Map<Long, String> outputNameByStream = new HashMap<>();
         Map<UUID, Set<Long>> streamIdsByGen = new HashMap<>();
-        String sql = "SELECT s.generation_id, s.datastream_id, " +
-                "COALESCE(s.schema_json, blob.schema_json)::text AS schema_text, " +
-                "COALESCE(s.schema_json, blob.schema_json)->>'outputName' AS output_name " +
+        Map<String, List<Long>> streamIdsByHash = new HashMap<>();
+        Set<Long> queuedBlobStreams = new HashSet<>();
+        // Query 1: read compact (generation_id, datastream_id, schema_sha256) rows with no
+        // ORDER BY and no schema_blob join so PostgreSQL never spills repeated TOASTed schema
+        // JSON to temporary disk across multi-day generation batches.
+        String sql = "SELECT s.generation_id, s.datastream_id, s.schema_sha256, " +
+                "CASE WHEN s.schema_sha256 IS NULL THEN s.schema_json::text ELSE NULL END, " +
+                "CASE WHEN s.schema_sha256 IS NULL THEN s.schema_json->>'outputName' ELSE NULL END " +
                 "FROM oscar_archive_schema s " +
-                "LEFT JOIN oscar_archive_schema_blob blob ON blob.schema_sha256 = s.schema_sha256 " +
-                "WHERE s.generation_id = ANY (?::uuid[]) " +
-                "ORDER BY s.datastream_id";
+                "WHERE s.generation_id = ANY (?::uuid[])";
         try (Connection connection = connections.open()) {
             boolean oldReadOnly = connection.isReadOnly();
             connection.setReadOnly(true);
@@ -7559,14 +7562,46 @@ public final class ArchiveCatalog {
                     while (rs.next()) {
                         UUID genId = rs.getObject(1, UUID.class);
                         long dsId = rs.getLong(2);
-                        String schemaText = rs.getString(3);
-                        String outputName = rs.getString(4);
+                        String sha = rs.getString(3);
+                        String inlineSchema = rs.getString(4);
+                        String inlineOutputName = rs.getString(5);
                         if (genId != null)
                             streamIdsByGen.computeIfAbsent(genId, ignored -> new HashSet<>()).add(dsId);
-                        if (schemaText != null)
-                            schemasByStream.putIfAbsent(dsId, new SchemaSnapshot(dsId, schemaText));
-                        if (outputName != null && !outputName.isBlank())
-                            outputNameByStream.putIfAbsent(dsId, outputName);
+                        if (inlineSchema != null)
+                            schemasByStream.putIfAbsent(dsId, new SchemaSnapshot(dsId, inlineSchema));
+                        if (inlineOutputName != null && !inlineOutputName.isBlank())
+                            outputNameByStream.putIfAbsent(dsId, inlineOutputName);
+                        if (sha != null && !schemasByStream.containsKey(dsId) && queuedBlobStreams.add(dsId)) {
+                            streamIdsByHash.computeIfAbsent(sha, ignored -> new ArrayList<>()).add(dsId);
+                        }
+                    }
+                }
+                // Query 2: resolve each distinct schema_sha256 once via primary-key lookup.
+                if (!streamIdsByHash.isEmpty()) {
+                    java.sql.Array hashArray = connection.createArrayOf(
+                            "text", streamIdsByHash.keySet().toArray(String[]::new));
+                    try (PreparedStatement blobStmt = connection.prepareStatement(
+                            "SELECT schema_sha256, schema_json::text, schema_json->>'outputName' " +
+                                    "FROM oscar_archive_schema_blob WHERE schema_sha256 = ANY (?::text[])")) {
+                        blobStmt.setArray(1, hashArray);
+                        try (ResultSet blobRs = blobStmt.executeQuery()) {
+                            while (blobRs.next()) {
+                                String sha = blobRs.getString(1);
+                                String schemaText = blobRs.getString(2);
+                                String outputName = blobRs.getString(3);
+                                List<Long> dsIds = streamIdsByHash.get(sha);
+                                if (dsIds == null)
+                                    continue;
+                                for (Long dsId : dsIds) {
+                                    if (schemaText != null)
+                                        schemasByStream.putIfAbsent(dsId, new SchemaSnapshot(dsId, schemaText));
+                                    if (outputName != null && !outputName.isBlank())
+                                        outputNameByStream.putIfAbsent(dsId, outputName);
+                                }
+                            }
+                        }
+                    } finally {
+                        hashArray.free();
                     }
                 }
                 if (relationExists(connection, dataStreamTable)) {

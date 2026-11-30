@@ -48,33 +48,16 @@ public class RemoveFoiFilterQuery extends BaseFeatureFilterQuery<IFeature, FoiFi
     //TODO: move to parent?
     protected void handleParentFilter(FeatureFilter parentFilter) {
         if (parentFilter != null) {
-            if (parentFilter.getInternalIDs() != null && !parentFilter.getInternalIDs().isEmpty()) {
-                addCondition(tableName+".parentId in (" +
-                        parentFilter.getInternalIDs().stream().map(bigId -> String.valueOf(bigId.getIdAsLong())).collect(Collectors.joining(",")) +
-                        ")");
-            }
+            handleParentInternalIDs(parentFilter.getInternalIDs());
             this.filterQueryGenerator.addUsing(this.tableName);
-            if(parentFilter.getUniqueIDs() != null) {
-                for(String uid: parentFilter.getUniqueIDs()) {
-                    this.filterQueryGenerator.addCondition(this.tableName+".data->'properties'->>'uid' = '"+uid+"'");
-                }
-            }
+            addParentUidCondition(this.tableName + ".data->'properties'->>'uid'", parentFilter.getUniqueIDs());
         }
     }
 
     protected void handleParentFilter(SystemFilter parentFilter) {
         if (parentFilter != null) {
-            if (parentFilter.getInternalIDs() != null && !parentFilter.getInternalIDs().isEmpty()) {
-                addCondition(tableName+".parentId in (" +
-                        parentFilter.getInternalIDs().stream().map(bigId -> String.valueOf(bigId.getIdAsLong())).collect(Collectors.joining(",")) +
-                        ")");
-            }
-
-            if(parentFilter.getUniqueIDs() != null) {
-                for(String uid: parentFilter.getUniqueIDs()) {
-                    this.filterQueryGenerator.addCondition(this.tableName+".data->'properties'->>'uid' = '"+uid+"'");
-                }
-            }
+            handleParentInternalIDs(parentFilter.getInternalIDs());
+            addParentUidCondition(this.tableName + ".data->'properties'->>'uid'", parentFilter.getUniqueIDs());
         }
     }
 }

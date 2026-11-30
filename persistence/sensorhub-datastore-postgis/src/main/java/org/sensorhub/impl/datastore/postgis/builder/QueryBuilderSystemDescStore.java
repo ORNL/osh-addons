@@ -75,9 +75,17 @@ public class QueryBuilderSystemDescStore extends QueryBuilderBaseFeatureStore<IS
             return "CREATE INDEX "+this.getStoreTableName()+"_feature_uid_full_text_datastream_idx ON  "+this.getStoreTableName()+" USING GIN ((data->>'uniqueId') gin_trgm_ops)";
         }
 
+    @Override
     public String addOrUpdateByIdQuery() {
-        return this.insertFeatureByIdQuery()+" ON CONFLICT ((data->>'uniqueId'), "+VALID_TIME +") DO "+
-                "UPDATE SET "+GEOMETRY+" = (${6}), " +VALID_TIME+" = (${7}), data = (${8})  ";
+        return addOrUpdateByIdPreparedQuery();
+    }
+
+    @Override
+    public String addOrUpdateByIdPreparedQuery() {
+        return this.insertFeatureByIdPreparedQuery() +
+                " ON CONFLICT ((data->>'uniqueId'), " + VALID_TIME + ") DO " +
+                "UPDATE SET " + GEOMETRY + " = EXCLUDED." + GEOMETRY + ", " +
+                VALID_TIME + " = EXCLUDED." + VALID_TIME + ", data = EXCLUDED.data";
     }
 
     @Override

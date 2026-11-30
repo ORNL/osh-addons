@@ -69,12 +69,48 @@ public abstract class BaseFeatureFilterQuery<V extends IFeature,F extends Featur
         if (fullTextFilter != null) {
             // can use directly ~* for fast lookup
             // https://www.postgresql.org/docs/current/pgtrgm.html
-            if(fullTextFilter.getKeywords() != null) {
-                String sb = "(" + tableName + ".data->'properties'->>'description') ~* ?";
-                addCondition(sb);
-                addParameter("(" + fullTextFilter.getKeywords().stream().collect(Collectors.joining("|")) + ")");
+            if(fullTextFilter.getKeywords() != null && !fullTextFilter.getKeywords().isEmpty()) {
+                String escapedPattern = fullTextFilter.getKeywords().stream()
+                        .filter(k -> k != null && !k.isEmpty())
+                        .limit(32)
+                        .map(BaseFeatureFilterQuery::escapePostgresRegexLiteral)
+                        .collect(Collectors.joining("|"));
+                if (!escapedPattern.isEmpty()) {
+                    String sb = "(" + tableName + ".data->'properties'->>'description') ~* ?";
+                    addCondition(sb);
+                    addParameter("(" + escapedPattern + ")");
+                }
             }
         }
+    }
+
+    private static String escapePostgresRegexLiteral(String raw) {
+        StringBuilder out = new StringBuilder(raw.length() + 8);
+        int limit = Math.min(raw.length(), 128);
+        for (int i = 0; i < limit; i++) {
+            char c = raw.charAt(i);
+            switch (c) {
+                case '\\':
+                case '.':
+                case '*':
+                case '+':
+                case '?':
+                case '(':
+                case ')':
+                case '[':
+                case ']':
+                case '{':
+                case '}':
+                case '^':
+                case '$':
+                case '|':
+                    out.append('\\');
+                    // fall through
+                default:
+                    out.append(c);
+            }
+        }
+        return out.toString();
     }
 
     protected void handleSpatialFilter(SpatialFilter spatialFilter) {

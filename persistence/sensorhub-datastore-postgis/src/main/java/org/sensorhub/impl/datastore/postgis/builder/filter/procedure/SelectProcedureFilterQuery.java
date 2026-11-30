@@ -49,16 +49,10 @@ public class SelectProcedureFilterQuery extends BaseFeatureFilterQuery<IProcedur
 
     protected void handleParentFilter(ProcedureFilter parentFilter) {
         if (parentFilter != null) {
-            if (parentFilter.getInternalIDs() != null && !parentFilter.getInternalIDs().isEmpty()) {
-                addCondition(tableName+".parentId in (" +
-                        parentFilter.getInternalIDs().stream().map(bigId -> String.valueOf(bigId.getIdAsLong())).collect(Collectors.joining(",")) +
-                        ")");
-            }
-            if(parentFilter.getUniqueIDs() != null) {
-                this.filterQueryGenerator.addInnerJoin(this.tableName+ " t3 ON " + this.tableName + ".parentId" + " = t3.id");
-                for(String uid: parentFilter.getUniqueIDs()) {
-                    this.filterQueryGenerator.addCondition("t3.data->'properties'->>'uid' = '"+uid+"'");
-                }
+            handleParentInternalIDs(parentFilter.getInternalIDs());
+            if (parentFilter.getUniqueIDs() != null && !parentFilter.getUniqueIDs().isEmpty()) {
+                this.filterQueryGenerator.addInnerJoin(this.tableName + " t3 ON " + this.tableName + ".parentId = t3.id");
+                addParentUidCondition("t3.data->'properties'->>'uid'", parentFilter.getUniqueIDs());
             }
         }
     }

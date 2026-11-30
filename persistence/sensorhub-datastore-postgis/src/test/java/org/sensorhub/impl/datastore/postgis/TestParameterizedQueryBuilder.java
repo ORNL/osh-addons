@@ -17,27 +17,43 @@ import org.junit.Test;
 import org.sensorhub.api.common.BigId;
 import org.sensorhub.api.datastore.TemporalFilter;
 import org.sensorhub.api.datastore.command.CommandStreamFilter;
+import org.sensorhub.api.datastore.deployment.DeploymentFilter;
+import org.sensorhub.api.datastore.feature.FeatureFilter;
 import org.sensorhub.api.datastore.feature.IFoiStore;
 import org.sensorhub.api.datastore.obs.DataStreamFilter;
 import org.sensorhub.api.datastore.obs.IDataStreamStore;
 import org.sensorhub.api.datastore.obs.IObsStore;
 import org.sensorhub.api.datastore.obs.ObsFilter;
+import org.sensorhub.api.datastore.procedure.ProcedureFilter;
 import org.sensorhub.api.datastore.system.SystemFilter;
 import org.sensorhub.impl.datastore.postgis.builder.ParameterizedQuery;
 import org.sensorhub.impl.datastore.postgis.builder.QueryBuilderCommandStreamStore;
 import org.sensorhub.impl.datastore.postgis.builder.QueryBuilderDataStreamStore;
+import org.sensorhub.impl.datastore.postgis.builder.QueryBuilderDeploymentStore;
+import org.sensorhub.impl.datastore.postgis.builder.QueryBuilderFeatureStore;
 import org.sensorhub.impl.datastore.postgis.builder.QueryBuilderObsStore;
+import org.sensorhub.impl.datastore.postgis.builder.QueryBuilderProcedureStore;
 import org.sensorhub.impl.datastore.postgis.builder.QueryBuilderSystemDescStore;
+import org.sensorhub.impl.datastore.postgis.builder.filter.feature.RemoveFoiFilterQuery;
+import org.sensorhub.impl.datastore.postgis.builder.filter.feature.SelectFoiFilterQuery;
+import org.sensorhub.impl.datastore.postgis.builder.generator.RemoveFilterQueryGenerator;
+import org.sensorhub.impl.datastore.postgis.builder.generator.SelectFilterQueryGenerator;
+import org.sensorhub.impl.datastore.postgis.store.feature.PostgisBaseFeatureStoreImpl;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.lang.reflect.Proxy;
+import java.sql.PreparedStatement;
+import java.sql.Types;
 import java.time.Instant;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 public class TestParameterizedQueryBuilder {
@@ -663,6 +679,202 @@ public class TestParameterizedQueryBuilder {
         ParameterizedQuery csQuery = csBuilder.createParameterizedSelectEntriesQuery(csFilter, null);
         assertFalse(csQuery.sql().contains("JOIN sys"));
         assertTrue(csQuery.sql().contains("IN (SELECT s.id FROM sys s WHERE s.id IN (?,?) OR s.parentid IN (?,?))"));
+    }
+
+    @Test
+    public void testAllTenPostgisParentFiltersAreParameterizedInExactOrder() {
+        String secondUid = "urn:osh:parent:safe-02";
+
+        // 1 & 2: SelectSystemWithDescFilterQuery & RemoveSystemWithDescFilterQuery
+        SystemFilter sysFilter = new SystemFilter.Builder()
+                .withUniqueIDs("urn:osh:child:*")
+                .withParents(new SystemFilter.Builder()
+                        .withInternalIDs(BigId.fromLong(1, 42L))
+                        .withUniqueIDs(INJECTION, secondUid)
+                        .build())
+                .build();
+        QueryBuilderSystemDescStore sysBuilder = new QueryBuilderSystemDescStore("systems");
+        ParameterizedQuery sysSelect = sysBuilder.createParameterizedSelectEntriesQuery(sysFilter, null);
+        ParameterizedQuery sysRemove = sysBuilder.createParameterizedRemoveEntriesQuery(sysFilter);
+        for (ParameterizedQuery q : List.of(sysSelect, sysRemove)) {
+            assertSqlDoesNotContainInjection(q);
+            assertPlaceholderCountMatchesParams(q);
+            assertEquals(List.of("%urn:osh:child:%", 42L, INJECTION, secondUid), q.parameters());
+        }
+        assertTrue(sysSelect.sql().contains("t4.data->'properties'->>'uid' IN (?,?)"));
+        assertTrue(sysRemove.sql().contains("systems.data->'properties'->>'uid' IN (?,?)"));
+
+        // 3 & 4: SelectFeatureFilterQuery & RemoveFeatureFilterQuery
+        FeatureFilter featFilter = new FeatureFilter.Builder()
+                .withParents(new FeatureFilter.Builder()
+                        .withUniqueIDs(INJECTION)
+                        .build())
+                .build();
+        QueryBuilderFeatureStore featBuilder = new QueryBuilderFeatureStore("features");
+        ParameterizedQuery featSelect = featBuilder.createParameterizedSelectEntriesQuery(featFilter, null);
+        ParameterizedQuery featRemove = featBuilder.createParameterizedRemoveEntriesQuery(featFilter);
+        for (ParameterizedQuery q : List.of(featSelect, featRemove)) {
+            assertSqlDoesNotContainInjection(q);
+            assertPlaceholderCountMatchesParams(q);
+            assertEquals(List.of(INJECTION), q.parameters());
+        }
+        assertTrue(featSelect.sql().contains("t2.data->'properties'->>'uid' = ?"));
+        assertTrue(featRemove.sql().contains("features.data->'properties'->>'uid' = ?"));
+
+        // 5 & 6: SelectDeploymentFilterQuery & RemoveDeploymentFilterQuery
+        DeploymentFilter depFilter = new DeploymentFilter.Builder()
+                .withSystems(new SystemFilter.Builder()
+                        .withUniqueIDs(INJECTION)
+                        .build())
+                .build();
+        QueryBuilderDeploymentStore depBuilder = new QueryBuilderDeploymentStore("deployments");
+        ParameterizedQuery depSelect = depBuilder.createParameterizedSelectEntriesQuery(depFilter, null);
+        ParameterizedQuery depRemove = depBuilder.createParameterizedRemoveEntriesQuery(depFilter);
+        for (ParameterizedQuery q : List.of(depSelect, depRemove)) {
+            assertSqlDoesNotContainInjection(q);
+            assertPlaceholderCountMatchesParams(q);
+            assertEquals(List.of(INJECTION), q.parameters());
+        }
+        assertTrue(depSelect.sql().contains("deployments.data->'properties'->>'uid' = ?"));
+        assertTrue(depRemove.sql().contains("deployments.data->'properties'->>'uid' = ?"));
+
+        // 7 & 8: SelectProcedureFilterQuery & RemoveProcedureFilterQuery
+        ProcedureFilter procFilter = new ProcedureFilter.Builder()
+                .withParents(new ProcedureFilter.Builder()
+                        .withUniqueIDs(INJECTION)
+                        .build())
+                .build();
+        QueryBuilderProcedureStore procBuilder = new QueryBuilderProcedureStore("procedures");
+        ParameterizedQuery procSelect = procBuilder.createParameterizedSelectEntriesQuery(procFilter, null);
+        ParameterizedQuery procRemove = procBuilder.createParameterizedRemoveEntriesQuery(procFilter);
+        for (ParameterizedQuery q : List.of(procSelect, procRemove)) {
+            assertSqlDoesNotContainInjection(q);
+            assertPlaceholderCountMatchesParams(q);
+            assertEquals(List.of(INJECTION), q.parameters());
+        }
+        assertTrue(procSelect.sql().contains("t3.data->'properties'->>'uid' = ?"));
+        assertTrue(procRemove.sql().contains("procedures.data->'properties'->>'uid' = ?"));
+
+        // 9 & 10: SelectFoiFilterQuery & RemoveFoiFilterQuery (both FeatureFilter and SystemFilter parent overloads)
+        SelectFilterQueryGenerator foiSelectGen1 = new SelectFilterQueryGenerator();
+        foiSelectGen1.tableName("fois");
+        foiSelectGen1.setSelectedFields(List.of());
+        new ExposedSelectFoiFilterQuery("fois", foiSelectGen1)
+                .applyParentFeature(new FeatureFilter.Builder().withUniqueIDs(INJECTION).build());
+        ParameterizedQuery foiSelectFeat = foiSelectGen1.toParameterizedQuery();
+        assertSqlDoesNotContainInjection(foiSelectFeat);
+        assertPlaceholderCountMatchesParams(foiSelectFeat);
+        assertTrue(foiSelectFeat.sql().contains("t1.data->'properties'->>'uid' = ?"));
+
+        SelectFilterQueryGenerator foiSelectGen2 = new SelectFilterQueryGenerator();
+        foiSelectGen2.tableName("fois");
+        foiSelectGen2.setSelectedFields(List.of());
+        new ExposedSelectFoiFilterQuery("fois", foiSelectGen2)
+                .applyParentSystem(new SystemFilter.Builder().withUniqueIDs(INJECTION).build());
+        ParameterizedQuery foiSelectSys = foiSelectGen2.toParameterizedQuery();
+        assertSqlDoesNotContainInjection(foiSelectSys);
+        assertPlaceholderCountMatchesParams(foiSelectSys);
+        assertTrue(foiSelectSys.sql().contains("t1.data->'properties'->>'uid' = ?"));
+
+        RemoveFilterQueryGenerator foiRemoveGen1 = new RemoveFilterQueryGenerator();
+        foiRemoveGen1.tableName("fois");
+        new ExposedRemoveFoiFilterQuery("fois", foiRemoveGen1)
+                .applyParentFeature(new FeatureFilter.Builder().withUniqueIDs(INJECTION).build());
+        ParameterizedQuery foiRemoveFeat = foiRemoveGen1.toParameterizedQuery();
+        assertSqlDoesNotContainInjection(foiRemoveFeat);
+        assertPlaceholderCountMatchesParams(foiRemoveFeat);
+        assertTrue(foiRemoveFeat.sql().contains("fois.data->'properties'->>'uid' = ?"));
+
+        RemoveFilterQueryGenerator foiRemoveGen2 = new RemoveFilterQueryGenerator();
+        foiRemoveGen2.tableName("fois");
+        new ExposedRemoveFoiFilterQuery("fois", foiRemoveGen2)
+                .applyParentSystem(new SystemFilter.Builder().withUniqueIDs(INJECTION).build());
+        ParameterizedQuery foiRemoveSys = foiRemoveGen2.toParameterizedQuery();
+        assertSqlDoesNotContainInjection(foiRemoveSys);
+        assertPlaceholderCountMatchesParams(foiRemoveSys);
+        assertTrue(foiRemoveSys.sql().contains("fois.data->'properties'->>'uid' = ?"));
+    }
+
+    @Test
+    public void testFeatureAddOrUpdateUsesPreparedStatementAndSafeJsonBinding() throws Exception {
+        String featureUpsert = new QueryBuilderFeatureStore("features").addOrUpdateByIdPreparedQuery();
+        String systemUpsert = new QueryBuilderSystemDescStore("systems").addOrUpdateByIdPreparedQuery();
+
+        for (String sql : List.of(featureUpsert, systemUpsert)) {
+            assertFalse("Prepared upsert must not use StringSubstitutor placeholders", sql.contains("${"));
+            assertTrue(sql.contains("VALUES (?::int8, ?::int8, ST_GeomFromWKB(?::bytea), ?::tsrange, ?::jsonb)"));
+            assertTrue(sql.contains("EXCLUDED.data"));
+            assertEquals("Prepared upsert must bind exactly 5 JDBC parameters", 5, countQuestionMarks(sql));
+        }
+        assertTrue(featureUpsert.contains("ON CONFLICT ((data->'properties'->>'uid'), validTime)"));
+        assertTrue(systemUpsert.contains("ON CONFLICT ((data->>'uniqueId'), validTime)"));
+
+        String maliciousJson = "{\"type\":\"Feature\",\"properties\":{\"uid\":\"u1'; DROP TABLE systems; --\",\"note\":\"?\"}}";
+        byte[] wkb = new byte[]{ 1, 1, 0, 0, 0 };
+        PostgisBaseFeatureStoreImpl.PreparedFeatureWrite writeWithGeom =
+                new PostgisBaseFeatureStoreImpl.PreparedFeatureWrite(101L, 7L, wkb, "[-infinity,infinity]", maliciousJson);
+
+        Map<Integer, Object> bound = new HashMap<>();
+        PreparedStatement recordingPs = (PreparedStatement) Proxy.newProxyInstance(
+                PreparedStatement.class.getClassLoader(),
+                new Class<?>[]{ PreparedStatement.class },
+                (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "setLong":
+                        case "setBytes":
+                        case "setString":
+                            bound.put((Integer) args[0], args[1]);
+                            return null;
+                        case "setNull":
+                            bound.put((Integer) args[0], "NULL:" + args[1]);
+                            return null;
+                        default:
+                            throw new UnsupportedOperationException(method.getName());
+                    }
+                });
+
+        PostgisBaseFeatureStoreImpl.bindPreparedFeatureWrite(recordingPs, writeWithGeom);
+        assertEquals(101L, bound.get(1));
+        assertEquals(7L, bound.get(2));
+        assertArrayEquals(wkb, (byte[]) bound.get(3));
+        assertEquals("[-infinity,infinity]", bound.get(4));
+        assertEquals(maliciousJson, bound.get(5));
+
+        bound.clear();
+        PostgisBaseFeatureStoreImpl.PreparedFeatureWrite writeNullGeom =
+                new PostgisBaseFeatureStoreImpl.PreparedFeatureWrite(102L, 0L, null, "[-infinity,infinity]", maliciousJson);
+        PostgisBaseFeatureStoreImpl.bindPreparedFeatureWrite(recordingPs, writeNullGeom);
+        assertEquals("NULL:" + Types.BINARY, bound.get(3));
+        assertEquals(maliciousJson, bound.get(5));
+    }
+
+    private static final class ExposedSelectFoiFilterQuery extends SelectFoiFilterQuery {
+        ExposedSelectFoiFilterQuery(String tableName, SelectFilterQueryGenerator gen) {
+            super(tableName, gen);
+        }
+        void applyParentFeature(FeatureFilter parent) { handleParentFilter(parent); }
+        void applyParentSystem(SystemFilter parent) { handleParentFilter(parent); }
+    }
+
+    private static final class ExposedRemoveFoiFilterQuery extends RemoveFoiFilterQuery {
+        ExposedRemoveFoiFilterQuery(String tableName, RemoveFilterQueryGenerator gen) {
+            super(tableName, gen);
+        }
+        void applyParentFeature(FeatureFilter parent) { handleParentFilter(parent); }
+        void applyParentSystem(SystemFilter parent) { handleParentFilter(parent); }
+    }
+
+    private static int countQuestionMarks(String sql) {
+        int count = 0;
+        for (int i = 0; i < sql.length(); i++) {
+            if (sql.charAt(i) == '?') count++;
+        }
+        return count;
+    }
+
+    private static void assertPlaceholderCountMatchesParams(ParameterizedQuery query) {
+        assertEquals("JDBC placeholder count must exactly match parameter count: " + query.sql(),
+                countQuestionMarks(query.sql()), query.parameters().size());
     }
 
     private void assertSqlDoesNotContainInjection(ParameterizedQuery query) {

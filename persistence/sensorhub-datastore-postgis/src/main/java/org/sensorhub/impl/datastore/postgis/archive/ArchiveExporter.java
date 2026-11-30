@@ -380,6 +380,8 @@ public final class ArchiveExporter {
                             config.zstdCompressionLevel + ", ROW_GROUP_SIZE " + LEGACY_RAW_GATED_ROW_GROUP_SIZE;
                 }
                 try (java.sql.Statement copy = duck.createStatement()) {
+                    copy.execute("SET threads=1");
+                    copy.execute("SET parquet_metadata_cache=false");
                     copy.execute("COPY (SELECT * FROM archive_rows ORDER BY datastream_id, phenomenon_time, result_time, id_value) " +
                             "TO '" + path + "' (" + copyOptions + ")");
                 }
