@@ -100,6 +100,12 @@ public class WebSocketProxyServlet extends HttpServlet
         // check if we have an upgrade request for websockets
         if (wsFactory.isUpgradeRequest(req, resp))
         {
+            if (!isAllowedWebSocketOrigin(req))
+            {
+                log.warn("Rejected cross-origin MQTT WebSocket upgrade from Origin={}", req.getHeader("Origin"));
+                resp.sendError(HttpServletResponse.SC_FORBIDDEN, "Cross-origin WebSocket upgrade rejected");
+                return;
+            }
             wsFactory.acceptWebSocket(new WebSocketCreator() {
                 @Override
                 public Object createWebSocket(ServletUpgradeRequest req, ServletUpgradeResponse resp)
@@ -134,5 +140,52 @@ public class WebSocketProxyServlet extends HttpServlet
         }
         
         resp.sendError(405, "Only websocket requests are accepted on this endpoint");
+    }
+
+
+    static boolean isAllowedWebSocketOrigin(HttpServletRequest req)
+    {
+        String origin = req.getHeader("Origin");
+        if (origin == null || origin.isBlank())
+            return true; // Non-browser MQTT WebSocket clients do not send Origin
+
+        try
+        {
+            java.net.URI originUri = java.net.URI.create(origin.trim());
+            String originScheme = originUri.getScheme();
+            String originHost = originUri.getHost();
+            if (originScheme == null || originHost == null)
+                return false;
+            if (!"http".equalsIgnoreCase(originScheme) && !"https".equalsIgnoreCase(originScheme))
+                return false;
+
+            String hostHeader = req.getHeader("X-Forwarded-Host");
+            if (hostHeader == null || hostHeader.isBlank())
+                hostHeader = req.getHeader("Host");
+            if (hostHeader == null || hostHeader.isBlank())
+                return originHost.equalsIgnoreCase(req.getServerName());
+
+            String firstHost = hostHeader.split(",")[0].trim();
+            String expectedHost = extractHostOnly(firstHost);
+            return expectedHost != null && originHost.equalsIgnoreCase(expectedHost);
+        }
+        catch (IllegalArgumentException e)
+        {
+            return false;
+        }
+    }
+
+
+    private static String extractHostOnly(String authority)
+    {
+        if (authority == null || authority.isBlank())
+            return null;
+        if (authority.startsWith("["))
+        {
+            int end = authority.indexOf(']');
+            return end > 0 ? authority.substring(1, end) : null;
+        }
+        int colon = authority.lastIndexOf(':');
+        return colon > 0 ? authority.substring(0, colon) : authority;
     }
 }

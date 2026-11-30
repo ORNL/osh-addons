@@ -211,7 +211,7 @@ public class OAuthAuthenticator extends LoginAuthenticator {
                     if ((state = generatedState.remove(oar.getState())) != null) {
                         code = oar.getCode();
                         postLoginRedirectUrl = state.redirectUrl;
-                        log.debug("OAuth Code={}, Redirect={}", code, postLoginRedirectUrl);
+                        log.debug("OAuth authorization code received; Redirect={}", postLoginRedirectUrl);
                     } else {
                         log.error("Invalid or expired state in oauth callback: {}", oar.getState());
                         response.sendError(HttpServletResponse.SC_FORBIDDEN);
@@ -234,7 +234,7 @@ public class OAuthAuthenticator extends LoginAuthenticator {
                         authRequest.addHeader("Accept", "application/json");
 
                         OAuthJSONAccessTokenResponse oAuthResponse = oAuthClient.accessToken(authRequest, HttpMethod.POST);
-                        log.debug("Token Endpoint Response: {}", oAuthResponse.getBody());
+                        log.debug("Token endpoint responded with HTTP {}", oAuthResponse.getResponseCode());
 
                         idToken = oAuthResponse.getParam("id_token");
                         accessToken = oAuthResponse.getAccessToken();
@@ -261,7 +261,7 @@ public class OAuthAuthenticator extends LoginAuthenticator {
                         // Validate client credentials token
                         if (clientCredentialsToken != null) {
 
-                            log.debug("Client Credentials Token: {}", clientCredentialsToken);
+                            log.debug("Client credentials token received (length={})", clientCredentialsToken.length());
 
                             String[] chunks = clientCredentialsToken.split("\\.");
 
@@ -350,7 +350,7 @@ public class OAuthAuthenticator extends LoginAuthenticator {
 
                     if (idToken != null) {
                         // if ID token, assume it's a JWT token that contains needed info
-                        log.debug("ID Token = {}", idToken);
+                        log.debug("ID Token received (length={})", idToken.length());
 
                         String[] chunks = idToken.split("\\.");
                         Base64.Decoder decoder = Base64.getUrlDecoder();
@@ -361,7 +361,7 @@ public class OAuthAuthenticator extends LoginAuthenticator {
                         userInfo = JsonParser.parseString(payload);
                     } else {
                         // if only an access token, we need to call the userinfo endpoint
-                        log.debug("OAuth Token = {}", accessToken);
+                        log.debug("OAuth access token received (length={})", accessToken != null ? accessToken.length() : 0);
 
                         // request user info
                         OAuthClientRequest bearerClientRequest = new OAuthBearerClientRequest(config.userInfoEndpoint)
