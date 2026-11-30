@@ -15,15 +15,51 @@ Copyright (C) 2026 Botts Innovative Research, Inc. All Rights Reserved.
 package org.sensorhub.impl.service.hivemq;
 
 import java.net.InetAddress;
-import java.util.Queue;
+import java.security.SecureRandom;
+import java.util.Base64;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.TimeUnit;
 
 
+/**
+ * Single-use, short-TTL cryptographic token registry correlating an authenticated
+ * HTTP WebSocket upgrade in {@link WebSocketProxy} with its corresponding loopback
+ * MQTT CONNECT packet in {@link OshAuthenticator}.
+ * <p>
+ * Replaces the previous shared loopback IP FIFO queue so concurrent sessions,
+ * dropped upgrades, or mixed Basic/Bearer MQTT connections can never swap or
+ * hijack another user's identity.
+ * </p>
+ */
 class WebSocketProxyAuth
 {
-    private static final ConcurrentMap<InetAddress, Queue<String>> pendingUsers = new ConcurrentHashMap<>();
+    static final String PROXY_TOKEN_PREFIX = "__osh_ws_proxy__:";
+    static final long DEFAULT_TTL_MS = 10_000L;
+    static final int MAX_PENDING_TOKENS = 4096;
+
+    private static final int TOKEN_RANDOM_BYTES = 32;
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+    private static final ConcurrentMap<String, PendingToken> pendingTokens = new ConcurrentHashMap<>();
+
+    private static final class PendingToken
+    {
+        final InetAddress clientAddress;
+        final String userID;
+        final long expiresAtNanos;
+
+        PendingToken(InetAddress clientAddress, String userID, long expiresAtNanos)
+        {
+            this.clientAddress = clientAddress;
+            this.userID = userID;
+            this.expiresAtNanos = expiresAtNanos;
+        }
+
+        boolean isExpired(long nowNanos)
+        {
+            return nowNanos - expiresAtNanos > 0L;
+        }
+    }
 
 
     private WebSocketProxyAuth()
@@ -31,28 +67,80 @@ class WebSocketProxyAuth
     }
 
 
-    static void register(InetAddress mqttClientAddress, String userID)
+    static boolean isProxyToken(String username)
     {
-        if (mqttClientAddress == null || userID == null)
-            return;
-
-        pendingUsers.computeIfAbsent(mqttClientAddress, k -> new ConcurrentLinkedQueue<>()).add(userID);
+        return username != null && username.startsWith(PROXY_TOKEN_PREFIX);
     }
 
 
-    static String consume(InetAddress mqttClientAddress)
+    static String register(InetAddress mqttClientAddress, String userID)
     {
-        if (mqttClientAddress == null)
+        return register(mqttClientAddress, userID, DEFAULT_TTL_MS);
+    }
+
+
+    static String register(InetAddress mqttClientAddress, String userID, long ttlMs)
+    {
+        if (mqttClientAddress == null || userID == null || userID.isEmpty() || ttlMs <= 0L)
             return null;
 
-        var users = pendingUsers.get(mqttClientAddress);
-        if (users == null)
+        long now = System.nanoTime();
+        evictExpired(now);
+
+        if (pendingTokens.size() >= MAX_PENDING_TOKENS)
             return null;
 
-        var userID = users.poll();
-        if (users.isEmpty())
-            pendingUsers.remove(mqttClientAddress, users);
+        byte[] randomBytes = new byte[TOKEN_RANDOM_BYTES];
+        SECURE_RANDOM.nextBytes(randomBytes);
+        String token = PROXY_TOKEN_PREFIX + Base64.getUrlEncoder().withoutPadding().encodeToString(randomBytes);
+        long expiresAt = now + TimeUnit.MILLISECONDS.toNanos(ttlMs);
 
-        return userID;
+        pendingTokens.put(token, new PendingToken(mqttClientAddress, userID, expiresAt));
+        return token;
+    }
+
+
+    static String consume(String token, InetAddress mqttClientAddress)
+    {
+        if (!isProxyToken(token) || mqttClientAddress == null)
+            return null;
+
+        long now = System.nanoTime();
+        evictExpired(now);
+
+        PendingToken entry = pendingTokens.remove(token);
+        if (entry == null || entry.isExpired(now))
+            return null;
+
+        if (!entry.clientAddress.equals(mqttClientAddress))
+            return null;
+
+        return entry.userID;
+    }
+
+
+    static void revoke(String token)
+    {
+        if (token != null)
+            pendingTokens.remove(token);
+    }
+
+
+    static int pendingCount()
+    {
+        evictExpired(System.nanoTime());
+        return pendingTokens.size();
+    }
+
+
+    static void clearForTest()
+    {
+        pendingTokens.clear();
+    }
+
+
+    private static void evictExpired(long nowNanos)
+    {
+        pendingTokens.entrySet().removeIf(e -> e.getValue().isExpired(nowNanos));
     }
 }

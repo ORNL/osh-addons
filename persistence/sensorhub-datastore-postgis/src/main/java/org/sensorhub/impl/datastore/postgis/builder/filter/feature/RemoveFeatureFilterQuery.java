@@ -34,16 +34,10 @@ public class RemoveFeatureFilterQuery extends BaseFeatureFilterQuery<IFeature,Fe
 
     protected void handleParentFilter(FeatureFilter parentFilter) {
         if (parentFilter != null) {
-            if (parentFilter.getInternalIDs() != null && !parentFilter.getInternalIDs().isEmpty()) {
-                addCondition(tableName+".parentId in (" +
-                        parentFilter.getInternalIDs().stream().map(bigId -> String.valueOf(bigId.getIdAsLong())).collect(Collectors.joining(",")) +
-                        ")");
-            }
-            if(parentFilter.getUniqueIDs() != null) {
+            handleParentInternalIDs(parentFilter.getInternalIDs());
+            if (parentFilter.getUniqueIDs() != null && !parentFilter.getUniqueIDs().isEmpty()) {
                 this.filterQueryGenerator.addUsing(this.tableName);
-                for(String uid: parentFilter.getUniqueIDs()) {
-                    this.filterQueryGenerator.addCondition(this.tableName+".data->'properties'->>'uid' = '"+uid+"'");
-                }
+                addParentUidCondition(this.tableName + ".data->'properties'->>'uid'", parentFilter.getUniqueIDs());
             }
         }
     }

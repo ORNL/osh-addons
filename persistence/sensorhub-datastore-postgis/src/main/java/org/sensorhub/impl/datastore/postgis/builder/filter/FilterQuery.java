@@ -49,6 +49,25 @@ public abstract class FilterQuery<F extends FilterQueryGenerator> {
         }
     }
 
+    protected void handleParentInternalIDs(SortedSet<BigId> ids) {
+        if (ids != null && !ids.isEmpty()) {
+            addCondition(this.tableName + ".parentId IN (" + placeholders(ids.size()) + ")");
+            ids.forEach(bigId -> addParameter(bigId.getIdAsLong()));
+        }
+    }
+
+    protected void addParentUidCondition(String uidExpr, SortedSet<String> uniqueIds) {
+        if (uniqueIds != null && !uniqueIds.isEmpty()) {
+            if (uniqueIds.size() == 1) {
+                addCondition(uidExpr + " = ?");
+                addParameter(uniqueIds.first());
+            } else {
+                addCondition(uidExpr + " IN (" + placeholders(uniqueIds.size()) + ")");
+                uniqueIds.forEach(this::addParameter);
+            }
+        }
+    }
+
     protected void addJoin(String join) {
         filterQueryGenerator.addJoin(join);
     }

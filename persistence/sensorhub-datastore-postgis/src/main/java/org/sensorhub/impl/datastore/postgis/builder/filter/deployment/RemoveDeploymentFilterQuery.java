@@ -28,10 +28,9 @@ public class RemoveDeploymentFilterQuery extends DeploymentFilterQuery<RemoveFil
         super(tableName, filterQueryGenerator);
     }
 
+    @Override
     public RemoveFilterQueryGenerator build(DeploymentFilter filter) {
-        this.filterQueryGenerator = super.build(filter);
-        this.handleSystemFilter(filter.getSystemFilter());
-        return this.filterQueryGenerator;
+        return super.build(filter);
     }
 
     @Override
@@ -46,18 +45,12 @@ public class RemoveDeploymentFilterQuery extends DeploymentFilterQuery<RemoveFil
 
     protected void handleSystemFilter(SystemFilter parentFilter) {
         if (parentFilter != null) {
-            if (parentFilter.getInternalIDs() != null && !parentFilter.getInternalIDs().isEmpty()) {
-                addCondition(tableName+".parentId in (" +
-                        parentFilter.getInternalIDs().stream().map(bigId -> String.valueOf(bigId.getIdAsLong())).collect(Collectors.joining(",")) +
-                        ")");
-            }
-            if(parentFilter.getUniqueIDs() != null) {
+            handleParentInternalIDs(parentFilter.getInternalIDs());
+            if (parentFilter.getUniqueIDs() != null && !parentFilter.getUniqueIDs().isEmpty()) {
                 this.filterQueryGenerator.addUsing(this.tableName);
-                this.filterQueryGenerator.addCondition(this.tableName + ".parentId" + " = "+this.sysDescTableName+".id");
+                this.filterQueryGenerator.addCondition(this.tableName + ".parentId = " + this.sysDescTableName + ".id");
                 //TODO condition on the JOIN faster than on the WHERE?
-                for(String uid: parentFilter.getUniqueIDs()) {
-                    this.filterQueryGenerator.addCondition(this.tableName+".data->'properties'->>'uid' = '"+uid+"'");
-                }
+                addParentUidCondition(this.tableName + ".data->'properties'->>'uid'", parentFilter.getUniqueIDs());
             }
         }
     }

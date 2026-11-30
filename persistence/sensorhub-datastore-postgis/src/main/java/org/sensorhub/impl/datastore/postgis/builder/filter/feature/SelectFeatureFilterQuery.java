@@ -34,16 +34,10 @@ public class SelectFeatureFilterQuery extends BaseFeatureFilterQuery<IFeature,Fe
 
     protected void handleParentFilter(FeatureFilter parentFilter) {
         if (parentFilter != null) {
-            if (parentFilter.getInternalIDs() != null && !parentFilter.getInternalIDs().isEmpty()) {
-                addCondition(tableName+".parentId in (" +
-                        parentFilter.getInternalIDs().stream().map(bigId -> String.valueOf(bigId.getIdAsLong())).collect(Collectors.joining(",")) +
-                        ")");
-            }
-            if(parentFilter.getUniqueIDs() != null) {
-                this.filterQueryGenerator.addInnerJoin(this.tableName+ " t2 ON " + this.tableName + ".parentId" + " = t2.id");
-                for(String uid: parentFilter.getUniqueIDs()) {
-                    this.filterQueryGenerator.addCondition("t2.data->'properties'->>'uid' = '"+uid+"'");
-                }
+            handleParentInternalIDs(parentFilter.getInternalIDs());
+            if (parentFilter.getUniqueIDs() != null && !parentFilter.getUniqueIDs().isEmpty()) {
+                this.filterQueryGenerator.addInnerJoin(this.tableName + " t2 ON " + this.tableName + ".parentId = t2.id");
+                addParentUidCondition("t2.data->'properties'->>'uid'", parentFilter.getUniqueIDs());
             }
         }
     }

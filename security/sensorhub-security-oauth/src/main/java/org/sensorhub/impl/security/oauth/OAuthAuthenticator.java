@@ -76,6 +76,7 @@ public class OAuthAuthenticator extends LoginAuthenticator {
     private final OAuthClientConfig config;
     private final String serverBaseUrl;
     private final boolean enableCORS;
+    private final Set<String> allowedCorsOrigins;
     private final Map<String, OAuthState> generatedState;
     private final ISecurityManager securityManager;
 
@@ -91,18 +92,25 @@ public class OAuthAuthenticator extends LoginAuthenticator {
 
 
     public OAuthAuthenticator(OAuthClientConfig config, String serverBaseUrl, boolean enableCORS, ISecurityManager securityManager, Logger log) {
+        this(config, serverBaseUrl, enableCORS, Collections.emptyList(), securityManager, log);
+    }
+
+
+    public OAuthAuthenticator(OAuthClientConfig config, String serverBaseUrl, boolean enableCORS,
+                              Collection<String> corsAllowedOrigins, ISecurityManager securityManager, Logger log) {
         this.log = Asserts.checkNotNull(log, Logger.class);
 
         this.config = Asserts.checkNotNull(config, OAuthClientConfig.class);
         Asserts.checkNotNullOrEmpty("The userIdField config property must be configured", config.userIdField);
 
-        if (!serverBaseUrl.contains("localhost")) {
+        if (serverBaseUrl != null && !serverBaseUrl.contains("localhost")) {
             this.serverBaseUrl = serverBaseUrl.endsWith("/") ?
                     serverBaseUrl.substring(0, serverBaseUrl.length() - 1) : serverBaseUrl;
         } else
             this.serverBaseUrl = null;
 
         this.enableCORS = enableCORS;
+        this.allowedCorsOrigins = sanitizeAllowedCorsOrigins(corsAllowedOrigins);
         this.securityManager = securityManager;
 
         this.generatedState = CacheBuilder.newBuilder()
@@ -532,12 +540,45 @@ public class OAuthAuthenticator extends LoginAuthenticator {
     }
 
 
-    private void setCorsHeaders(HttpServletRequest req, HttpServletResponse resp) throws ServerAuthException {
+    private static Set<String> sanitizeAllowedCorsOrigins(Collection<String> origins) {
+        if (origins == null || origins.isEmpty()) {
+            return Collections.emptySet();
+        }
+        Set<String> allowlist = new LinkedHashSet<>();
+        for (String origin : origins) {
+            if (origin == null) {
+                continue;
+            }
+            String trimmed = origin.trim();
+            // Never permit wildcard origins when Access-Control-Allow-Credentials: true is emitted.
+            if (trimmed.isEmpty() || trimmed.contains("*") || trimmed.contains("\r") || trimmed.contains("\n")) {
+                continue;
+            }
+            allowlist.add(trimmed);
+        }
+        return Collections.unmodifiableSet(allowlist);
+    }
+
+
+    boolean isAllowedCorsOrigin(String origin) {
+        if (origin == null) {
+            return false;
+        }
+        String trimmed = origin.trim();
+        if (trimmed.isEmpty() || trimmed.contains("\r") || trimmed.contains("\n")) {
+            return false;
+        }
+        return allowedCorsOrigins.contains(trimmed);
+    }
+
+
+    void setCorsHeaders(HttpServletRequest req, HttpServletResponse resp) throws ServerAuthException {
         if (enableCORS) {
             var origin = req.getHeader("Origin");
-            if (origin != null) {
-                resp.setHeader(CrossOriginFilter.ACCESS_CONTROL_ALLOW_ORIGIN_HEADER, origin);
+            if (origin != null && isAllowedCorsOrigin(origin)) {
+                resp.setHeader(CrossOriginFilter.ACCESS_CONTROL_ALLOW_ORIGIN_HEADER, origin.trim());
                 resp.setHeader(CrossOriginFilter.ACCESS_CONTROL_ALLOW_CREDENTIALS_HEADER, "true");
+                resp.addHeader("Vary", "Origin");
             }
         }
     }

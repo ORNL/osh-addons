@@ -51,8 +51,13 @@ public abstract class QueryBuilderBaseFeatureStore<V extends IFeature,VF extends
     }
 
     public String insertFeatureByIdQuery() {
-        return "INSERT INTO "+this.getStoreTableName()+" (id, parentId,"+GEOMETRY+", "+VALID_TIME+", data) " +
-                "SELECT (${1}),(${2}),(${3}),(${4}),(${5})";
+        return insertFeatureByIdPreparedQuery();
+    }
+
+    public String insertFeatureByIdPreparedQuery() {
+        return "INSERT INTO " + this.getStoreTableName() +
+                " (id, parentId, " + GEOMETRY + ", " + VALID_TIME + ", data) " +
+                "VALUES (?::int8, ?::int8, ST_GeomFromWKB(?::bytea), ?::tsrange, ?::jsonb)";
     }
 
     public String selectByPrimaryKeyQuery() {
@@ -83,8 +88,14 @@ public abstract class QueryBuilderBaseFeatureStore<V extends IFeature,VF extends
     }
 
     public String addOrUpdateByIdQuery() {
-        return this.insertFeatureByIdQuery()+" ON CONFLICT ((data->'properties'->>'uid'), "+VALID_TIME +") DO "+
-                "UPDATE SET "+GEOMETRY+" = (${6}), " +VALID_TIME+" = (${7}), data = (${8})  ";
+        return addOrUpdateByIdPreparedQuery();
+    }
+
+    public String addOrUpdateByIdPreparedQuery() {
+        return this.insertFeatureByIdPreparedQuery() +
+                " ON CONFLICT ((data->'properties'->>'uid'), " + VALID_TIME + ") DO " +
+                "UPDATE SET " + GEOMETRY + " = EXCLUDED." + GEOMETRY + ", " +
+                VALID_TIME + " = EXCLUDED." + VALID_TIME + ", data = EXCLUDED.data";
     }
 
     public String selectExtentQuery() {

@@ -55,6 +55,7 @@ public class OAuthClient extends AbstractModule<OAuthClientConfig>
             config,
             callbackBaseUrl,
             httpConfig.enableCORS,
+            httpConfig.corsAllowedOrigins,
             getParentHub().getSecurityManager(),
             getLogger());
         

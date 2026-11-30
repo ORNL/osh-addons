@@ -72,16 +72,10 @@ public class SelectSystemWithDescFilterQuery extends BaseSystemWithDescFilterQue
 
     protected void handleParentFilter(SystemFilter parentFilter) {
         if (parentFilter != null) {
-            if (parentFilter.getInternalIDs() != null && !parentFilter.getInternalIDs().isEmpty()) {
-                addCondition(tableName+".parentId in (" +
-                        parentFilter.getInternalIDs().stream().map(bigId -> String.valueOf(bigId.getIdAsLong())).collect(Collectors.joining(",")) +
-                        ")");
-            }
-            if(parentFilter.getUniqueIDs() != null) {
-                this.filterQueryGenerator.addInnerJoin( this.tableName+ " t4 ON " + this.tableName + ".parentId" + " = t4.id");
-                for(String uid: parentFilter.getUniqueIDs()) {
-                    this.filterQueryGenerator.addCondition("t4.data->'properties'->>'uid' = '"+uid+"'");
-                }
+            handleParentInternalIDs(parentFilter.getInternalIDs());
+            if (parentFilter.getUniqueIDs() != null && !parentFilter.getUniqueIDs().isEmpty()) {
+                this.filterQueryGenerator.addInnerJoin(this.tableName + " t4 ON " + this.tableName + ".parentId = t4.id");
+                addParentUidCondition("t4.data->'properties'->>'uid'", parentFilter.getUniqueIDs());
             }
         }
     }
