@@ -6,7 +6,7 @@ version = '0.1.0'
 def thisProjectDir = projectDir
 rootProject.allprojects {
   repositories {
-    maven { url "file:///$thisProjectDir/libs" }
+    maven { url = new File(thisProjectDir, 'libs').toURI() }
   }
 }
 

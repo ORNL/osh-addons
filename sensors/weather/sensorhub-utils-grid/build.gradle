@@ -11,7 +11,7 @@ rootProject.allprojects {
     }*/
     maven {
       name 'unidata-local'
-      url "file:///$thisProjectDir/libs"
+      url = new File(thisProjectDir, 'libs').toURI()
     }
   }
 }
