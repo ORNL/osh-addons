@@ -309,6 +309,34 @@ public final class JsonCqlEvaluator {
 
     public record SummaryCounterSpec(String upperBoundExpr, String exactExpr, String exactReadyExpr) {}
 
+    /**
+     * Returns {@code true} when a {@link SummaryCounterSpec} is guaranteed to evaluate
+     * to exact {@code 0} on a sparse {@code RAW_TELEMETRY} stream that was omitted from
+     * {@code oscar_archive_schema} because all 25 of its alarm/fault/tamper/occupancy
+     * signal counters are zero. Specs that depend on total {@code row_count} for
+     * {@code summary_version >= 2} rows (such as {@code Filter.INCLUDE} or unqualified
+     * {@code adjudicatedIdsCount = 0}) return {@code false}.
+     */
+    public static boolean isZeroOnOmittedTelemetryRow(SummaryCounterSpec spec) {
+        if (spec == null)
+            return false;
+        return isZeroExprOnOmittedTelemetryRow(spec.upperBoundExpr())
+                && isZeroExprOnOmittedTelemetryRow(spec.exactExpr());
+    }
+
+    private static final Pattern LEGACY_V1_ROW_COUNT_FALLBACK_PATTERN = Pattern.compile(
+            "ELSE COALESCE\\(s\\.[a-z0-9_]+, COALESCE\\(s\\.row_count, 0\\)\\) END\\)");
+
+    public static boolean isZeroExprOnOmittedTelemetryRow(String expr) {
+        if (expr == null)
+            return false;
+        // Strip legacy v1 fallback clauses (only executed when summary_version < 2).
+        // Any remaining reference to row_count means an omitted sparse RAW_TELEMETRY row
+        // (which has row_count > 0 even when all 25 signal counters are 0) is NOT zero.
+        String v2Relevant = LEGACY_V1_ROW_COUNT_FALLBACK_PATTERN.matcher(expr).replaceAll("ELSE 0 END)");
+        return !v2Relevant.contains("row_count");
+    }
+
     public record TimeContainedSummarySpec(
             String upperBoundExpr,
             String exactExpr,

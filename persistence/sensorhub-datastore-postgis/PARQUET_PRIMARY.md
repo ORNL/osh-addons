@@ -141,16 +141,42 @@ and Parquet row volume without losing live UI feeds or historical slice queries.
   than `2` hours (`7200` seconds) and prunes empty `profile=` / `date=`
   directories, keeping `oscar.sh archive verify` continuously clean while
   failing closed on any file whose UUID appears in `oscar_archive_generation`.
-- **Metadata acceleration:** `oscar_obs_latest` serves `resultTime=latest` /
-  `phenomenonTime=latest` in `< 1 ms`; `oscar_archive_schema` stores 26 exact
-  per-generation, per-datastream summary counters in a single-pass zero-bloat
-  `INSERT` (`summary_version = 2`, encoding zero-valued counters sparsely via
-  `NULLIF(count, 0)` into PostgreSQL's 1-bit NULL bitmap so activation creates
-  zero MVCC dead tuples and reduces multi-year catalog heap footprint by ~7×)
-  plus selective 256-byte `ocr_bloom` + min/max zone-maps (`NULL` on
-  `RAW_TELEMETRY`, 1-byte sentinel on non-OCR event streams);
-  `oscar_event_locator` indexes `eventId`; and `oscar_archive_id_block` prunes
-  point lookups before opening Parquet.
+- **Metadata acceleration, sparse `RAW_TELEMETRY` catalog & `O(1)`/`O(log N)` cold `latest`:**
+  - `oscar_obs_latest` serves `resultTime=latest` / `phenomenonTime=latest` in
+    `< 1 ms`, backed by the fixed-size `O(datastreams)`
+    `oscar_archive_stream_catalog` (`min_window_start`, `max_window_end`,
+    `has_telemetry_profile`) and the partial descending index
+    `oscar_archive_generation_window_end_desc_idx (store_key, id_scope, window_end DESC, id) WHERE state IN ('ACTIVE','SEALED')`
+    so `loadVerifiedColdLatestByDataStream` and `latestWindowEnd` stay `O(1)` /
+    `O(log N)` even across 10 years of uncompacted `RAW_TELEMETRY` generations
+    and offline lanes.
+  - `oscar_archive_schema` stores 26 exact per-generation, per-datastream
+    summary counters in a single-pass zero-bloat `INSERT`
+    (`summary_version = 2`, encoding zero-valued counters sparsely via
+    `NULLIF(count, 0)` into PostgreSQL's 1-bit NULL bitmap) plus selective
+    256-byte `ocr_bloom` + min/max zone-maps (`NULL` on `RAW_TELEMETRY`, 1-byte
+    sentinel on non-OCR event streams).
+  - For write-once `RAW_TELEMETRY` generations, all-zero non-spatial telemetry
+    streams (~99.93% of telemetry stream-generation pairs) are **omitted from
+    `oscar_archive_schema`** (`telemetry_summary_complete = true`) and
+    deduplicated into the tiny `oscar_archive_stream_set` table (4-byte
+    `oscar_archive_generation.telemetry_stream_set_id` FK storing sorted
+    `datastream_ids[]` and parallel `schema_sha256s[]` pointing into
+    `oscar_archive_schema_blob`), while streams carrying any non-zero
+    fault/alarm/tamper counter or WGS-84 spatial bounds still write sparse
+    `oscar_archive_schema` rows. This cuts 10-year `oscar_archive_schema` +
+    index growth by **~99.9%** (`~18 GiB` -> `~13 MiB`), resolves cold
+    telemetry schemas purely in PostgreSQL with zero `schemas.json.gz` disk
+    opens (retaining `generation-<uuid>.schemas.json.gz` as an immutable
+    SHA-256-verified recovery sidecar), and keeps 10-year fault counts at
+    **0 DuckDB opens**.
+  - `oscar_event_locator` indexes `eventId`, and `oscar_archive_id_block`
+    prunes point lookups before opening Parquet.
+- **Measured 50-Lane PostgreSQL 19 Catalog Footprint (`17,520` `RAW_TELEMETRY` Generations × `370` Streams = 1 Full Year):**
+  - `oscar_archive_schema` (heap + PK + `datastream_idx`): **`1.27 MiB/yr`** (~`13–25 MiB` over 10 yr vs. `~18 GiB` prior — **99.93% smaller**).
+  - `oscar_archive_generation` (heap + all indexes incl. `window_end_desc_idx`): **`13 MiB/yr`** (~`130 MiB` over 10 yr; 4-byte `telemetry_stream_set_id` FK avoids inline array TOAST).
+  - `oscar_obs_latest` (`152 KiB`), `oscar_archive_stream_catalog` (`96 KiB`), `oscar_archive_stream_set` (`48 KiB`), `oscar_archive_schema_blob` (`< 512 KiB`): **fixed `O(datastreams)` / `O(unique schemas)` forever**.
+  - Verified `EXPLAIN (ANALYZE, BUFFERS)` query times across 1 full year (`17,520` generations): `loadVerifiedColdLatestByDataStream` (50 active + 1 offline-11-months stream) **`0.299 ms`** (`17` shared buffer hits, both anti-joins skipped), `latestWindowEnd` **`0.095 ms`**, `candidatesInitialClusters` descending `LIMIT 20` **`0.032 ms`** (`5` shared buffer hits).
 - **Multi-year hygiene & interactive query isolation:**
   - `ArchiveCatalog.reindexMutableTables()` applies bloat-gated online
     `VACUUM (ANALYZE)` + `REINDEX TABLE CONCURRENTLY` to both

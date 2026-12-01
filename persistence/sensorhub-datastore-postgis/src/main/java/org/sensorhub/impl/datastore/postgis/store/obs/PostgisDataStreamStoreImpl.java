@@ -591,7 +591,7 @@ public class PostgisDataStreamStoreImpl extends PostgisStore<QueryBuilderDataStr
                 "AND overlay_generation.id_scope=overlay_row.id_scope " +
                 "AND overlay_generation.state IN ('ACTIVE','SEALED')), " +
                 "range_resolution(hold_id, datastream_id) AS (" +
-                "SELECT hold.id, schema_row.datastream_id FROM active_holds hold " +
+                "SELECT hold.id, resolved_ds.datastream_id FROM active_holds hold " +
                 "JOIN oscar_archive_id_block block ON hold.subject_type='OBSERVATION' " +
                 "AND hold.resolution_mode IN ('COLD_RANGE_CONSERVATIVE','LEGACY_UNKNOWN') " +
                 "AND CASE WHEN hold.subject_id ~ '^[0-9]+$' " +
@@ -599,15 +599,35 @@ public class PostgisDataStreamStoreImpl extends PostgisStore<QueryBuilderDataStr
                 "JOIN oscar_archive_generation generation ON generation.id=block.generation_id " +
                 "AND generation.store_key=? AND generation.id_scope=? " +
                 "AND generation.state IN ('ACTIVE','SEALED') " +
-                "JOIN oscar_archive_schema schema_row ON schema_row.generation_id=generation.id), " +
+                "JOIN LATERAL (" +
+                "  SELECT unnest(ss.datastream_ids) AS datastream_id " +
+                "  FROM oscar_archive_stream_set ss " +
+                "  WHERE generation.telemetry_stream_set_id IS NOT NULL " +
+                "    AND ss.id=generation.telemetry_stream_set_id " +
+                "  UNION ALL " +
+                "  SELECT schema_row.datastream_id AS datastream_id " +
+                "  FROM oscar_archive_schema schema_row " +
+                "  WHERE generation.telemetry_stream_set_id IS NULL " +
+                "    AND schema_row.generation_id=generation.id" +
+                ") resolved_ds ON true), " +
                 "generation_resolution(hold_id, datastream_id) AS (" +
-                "SELECT hold.id, schema_row.datastream_id FROM active_holds hold " +
+                "SELECT hold.id, resolved_ds.datastream_id FROM active_holds hold " +
                 "JOIN oscar_archive_generation generation " +
                 "ON hold.subject_type='ARCHIVE_GENERATION' " +
                 "AND hold.resolution_mode='GENERATION_EXACT' " +
                 "AND generation.id::text=hold.subject_id AND generation.store_key=? " +
                 "AND generation.id_scope=? AND generation.state IN ('ACTIVE','SEALED') " +
-                "JOIN oscar_archive_schema schema_row ON schema_row.generation_id=generation.id), " +
+                "JOIN LATERAL (" +
+                "  SELECT unnest(ss.datastream_ids) AS datastream_id " +
+                "  FROM oscar_archive_stream_set ss " +
+                "  WHERE generation.telemetry_stream_set_id IS NOT NULL " +
+                "    AND ss.id=generation.telemetry_stream_set_id " +
+                "  UNION ALL " +
+                "  SELECT schema_row.datastream_id AS datastream_id " +
+                "  FROM oscar_archive_schema schema_row " +
+                "  WHERE generation.telemetry_stream_set_id IS NULL " +
+                "    AND schema_row.generation_id=generation.id" +
+                ") resolved_ds ON true), " +
                 "resolved(hold_id, datastream_id) AS (" +
                 "SELECT exact.hold_id, exact.datastream_id FROM exact_resolution exact " +
                 "JOIN active_holds hold ON hold.id=exact.hold_id " +
