@@ -1125,6 +1125,11 @@ public class TestMultiTierParquetCompactionIntegration {
             ps.executeUpdate();
         } catch (Exception ignored) {
         }
+        try (PreparedStatement ps = conn.prepareStatement("DELETE FROM oscar_archive_stream_catalog WHERE store_key = ?")) {
+            ps.setString(1, safe);
+            ps.executeUpdate();
+        } catch (Exception ignored) {
+        }
         try (Statement st = conn.createStatement()) {
             st.execute("DROP TABLE IF EXISTS " + safe + " CASCADE");
             st.execute("DROP TABLE IF EXISTS " + safe + "_datastreams CASCADE");
@@ -1405,7 +1410,15 @@ public class TestMultiTierParquetCompactionIntegration {
                 "                   AND EXISTS (SELECT 1 FROM oscar_archive_id_block block " +
                 "                               WHERE block.generation_id = g.id AND block.min_id = g.min_id AND block.max_id = g.max_id) " +
                 "              THEN 'MATCH' ELSE 'MISMATCH' END, " +
-                "         (SELECT count(*)::text FROM oscar_archive_schema s WHERE s.generation_id = g.id), " +
+                "         CASE WHEN g.telemetry_stream_set_id IS NOT NULL THEN " +
+                "              (SELECT CASE WHEN cardinality(ss.datastream_ids) > 0 " +
+                "                            AND cardinality(ss.datastream_ids) = cardinality(ss.schema_sha256s) " +
+                "                            AND NOT EXISTS (SELECT 1 FROM oscar_archive_schema s " +
+                "                                            WHERE s.generation_id = g.id " +
+                "                                              AND NOT (s.datastream_id = ANY (ss.datastream_ids))) " +
+                "                           THEN cardinality(ss.datastream_ids)::text ELSE '0' END " +
+                "                 FROM oscar_archive_stream_set ss WHERE ss.id = g.telemetry_stream_set_id) " +
+                "              ELSE (SELECT count(*)::text FROM oscar_archive_schema s WHERE s.generation_id = g.id) END, " +
                 "         ''::text, coalesce(g.object_path,''), coalesce(g.sha256,''), coalesce(g.manifest_path,'') " +
                 "  FROM oscar_archive_generation g WHERE g.store_key = ? AND g.state IN ('ACTIVE','SEALED')" +
                 ") " +
@@ -1798,23 +1811,43 @@ public class TestMultiTierParquetCompactionIntegration {
         }
         store.maintainArchiveLifecycle();
 
-        // Simulate a pre-v3.12.0 upgraded catalog where newly added columns are NULL across all 12 generations.
-        try (Connection c = openPg();
-             PreparedStatement ps = c.prepareStatement(
-                     "UPDATE oscar_archive_schema SET " +
-                             "summary_version = NULL, " +
-                             "unadjudicated_gamma_alarm_count = NULL, " +
-                             "unadjudicated_neutron_alarm_count = NULL, " +
-                             "unadjudicated_gamma_neutron_alarm_count = NULL, " +
-                             "adjudicated_gamma_alarm_count = NULL, " +
-                             "adjudicated_neutron_alarm_count = NULL, " +
-                             "adjudicated_gamma_neutron_alarm_count = NULL, " +
-                             "neutron_high_fault_count = NULL, " +
-                             "alarm_category_gamma_count = NULL, " +
-                             "alarm_category_neutron_count = NULL " +
-                             "WHERE generation_id IN (SELECT id FROM oscar_archive_generation WHERE store_key = ?)")) {
-            ps.setString(1, table);
-            ps.executeUpdate();
+        // Simulate a pre-v3.12.0 upgraded catalog where all 12 generations had full non-sparse
+        // oscar_archive_schema rows (telemetry_stream_set_id IS NULL) and newly added columns are NULL.
+        try (Connection c = openPg()) {
+            try (PreparedStatement insertLegacy = c.prepareStatement(
+                    "INSERT INTO oscar_archive_schema(generation_id, datastream_id, schema_sha256, summary_populated, row_count) " +
+                            "SELECT g.id, u.ds_id, u.schema_sha256, true, 1 " +
+                            "FROM oscar_archive_generation g " +
+                            "JOIN oscar_archive_stream_set ss ON ss.id = g.telemetry_stream_set_id " +
+                            "CROSS JOIN LATERAL unnest(ss.datastream_ids, ss.schema_sha256s) AS u(ds_id, schema_sha256) " +
+                            "WHERE g.store_key = ? " +
+                            "ON CONFLICT (generation_id, datastream_id) DO NOTHING")) {
+                insertLegacy.setString(1, table);
+                insertLegacy.executeUpdate();
+            }
+            try (PreparedStatement clearSparse = c.prepareStatement(
+                    "UPDATE oscar_archive_generation SET telemetry_stream_set_id = NULL, " +
+                            "telemetry_summary_complete = false, summary_backfill_flags = 0 " +
+                            "WHERE store_key = ?")) {
+                clearSparse.setString(1, table);
+                clearSparse.executeUpdate();
+            }
+            try (PreparedStatement ps = c.prepareStatement(
+                    "UPDATE oscar_archive_schema SET " +
+                            "summary_version = NULL, " +
+                            "unadjudicated_gamma_alarm_count = NULL, " +
+                            "unadjudicated_neutron_alarm_count = NULL, " +
+                            "unadjudicated_gamma_neutron_alarm_count = NULL, " +
+                            "adjudicated_gamma_alarm_count = NULL, " +
+                            "adjudicated_neutron_alarm_count = NULL, " +
+                            "adjudicated_gamma_neutron_alarm_count = NULL, " +
+                            "neutron_high_fault_count = NULL, " +
+                            "alarm_category_gamma_count = NULL, " +
+                            "alarm_category_neutron_count = NULL " +
+                            "WHERE generation_id IN (SELECT id FROM oscar_archive_generation WHERE store_key = ?)")) {
+                ps.setString(1, table);
+                ps.executeUpdate();
+            }
         }
 
         // With archive exceeding inline threshold (4), migrate() must NOT run a synchronous full-table UPDATE.
@@ -1931,14 +1964,26 @@ public class TestMultiTierParquetCompactionIntegration {
                         assertEquals("Zero alarm_category_gamma_count stored sparsely as SQL NULL",
                                 null, rs.getObject(8, Long.class));
                     } else {
-                        assertEquals("Zero gamma_alarm_count on telemetry stream stored sparsely as SQL NULL",
-                                null, rs.getObject(5, Long.class));
-                        assertEquals("Zero neutron_high_fault_count stored sparsely as SQL NULL",
-                                null, rs.getObject(7, Long.class));
+                        throw new AssertionError("All-zero non-spatial RAW_TELEMETRY stream must be omitted from oscar_archive_schema: " + dsId);
                     }
                 }
             }
-            assertEquals(2, rows);
+            assertEquals("Only RAW_EVENTS stream row should exist in oscar_archive_schema; all-zero RAW_TELEMETRY stream is omitted",
+                    1, rows);
+        }
+        try (Connection c = openPg();
+             PreparedStatement ps = c.prepareStatement(
+                     "SELECT g.telemetry_summary_complete, ss.datastream_ids " +
+                             "FROM oscar_archive_generation g " +
+                             "JOIN oscar_archive_stream_set ss ON ss.id = g.telemetry_stream_set_id " +
+                             "WHERE g.id = ?")) {
+            ps.setObject(1, rawTelGen.id());
+            try (ResultSet rs = ps.executeQuery()) {
+                assertTrue(rs.next());
+                assertTrue("Sparse RAW_TELEMETRY generation must set telemetry_summary_complete=true", rs.getBoolean(1));
+                Long[] ids = (Long[]) rs.getArray(2).getArray();
+                assertEquals(List.of(gammaStream.getIdAsLong()), List.of(ids));
+            }
         }
 
         // Compact V2 NULL zeros must NEVER trigger any legacy upgrade/summary/extended backfill.
@@ -2221,7 +2266,8 @@ public class TestMultiTierParquetCompactionIntegration {
             assertEquals(-84.2950, oakBounds[3], 1e-6);
         }
 
-        // Fixed telemetry stream must have NULL spatial bounds while 1 Hz mobile location telemetry carries Paris bounds
+        // Fixed all-zero telemetry stream is omitted sparsely from oscar_archive_schema (deduplicated in
+        // oscar_archive_stream_set) while 1 Hz mobile location telemetry keeps its sparse Paris bounds row
         try (Connection conn = openPg();
              PreparedStatement stmt = conn.prepareStatement(
                      "SELECT datastream_id, min_lat, max_lat, min_lon, max_lon FROM oscar_archive_schema WHERE generation_id = ?")) {
@@ -2231,20 +2277,15 @@ public class TestMultiTierParquetCompactionIntegration {
                 while (rs.next()) {
                     telRows++;
                     long dsId = rs.getLong(1);
-                    if (dsId == fixedTelStream.getIdAsLong()) {
-                        assertNull(rs.getObject(2));
-                        assertNull(rs.getObject(3));
-                        assertNull(rs.getObject(4));
-                        assertNull(rs.getObject(5));
-                    } else if (dsId == mobileTrackTelStream.getIdAsLong()) {
-                        assertEquals(48.8566, rs.getDouble(2), 1e-6);
-                        assertEquals(48.8566, rs.getDouble(3), 1e-6);
-                        assertEquals(2.3522, rs.getDouble(4), 1e-6);
-                        assertEquals(2.3522, rs.getDouble(5), 1e-6);
-                    }
+                    assertEquals("Only mobile spatial telemetry stream should have a sparse schema row",
+                            mobileTrackTelStream.getIdAsLong(), dsId);
+                    assertEquals(48.8566, rs.getDouble(2), 1e-6);
+                    assertEquals(48.8566, rs.getDouble(3), 1e-6);
+                    assertEquals(2.3522, rs.getDouble(4), 1e-6);
+                    assertEquals(2.3522, rs.getDouble(5), 1e-6);
                 }
             }
-            assertEquals(2, telRows);
+            assertEquals(1, telRows);
         }
 
         // 2. Verify catalog-only bbox pruning (0 DuckDB opens!)
@@ -2547,5 +2588,301 @@ public class TestMultiTierParquetCompactionIntegration {
                 .withResultTime(time)
                 .withResult(block)
                 .build();
+    }
+
+    @Test
+    public void sparseRawTelemetryEliminatesSchemaGrowthPreservesFaultsReadsOverlaysHoldsAndUsesWindowEndIndex()
+            throws Exception {
+        String table = uniqueTableName("sparsetel");
+        Path archiveRoot = temporary.newFolder("archive-sparsetel").toPath();
+        Path duckTmp = archiveRoot.resolveSibling("ducktmp-sparsetel");
+        TieredArchiveConfig cfg = parquetPrimaryConfig(archiveRoot, duckTmp,
+                List.of("occupancy", "gammaCounts", "neutronCounts"));
+        OscarTieredObsStore store = openStore(table, cfg);
+
+        BigId occStream = addEventOccupancyStream(store, 700L, "occupancy");
+        List<BigId> gammaStreams = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            gammaStreams.add(addAlarmStateStream(store, 701L + i, "gammaCounts",
+                    new String[]{"Background", "Alarm", "Fault - Gamma High", "Fault - Gamma Low"}));
+        }
+        BigId numericTelStream = addTelemetryStream(store, 750L, "neutronCounts");
+
+        // Window 1 (all-zero telemetry): 10 gammaCounts + 1 numeric neutronCounts -> 0 rows in oscar_archive_schema!
+        Instant w1Start = Instant.parse("2026-10-01T00:00:00Z");
+        Instant w1End = w1Start.plus(30, ChronoUnit.MINUTES);
+        store.add(eventOccupancyObs(occStream, w1Start.plusSeconds(10), w1Start.plusSeconds(10),
+                "occ-sparse-1", true, false, 150, 2, 0, 0));
+        List<BigId> w1TelIds = new ArrayList<>();
+        for (int i = 0; i < gammaStreams.size(); i++) {
+            w1TelIds.add(store.add(alarmStateObs(gammaStreams.get(i), w1Start.plusSeconds(20 + i), "Background")));
+        }
+        BigId w1NumericId = store.add(telemetryObs(numericTelStream, w1Start.plusSeconds(50),
+                w1Start.plusSeconds(50), 250.0, 4.0));
+        commitStore(store);
+
+        ArchiveGeneration w1Ev = store.archiveWindow(w1Start, w1End, TieredArchiveConfig.PROFILE_RAW_EVENTS).orElseThrow();
+        ArchiveGeneration w1Tel = store.archiveWindow(w1Start, w1End, TieredArchiveConfig.PROFILE_RAW_TELEMETRY).orElseThrow();
+
+        // Window 2 (sparse fault on 1 of 10 gammaStreams): only 1 sparse row in oscar_archive_schema!
+        Instant w2Start = w1End;
+        Instant w2End = w2Start.plus(30, ChronoUnit.MINUTES);
+        BigId faultedObsId = null;
+        for (int i = 0; i < gammaStreams.size(); i++) {
+            String state = (i == 3) ? "Fault - Gamma High" : "Background";
+            BigId id = store.add(alarmStateObs(gammaStreams.get(i), w2Start.plusSeconds(20 + i), state));
+            if (i == 3)
+                faultedObsId = id;
+        }
+        BigId w2NumericId = store.add(telemetryObs(numericTelStream, w2Start.plusSeconds(50),
+                w2Start.plusSeconds(50), 60.0, 2.0));
+        commitStore(store);
+        ArchiveGeneration w2Tel = store.archiveWindow(w2Start, w2End, TieredArchiveConfig.PROFILE_RAW_TELEMETRY).orElseThrow();
+
+        // Window 3 (simulate legacy pre-sparse RAW_TELEMETRY generation for mixed-era coexistence)
+        Instant w3Start = w2End;
+        Instant w3End = w3Start.plus(30, ChronoUnit.MINUTES);
+        store.add(alarmStateObs(gammaStreams.get(0), w3Start.plusSeconds(20), "Fault - Gamma Low"));
+        store.add(alarmStateObs(gammaStreams.get(1), w3Start.plusSeconds(25), "Background"));
+        commitStore(store);
+        ArchiveGeneration w3LegacyTel = store.archiveWindow(w3Start, w3End, TieredArchiveConfig.PROFILE_RAW_TELEMETRY).orElseThrow();
+        try (Connection conn = openPg()) {
+            // Convert w3LegacyTel to legacy non-sparse shape (telemetry_stream_set_id=NULL, full rows)
+            try (PreparedStatement ins = conn.prepareStatement(
+                    "INSERT INTO oscar_archive_schema(generation_id, datastream_id, schema_sha256, " +
+                            "summary_populated, summary_version, row_count) " +
+                            "SELECT g.id, u.ds_id, u.schema_sha256, true, 2, 1 " +
+                            "FROM oscar_archive_generation g " +
+                            "JOIN oscar_archive_stream_set ss ON ss.id = g.telemetry_stream_set_id " +
+                            "CROSS JOIN LATERAL unnest(ss.datastream_ids, ss.schema_sha256s) AS u(ds_id, schema_sha256) " +
+                            "WHERE g.id = ? " +
+                            "ON CONFLICT (generation_id, datastream_id) DO NOTHING")) {
+                ins.setObject(1, w3LegacyTel.id());
+                ins.executeUpdate();
+            }
+            try (PreparedStatement upd = conn.prepareStatement(
+                    "UPDATE oscar_archive_generation SET telemetry_stream_set_id = NULL, " +
+                            "telemetry_summary_complete = false WHERE id = ?")) {
+                upd.setObject(1, w3LegacyTel.id());
+                upd.executeUpdate();
+            }
+        }
+
+        // 1. Assert exact sparse oscar_archive_schema row counts, deduplicated stream-set sharing, & verify parity.
+        try (Connection conn = openPg()) {
+            assertEquals("Clean RAW_TELEMETRY window must write 0 oscar_archive_schema rows",
+                    0L, querySchemaRowCount(conn, w1Tel.id()));
+            assertEquals("Faulted RAW_TELEMETRY window must write ONLY 1 sparse oscar_archive_schema row",
+                    1L, querySchemaRowCount(conn, w2Tel.id()));
+            assertEquals("Legacy RAW_TELEMETRY window keeps full rows",
+                    2L, querySchemaRowCount(conn, w3LegacyTel.id()));
+            // w1Tel and w2Tel share identical stream set -> must reference the exact same deduplicated stream_set_id!
+            try (PreparedStatement ssCheck = conn.prepareStatement(
+                    "SELECT count(DISTINCT telemetry_stream_set_id) FROM oscar_archive_generation WHERE id IN (?, ?)")) {
+                ssCheck.setObject(1, w1Tel.id());
+                ssCheck.setObject(2, w2Tel.id());
+                try (ResultSet rs = ssCheck.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertEquals("Identical RAW_TELEMETRY windows must share 1 deduplicated oscar_archive_stream_set row",
+                            1L, rs.getLong(1));
+                }
+            }
+            assertArchiveVerifyClean(conn, table, archiveRoot);
+        }
+
+        // 2. Cold reads decode seamlessly from SHA-256-verified generation-<uuid>.schemas.json.gz sidecars.
+        IObsData coldCleanTel = store.get(w1TelIds.get(0));
+        assertNotNull("Cold point read on omitted sparse RAW_TELEMETRY row must succeed", coldCleanTel);
+        assertEquals("Background", coldCleanTel.getResult().getStringValue(0));
+        IObsData coldNumTel = store.get(w1NumericId);
+        assertNotNull(coldNumTel);
+        assertEquals(250.0, coldNumTel.getResult().getDoubleValue(0), 1e-6);
+
+        // 3. Exact CQL fault counts serve purely from PostgreSQL across mixed sparse + legacy with 0 DuckDB opens!
+        ObsFilter gammaHighFault = new ObsFilter.Builder()
+                .withCQLFilter("alarmState = 'Fault - Gamma High'")
+                .build();
+        ObsFilter gammaLowFault = new ObsFilter.Builder()
+                .withCQLFilter("alarmState = 'Fault - Gamma Low'")
+                .build();
+        ObsFilter neutronHighFault = new ObsFilter.Builder()
+                .withCQLFilter("alarmState = 'Fault - Neutron High'")
+                .build();
+        assertEquals(1L, store.countMatchingEntries(gammaHighFault));
+        assertEquals(1L, store.countMatchingEntries(gammaLowFault));
+        assertEquals(0L, store.countMatchingEntries(neutronHighFault));
+
+        List<ArchiveGeneration> allCold = store.getArchiveCatalog().candidates(
+                w1Start, w3End, null, null, null, null);
+        assertEquals(4, allCold.size());
+        var highPlan = store.getArchiveCatalog().summarizeColdCandidates(
+                allCold, null, null, null, Set.of(),
+                org.sensorhub.impl.datastore.postgis.builder.filter.JsonCqlEvaluator
+                        .summaryCounterSpec(gammaHighFault.getCQLFilter()).orElseThrow());
+        assertEquals(1L, highPlan.summarizedCount());
+        assertTrue("Sparse RAW_TELEMETRY must serve Gamma High fault count with 0 DuckDB opens",
+                highPlan.remainingCandidates().isEmpty());
+        var zeroPlan = store.getArchiveCatalog().summarizeColdCandidates(
+                allCold, null, null, null, Set.of(),
+                org.sensorhub.impl.datastore.postgis.builder.filter.JsonCqlEvaluator
+                        .summaryCounterSpec(neutronHighFault.getCQLFilter()).orElseThrow());
+        assertEquals(0L, zeroPlan.summarizedCount());
+        assertTrue("Sparse RAW_TELEMETRY must serve 0-fault count with 0 DuckDB opens",
+                zeroPlan.remainingCandidates().isEmpty());
+
+        // 4. Non-alarm CQL count & stream-filtered Filter.INCLUDE must NEVER falsely prune omitted telemetry rows!
+        ObsFilter numericFilter = new ObsFilter.Builder()
+                .withDataStreams(numericTelStream)
+                .withCQLFilter("gammaGrossCount > 100")
+                .build();
+        assertEquals(1L, store.countMatchingEntries(numericFilter));
+        assertEquals(2L, store.countMatchingEntries(new ObsFilter.Builder()
+                .withDataStreams(numericTelStream).build()));
+        assertEquals(25L, store.countMatchingEntries(new ObsFilter.Builder().build()));
+
+        // 5. Cold store.put() overlay mutation on omitted sparse RAW_TELEMETRY row works and updates fault counts!
+        store.put(w1TelIds.get(5), alarmStateObs(gammaStreams.get(5), w1Start.plusSeconds(25), "Fault - Gamma High"));
+        assertEquals(2L, store.countMatchingEntries(gammaHighFault));
+        store.put(faultedObsId, alarmStateObs(gammaStreams.get(3), w2Start.plusSeconds(23), "Background"));
+        assertEquals(1L, store.countMatchingEntries(gammaHighFault));
+
+        // 6. Active ARCHIVE_GENERATION retention hold on sparse RAW_TELEMETRY blocks obs_datastreams deletion!
+        try (Connection conn = openPg();
+             PreparedStatement holdIns = conn.prepareStatement(
+                     "INSERT INTO oscar_retention_hold(id, store_key, id_scope, subject_type, subject_id, reason, created_by, resolution_mode) " +
+                             "VALUES (?, ?, ?, 'ARCHIVE_GENERATION', ?, 'sparse-hold-test', 'tester', 'GENERATION_EXACT')")) {
+            holdIns.setObject(1, UUID.randomUUID());
+            holdIns.setString(2, table);
+            holdIns.setInt(3, ID_SCOPE);
+            holdIns.setString(4, w1Tel.id().toString());
+            holdIns.executeUpdate();
+        }
+        boolean holdBlockedDelete = false;
+        try {
+            store.getDataStreams().remove(new org.sensorhub.api.datastore.obs.DataStreamKey(gammaStreams.get(7)));
+        } catch (IllegalStateException expected) {
+            holdBlockedDelete = true;
+        }
+        assertTrue("Active retention hold on sparse RAW_TELEMETRY must block datastream deletion", holdBlockedDelete);
+
+        // 7. Verified cold latest & latestWindowEnd work for active AND older/offline streams, and use
+        //    oscar_archive_generation_window_end_desc_idx + oscar_archive_stream_catalog even with 2,000 generations!
+        var latestMap = store.getArchiveCatalog().loadVerifiedColdLatestByDataStream(
+                ID_SCOPE,
+                Set.of(gammaStreams.get(0).getIdAsLong(), gammaStreams.get(8).getIdAsLong(),
+                        numericTelStream.getIdAsLong()));
+        assertEquals(3, latestMap.size());
+        assertEquals(w2NumericId.getIdAsLong(), latestMap.get(numericTelStream.getIdAsLong()).observation().id());
+        assertEquals(w3End, store.getArchiveCatalog().latestWindowEnd(gammaStreams.get(0).getIdAsLong()).orElseThrow());
+        assertEquals(w2End, store.getArchiveCatalog().latestWindowEnd(gammaStreams.get(8).getIdAsLong()).orElseThrow());
+
+        // Populate 2,000 synthetic sparse RAW_TELEMETRY generations sharing the deduplicated stream set
+        // to verify PostgreSQL 19 index plans stay O(log N) / O(1)!
+        try (Connection conn = openPg()) {
+            int sharedStreamSetId;
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT telemetry_stream_set_id FROM oscar_archive_generation WHERE id = ?")) {
+                ps.setObject(1, w1Tel.id());
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertTrue(rs.next());
+                    sharedStreamSetId = rs.getInt(1);
+                }
+            }
+            try (PreparedStatement bulkGen = conn.prepareStatement(
+                    "WITH series AS (SELECT generate_series(1, 2000) AS n), " +
+                            "jobs AS (" +
+                            "  INSERT INTO oscar_archive_job(id, store_key, id_scope, profile, window_start, window_end, revision, state) " +
+                            "  SELECT gen_random_uuid(), ?, ?, 'RAW_TELEMETRY', " +
+                            "         '2026-10-02T00:00:00Z'::timestamptz + ((n - 1) * interval '30 minutes'), " +
+                            "         '2026-10-02T00:00:00Z'::timestamptz + (n * interval '30 minutes'), 1, 'SEALED' " +
+                            "  FROM series RETURNING id, window_start, window_end) " +
+                            "INSERT INTO oscar_archive_generation(id, job_id, store_key, id_scope, profile, window_start, window_end, " +
+                            "  state, object_path, manifest_path, sha256, row_count, min_id, max_id, parity_verified, " +
+                            "  summary_backfill_flags, telemetry_stream_set_id, telemetry_summary_complete) " +
+                            "SELECT gen_random_uuid(), id, ?, ?, 'RAW_TELEMETRY', window_start, window_end, 'SEALED', " +
+                            "  'synthetic/' || id || '.parquet', 'synthetic/' || id || '.manifest.json', repeat('a', 64), " +
+                            "  1000, 1, 1000, true, 7, ?, true FROM jobs")) {
+                bulkGen.setString(1, table);
+                bulkGen.setInt(2, ID_SCOPE);
+                bulkGen.setString(3, table);
+                bulkGen.setInt(4, ID_SCOPE);
+                bulkGen.setInt(5, sharedStreamSetId);
+                bulkGen.executeUpdate();
+            }
+            try (Statement analyze = conn.createStatement()) {
+                analyze.execute("ANALYZE oscar_archive_generation, oscar_archive_stream_set, oscar_archive_stream_catalog, oscar_archive_schema, oscar_obs_latest");
+            }
+            // Verify latestWindowEnd uses oscar_archive_generation_window_end_desc_idx + InitPlan on oscar_archive_stream_set!
+            StringBuilder plan = new StringBuilder();
+            try (PreparedStatement exp = conn.prepareStatement(
+                    "EXPLAIN (ANALYZE, BUFFERS) SELECT g.window_end FROM oscar_archive_generation g " +
+                            "WHERE g.store_key=? AND g.id_scope=? AND g.state IN ('ACTIVE','SEALED') " +
+                            "AND g.telemetry_stream_set_id = ANY (" +
+                            "  ARRAY(SELECT ss.id FROM oscar_archive_stream_set ss WHERE ? = ANY (ss.datastream_ids))) " +
+                            "ORDER BY g.window_end DESC LIMIT 1")) {
+                exp.setString(1, table);
+                exp.setInt(2, ID_SCOPE);
+                exp.setLong(3, gammaStreams.get(0).getIdAsLong());
+                try (ResultSet rs = exp.executeQuery()) {
+                    while (rs.next())
+                        plan.append(rs.getString(1)).append('\n');
+                }
+            }
+            String planText = plan.toString();
+            assertTrue("Expected oscar_archive_generation_window_end_desc_idx in plan:\n" + planText,
+                    planText.contains("oscar_archive_generation_window_end_desc_idx"));
+        }
+
+        // 8. Normal cold telemetry schema lookup resolves purely in PostgreSQL via oscar_archive_stream_set +
+        //    oscar_archive_schema_blob (zero sidecar disk I/O!), while sidecar recovery fallback fails closed on tamper!
+        Path w1SidecarPath = null;
+        try (Connection conn = openPg();
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT relative_path FROM oscar_archive_object " +
+                             "WHERE generation_id = ? AND kind = 'DATASTREAM_SCHEMAS'")) {
+            ps.setObject(1, w1Tel.id());
+            try (ResultSet rs = ps.executeQuery()) {
+                assertTrue(rs.next());
+                w1SidecarPath = archiveRoot.resolve(rs.getString(1));
+            }
+        }
+        assertNotNull(w1SidecarPath);
+        Files.write(w1SidecarPath, new byte[]{1, 2, 3, 4});
+        ArchiveCatalog freshCatalog = new ArchiveCatalog(
+                () -> {
+                    try {
+                        return openPg();
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                },
+                table, ID_SCOPE, cfg);
+        assertTrue("Normal sparse RAW_TELEMETRY schema resolution must succeed from PostgreSQL stream-set without touching disk sidecar",
+                freshCatalog.schemaJson(w1Tel.id(), gammaStreams.get(0).getIdAsLong()).isPresent());
+        // Now clear telemetry_stream_set_id to force disaster-recovery sidecar fallback and verify fail-closed tamper rejection!
+        try (Connection conn = openPg();
+             PreparedStatement clearSet = conn.prepareStatement(
+                     "UPDATE oscar_archive_generation SET telemetry_stream_set_id = NULL WHERE id = ?")) {
+            clearSet.setObject(1, w1Tel.id());
+            clearSet.executeUpdate();
+        }
+        boolean rejectedTamper = false;
+        try {
+            freshCatalog.schemaJson(w1Tel.id(), gammaStreams.get(0).getIdAsLong());
+        } catch (IllegalStateException expected) {
+            rejectedTamper = expected.getMessage() != null && expected.getMessage().contains("checksum mismatch");
+        }
+        assertTrue("Tampered schemas.json.gz sidecar fallback must fail closed with checksum mismatch", rejectedTamper);
+    }
+
+    private static long querySchemaRowCount(Connection conn, UUID generationId) throws Exception {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT count(*) FROM oscar_archive_schema WHERE generation_id = ?")) {
+            ps.setObject(1, generationId);
+            try (ResultSet rs = ps.executeQuery()) {
+                assertTrue(rs.next());
+                return rs.getLong(1);
+            }
+        }
     }
 }

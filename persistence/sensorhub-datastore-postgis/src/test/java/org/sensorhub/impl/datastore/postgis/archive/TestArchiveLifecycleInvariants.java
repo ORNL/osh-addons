@@ -240,6 +240,8 @@ public class TestArchiveLifecycleInvariants {
                     case "prepareStatement" -> {
                         String sqlText = (String) arguments[0];
                         boolean isSchemaPrecheck = sqlText.startsWith(
+                                "SELECT 1 FROM oscar_archive_stream_catalog ")
+                                || sqlText.startsWith(
                                 "SELECT 1 FROM oscar_archive_schema WHERE datastream_id=ANY");
                         List<Object> binds = new ArrayList<>();
                         if (!isSchemaPrecheck) {
@@ -284,11 +286,11 @@ public class TestArchiveLifecycleInvariants {
 
         assertEquals("result_probe", capturedBinds.get(0).get(0));
         assertEquals(5, capturedBinds.get(0).get(1));
-        assertEquals(6, capturedBinds.get(0).size());
-        assertEquals(5, capturedBinds.get(1).size());
-        assertEquals(7, capturedBinds.get(2).size());
-        assertEquals(9, capturedBinds.get(2).get(6));
-        assertEquals(6, capturedBinds.get(3).size());
+        assertEquals(7, capturedBinds.get(0).size());
+        assertEquals(6, capturedBinds.get(1).size());
+        assertEquals(8, capturedBinds.get(2).size());
+        assertEquals(9, capturedBinds.get(2).get(7));
+        assertEquals(7, capturedBinds.get(3).size());
         assertEquals(4, freedArrays.get());
     }
 

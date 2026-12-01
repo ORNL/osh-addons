@@ -408,7 +408,8 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
         if (System.getenv("OSCAR_IT_ARCHIVE_DIR") != null) {
             try (Connection connection = open(); Statement statement = connection.createStatement()) {
                 statement.execute("TRUNCATE oscar_archive_job CASCADE");
-                statement.execute("TRUNCATE oscar_retention_hold, oscar_deletion_plan, " +
+                statement.execute("TRUNCATE oscar_archive_stream_set, oscar_archive_stream_catalog, " +
+                        "oscar_retention_hold, oscar_deletion_plan, " +
                         "oscar_media_manifest, oscar_backup_epoch CASCADE");
             }
             Path root = Path.of(System.getenv("OSCAR_IT_ARCHIVE_DIR")).toAbsolutePath().normalize();
