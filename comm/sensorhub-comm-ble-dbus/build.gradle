@@ -4,7 +4,7 @@ ext.details = 'Bluetooth Smart (Low Energy) network adapter based on D-Bus (Linu
 def thisProjectDir = projectDir
 rootProject.allprojects {
   repositories {
-    maven { url "file:///$thisProjectDir/libs" }
+    maven { url = new File(thisProjectDir, 'libs').toURI() }
   }
 }
 

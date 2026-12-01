@@ -4,7 +4,7 @@ ext.details = 'Serial communication provider based on RXTX library'
 def thisProjectDir = projectDir
 rootProject.allprojects {
   repositories {
-    maven { url "file:///$thisProjectDir/libs" }
+    maven { url = new File(thisProjectDir, 'libs').toURI() }
   }
 }
 

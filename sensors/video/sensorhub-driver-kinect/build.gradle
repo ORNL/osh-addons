@@ -13,7 +13,7 @@ def thisProjectDir = projectDir
 rootProject.allprojects {
   repositories {
     mavenCentral()
-    maven { url "file:///$thisProjectDir/libs" }
+    maven { url = new File(thisProjectDir, 'libs').toURI() }
   }
 }
 
