@@ -543,29 +543,47 @@ public class PostgisCommandStoreImpl extends PostgisStore<QueryBuilderCommandSto
         String commandTable = queryBuilder.getStoreTableName();
         String streamTable = commandStreamStore.getDatastoreName();
         String statusTable = commandStatusStore.getDatastoreName();
-        String selectCandidatesSql = "SELECT c.id FROM " + commandTable + " c "
-                + "WHERE c." + ISSUE_TIME + " < ? "
-                + "AND NOT EXISTS ("
-                + "  SELECT 1 FROM " + streamTable + " cs "
-                + "  WHERE cs.id = c." + COMMANDSTREAM_ID + " "
-                + "  AND cs.data->>'controlInputName' = '" + IMMUTABLE_ADJUDICATION_CONTROL_NAME + "'"
-                + ") ORDER BY c." + ISSUE_TIME + " ASC, c.id ASC LIMIT ?";
+        String selectTransientStreamsSql = "SELECT id FROM " + streamTable
+                + " WHERE COALESCE(data->>'controlInputName', '') <> '" + IMMUTABLE_ADJUDICATION_CONTROL_NAME + "'";
+        // Materialize the transient stream subset first so PostgreSQL uses cmd_commandstream_idx
+        // rather than scanning hundreds of thousands of immutable adjudication rows via cmd_issue_time_idx.
+        String selectCandidatesSql = "WITH transient AS MATERIALIZED ("
+                + "  SELECT c.id, c." + ISSUE_TIME
+                + "  FROM " + commandTable + " c"
+                + "  WHERE c." + COMMANDSTREAM_ID + " = ANY (?::bigint[])"
+                + "    AND c." + ISSUE_TIME + " < ?"
+                + ") SELECT id FROM transient ORDER BY " + ISSUE_TIME + " ASC, id ASC LIMIT ?";
         String deleteStatusSql = "DELETE FROM " + statusTable
                 + " WHERE " + ICommandStatusStore.CommandStatusField.COMMAND_ID + " = ANY (?::bigint[])";
         String deleteCommandSql = "DELETE FROM " + commandTable
                 + " WHERE id = ANY (?::bigint[])";
         int deletedCommands = 0;
         try (Connection connection = this.connectionManager.getConnection()) {
+            List<Long> transientStreamIds = new ArrayList<>();
+            try (PreparedStatement streamStmt = connection.prepareStatement(selectTransientStreamsSql);
+                 ResultSet rs = streamStmt.executeQuery()) {
+                while (rs.next()) {
+                    transientStreamIds.add(rs.getLong(1));
+                }
+            }
+            if (transientStreamIds.isEmpty()) {
+                return 0;
+            }
             Timestamp cutoffTs = Timestamp.from(cutoff);
             List<Long> candidateIds = new ArrayList<>();
+            java.sql.Array transientStreamArray = connection.createArrayOf(
+                    "bigint", transientStreamIds.toArray(new Long[0]));
             try (PreparedStatement selectStmt = connection.prepareStatement(selectCandidatesSql)) {
-                selectStmt.setTimestamp(1, cutoffTs, UTC_LOCAL);
-                selectStmt.setInt(2, maxBatchSize);
+                selectStmt.setArray(1, transientStreamArray);
+                selectStmt.setTimestamp(2, cutoffTs, UTC_LOCAL);
+                selectStmt.setInt(3, maxBatchSize);
                 try (ResultSet rs = selectStmt.executeQuery()) {
                     while (rs.next()) {
                         candidateIds.add(rs.getLong(1));
                     }
                 }
+            } finally {
+                transientStreamArray.free();
             }
             if (candidateIds.isEmpty()) {
                 return 0;

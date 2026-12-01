@@ -14,8 +14,10 @@ package org.sensorhub.impl.datastore.postgis;
 
 import com.google.common.collect.Range;
 import org.junit.Test;
+import org.sensorhub.api.command.ICommandStatus;
 import org.sensorhub.api.common.BigId;
 import org.sensorhub.api.datastore.TemporalFilter;
+import org.sensorhub.api.datastore.command.CommandStatusFilter;
 import org.sensorhub.api.datastore.command.CommandStreamFilter;
 import org.sensorhub.api.datastore.deployment.DeploymentFilter;
 import org.sensorhub.api.datastore.feature.FeatureFilter;
@@ -27,6 +29,7 @@ import org.sensorhub.api.datastore.obs.ObsFilter;
 import org.sensorhub.api.datastore.procedure.ProcedureFilter;
 import org.sensorhub.api.datastore.system.SystemFilter;
 import org.sensorhub.impl.datastore.postgis.builder.ParameterizedQuery;
+import org.sensorhub.impl.datastore.postgis.builder.QueryBuilderCommandStatusStore;
 import org.sensorhub.impl.datastore.postgis.builder.QueryBuilderCommandStreamStore;
 import org.sensorhub.impl.datastore.postgis.builder.QueryBuilderDataStreamStore;
 import org.sensorhub.impl.datastore.postgis.builder.QueryBuilderDeploymentStore;
@@ -846,6 +849,59 @@ public class TestParameterizedQueryBuilder {
         PostgisBaseFeatureStoreImpl.bindPreparedFeatureWrite(recordingPs, writeNullGeom);
         assertEquals("NULL:" + Types.BINARY, bound.get(3));
         assertEquals(maliciousJson, bound.get(5));
+    }
+
+    @Test
+    public void testCommandStatusSelectOmitsDistinctOnForNonLatestQueriesAndPreservesLatest() {
+        QueryBuilderCommandStatusStore builder = new QueryBuilderCommandStatusStore("cmdstatus") {};
+        builder.linkTo((org.sensorhub.api.datastore.command.ICommandStreamStore) Proxy.newProxyInstance(
+                org.sensorhub.api.datastore.command.ICommandStreamStore.class.getClassLoader(),
+                new Class<?>[]{org.sensorhub.api.datastore.command.ICommandStreamStore.class},
+                (proxy, method, arguments) -> {
+                    if ("getDatastoreName".equals(method.getName()))
+                        return "cmdstreams";
+                    throw new UnsupportedOperationException(method.getName());
+                }));
+        builder.linkTo((org.sensorhub.api.datastore.command.ICommandStore) Proxy.newProxyInstance(
+                org.sensorhub.api.datastore.command.ICommandStore.class.getClassLoader(),
+                new Class<?>[]{org.sensorhub.api.datastore.command.ICommandStore.class},
+                (proxy, method, arguments) -> {
+                    if ("getDatastoreName".equals(method.getName()))
+                        return "cmd";
+                    throw new UnsupportedOperationException(method.getName());
+                }));
+
+        CommandStatusFilter nonLatestBounded = new CommandStatusFilter.Builder()
+                .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                .withLimit(20L)
+                .build();
+        ParameterizedQuery boundedQuery = builder.createParameterizedSelectEntriesQuery(nonLatestBounded, null);
+        String boundedSql = boundedQuery.sql();
+        assertFalse("Non-latest command status query must not force full-table DISTINCT ON: " + boundedSql,
+                boundedSql.toUpperCase(java.util.Locale.ROOT).contains("DISTINCT ON"));
+        assertFalse("Non-latest command status query must not force unconditional ORDER BY: " + boundedSql,
+                boundedSql.toUpperCase(java.util.Locale.ROOT).contains("ORDER BY"));
+        assertPlaceholderCountMatchesParams(boundedQuery);
+
+        CommandStatusFilter latestReportTime = new CommandStatusFilter.Builder()
+                .withReportTime(new TemporalFilter.Builder().withLatestTime().build())
+                .build();
+        ParameterizedQuery latestReportQuery = builder.createParameterizedSelectEntriesQuery(latestReportTime, null);
+        String latestReportSql = latestReportQuery.sql();
+        assertTrue("Latest reportTime query must keep DISTINCT ON: " + latestReportSql,
+                latestReportSql.toUpperCase(java.util.Locale.ROOT).contains("DISTINCT ON"));
+        assertTrue("Latest reportTime query must order by reportTime DESC: " + latestReportSql,
+                latestReportSql.contains("cmdstatus.reportTime DESC"));
+
+        CommandStatusFilter latestExecTime = new CommandStatusFilter.Builder()
+                .withExecutionTime(new TemporalFilter.Builder().withLatestTime().build())
+                .build();
+        ParameterizedQuery latestExecQuery = builder.createParameterizedSelectEntriesQuery(latestExecTime, null);
+        String latestExecSql = latestExecQuery.sql();
+        assertTrue("Latest executionTime query must keep DISTINCT ON: " + latestExecSql,
+                latestExecSql.toUpperCase(java.util.Locale.ROOT).contains("DISTINCT ON"));
+        assertTrue("Latest executionTime query must order by executionTime DESC: " + latestExecSql,
+                latestExecSql.contains("cmdstatus.executionTime DESC"));
     }
 
     private static final class ExposedSelectFoiFilterQuery extends SelectFoiFilterQuery {

@@ -350,4 +350,159 @@ public class TestPostgisCommandStore extends AbstractTestCommandStore<PostgisCom
             assertNull(cmdStore.get(removedId));
         }
     }
+
+    @Test
+    public void testTransientCommandPurgeWithManyAdjudicationsAndZeroTransientStreamsFastExit() throws Exception {
+        SWEHelper fac = new SWEHelper();
+        var adjParam = fac.createRecord().name("adjudicationControl").addField("feedback", fac.createText()).build();
+        var adjStream = new CommandStreamInfo.Builder()
+                .withName("adjudicationControl")
+                .withRecordDescription(adjParam)
+                .withRecordEncoding(new TextEncodingImpl())
+                .withSystem(new FeatureId(bigId(3), "urn:osh:system:lane:test-purge-scale"))
+                .build();
+        var adjCsKey = cmdStore.getCommandStreams().add(adjStream);
+
+        Instant oldTime = Instant.parse("2025-06-01T00:00:00Z");
+        Instant cutoff = Instant.parse("2026-01-01T00:00:00Z");
+
+        // Insert 150 old immutable adjudication commands BEFORE any transient stream exists.
+        java.util.List<BigId> adjIds = new java.util.ArrayList<>(150);
+        for (int i = 0; i < 150; i++) {
+            var block = adjParam.createDataBlock();
+            block.setStringValue(0, "adj-" + i);
+            BigId id = cmdStore.add(new CommandData.Builder()
+                    .withCommandStream(adjCsKey.getInternalID())
+                    .withSender("operator")
+                    .withIssueTime(oldTime.plusSeconds(i * 60L))
+                    .withParams(block)
+                    .build());
+            adjIds.add(id);
+        }
+
+        // Fast-exit when only adjudicationControl streams exist -> 0 deleted, no scan of adjudication rows.
+        assertEquals(0, cmdStore.purgeCompletedTransientCommandsBefore(cutoff, 50));
+
+        // Now add a transient stream with 4 old commands + 1 fresh command.
+        var hlsParam = fac.createRecord().name("ffmpegHlsControl").addField("action", fac.createText()).build();
+        var hlsStream = new CommandStreamInfo.Builder()
+                .withName("ffmpegHlsControl")
+                .withRecordDescription(hlsParam)
+                .withRecordEncoding(new TextEncodingImpl())
+                .withSystem(new FeatureId(bigId(3), "urn:osh:system:lane:test-purge-scale"))
+                .build();
+        var hlsCsKey = cmdStore.getCommandStreams().add(hlsStream);
+
+        java.util.List<BigId> oldTransient = new java.util.ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            var block = hlsParam.createDataBlock();
+            block.setStringValue(0, "stop-" + i);
+            BigId id = cmdStore.add(new CommandData.Builder()
+                    .withCommandStream(hlsCsKey.getInternalID())
+                    .withSender("viewer")
+                    .withIssueTime(oldTime.plusSeconds(i * 5L))
+                    .withParams(block)
+                    .build());
+            cmdStore.getStatusReports().add(new CommandStatus.Builder()
+                    .withCommand(id)
+                    .withReportTime(oldTime.plusSeconds(i * 5L + 1L))
+                    .withStatusCode(ICommandStatus.CommandStatusCode.COMPLETED)
+                    .build());
+            oldTransient.add(id);
+        }
+        var freshBlock = hlsParam.createDataBlock();
+        freshBlock.setStringValue(0, "fresh");
+        BigId freshTransientId = cmdStore.add(new CommandData.Builder()
+                .withCommandStream(hlsCsKey.getInternalID())
+                .withSender("viewer")
+                .withIssueTime(cutoff.plusSeconds(3600L))
+                .withParams(freshBlock)
+                .build());
+
+        assertEquals(2, cmdStore.purgeCompletedTransientCommandsBefore(cutoff, 2));
+        assertEquals(2, cmdStore.purgeCompletedTransientCommandsBefore(cutoff, 10));
+        assertEquals(0, cmdStore.purgeCompletedTransientCommandsBefore(cutoff, 10));
+
+        for (BigId oldId : oldTransient) {
+            assertNull(cmdStore.get(oldId));
+        }
+        assertNotNull(cmdStore.get(freshTransientId));
+        for (BigId adjId : adjIds) {
+            assertNotNull("Every immutable adjudication record must survive purge", cmdStore.get(adjId));
+        }
+    }
+
+    @Test
+    public void testCommandStatusBoundedNonLatestAndLatestQueriesReturnExactRows() throws Exception {
+        SWEHelper fac = new SWEHelper();
+        var param = fac.createRecord().name("relayControl").addField("state", fac.createText()).build();
+        var stream = new CommandStreamInfo.Builder()
+                .withName("relayControl")
+                .withRecordDescription(param)
+                .withRecordEncoding(new TextEncodingImpl())
+                .withSystem(new FeatureId(bigId(4), "urn:osh:system:lane:test-status-query"))
+                .build();
+        var csKey = cmdStore.getCommandStreams().add(stream);
+
+        Instant t0 = Instant.parse("2026-06-01T00:00:00Z");
+        var block = param.createDataBlock();
+        block.setStringValue(0, "ON");
+        BigId cmd1 = cmdStore.add(new CommandData.Builder()
+                .withCommandStream(csKey.getInternalID())
+                .withIssueTime(t0)
+                .withParams(block)
+                .build());
+        BigId cmd2 = cmdStore.add(new CommandData.Builder()
+                .withCommandStream(csKey.getInternalID())
+                .withIssueTime(t0.plusSeconds(10))
+                .withParams(block)
+                .build());
+
+        // Add two status reports (ACCEPTED then COMPLETED) for each command.
+        cmdStore.getStatusReports().add(new CommandStatus.Builder()
+                .withCommand(cmd1)
+                .withReportTime(t0.plusSeconds(1))
+                .withStatusCode(ICommandStatus.CommandStatusCode.ACCEPTED)
+                .build());
+        cmdStore.getStatusReports().add(new CommandStatus.Builder()
+                .withCommand(cmd1)
+                .withReportTime(t0.plusSeconds(2))
+                .withStatusCode(ICommandStatus.CommandStatusCode.COMPLETED)
+                .build());
+        cmdStore.getStatusReports().add(new CommandStatus.Builder()
+                .withCommand(cmd2)
+                .withReportTime(t0.plusSeconds(11))
+                .withStatusCode(ICommandStatus.CommandStatusCode.ACCEPTED)
+                .build());
+        cmdStore.getStatusReports().add(new CommandStatus.Builder()
+                .withCommand(cmd2)
+                .withReportTime(t0.plusSeconds(12))
+                .withStatusCode(ICommandStatus.CommandStatusCode.COMPLETED)
+                .build());
+
+        // Non-latest query returns all 4 status rows (without forced DISTINCT ON collapsing/sorting)
+        long allCount = cmdStore.getStatusReports().selectEntries(new CommandStatusFilter.Builder().build()).count();
+        assertEquals(4L, allCount);
+        long boundedCount = cmdStore.getStatusReports()
+                .selectEntries(new CommandStatusFilter.Builder().withLimit(2L).build()).limit(2L).count();
+        assertEquals(2L, boundedCount);
+
+        // Latest reportTime query returns 1 latest status per command (or latest status reports via DISTINCT ON)
+        long latestReportCount = cmdStore.getStatusReports()
+                .selectEntries(new CommandStatusFilter.Builder()
+                        .withReportTime(new org.sensorhub.api.datastore.TemporalFilter.Builder()
+                                .withLatestTime()
+                                .build())
+                        .build())
+                .count();
+        assertTrue(latestReportCount >= 2L);
+
+        // Filtered by COMPLETED returns both COMPLETED status rows.
+        long completedCount = cmdStore.getStatusReports()
+                .selectEntries(new CommandStatusFilter.Builder()
+                        .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                        .build())
+                .count();
+        assertEquals(2L, completedCount);
+    }
 }

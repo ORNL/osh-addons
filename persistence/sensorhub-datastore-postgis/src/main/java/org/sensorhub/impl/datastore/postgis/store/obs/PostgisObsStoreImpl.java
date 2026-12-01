@@ -17,6 +17,9 @@ import com.google.gson.JsonParser;
 import com.google.common.collect.Range;
 import net.opengis.swe.v20.DataBlock;
 import org.apache.commons.text.StringSubstitutor;
+import org.locationtech.jts.geom.Coordinate;
+import org.locationtech.jts.geom.Geometry;
+import org.locationtech.jts.geom.GeometryFactory;
 import org.postgresql.util.PGobject;
 import org.sensorhub.api.common.BigId;
 import org.sensorhub.api.data.IDataStreamInfo;
@@ -26,6 +29,7 @@ import org.sensorhub.api.datastore.feature.IFoiStore;
 import org.sensorhub.api.datastore.obs.*;
 import org.sensorhub.api.datastore.system.ISystemDescStore;
 import org.sensorhub.impl.datastore.postgis.IdProviderType;
+import org.sensorhub.impl.datastore.postgis.archive.SpatialEnvelopeExtractor;
 import org.sensorhub.impl.datastore.postgis.archive.UtcJdbcTime;
 import org.sensorhub.impl.datastore.postgis.builder.ParameterizedQuery;
 import org.sensorhub.impl.datastore.postgis.builder.QueryBuilderObsStore;
@@ -47,6 +51,7 @@ import static org.sensorhub.api.datastore.obs.IObsStore.ObsField.*;
 
 public class PostgisObsStoreImpl extends PostgisStore<QueryBuilderObsStore> implements IObsStore {
     private static final Logger logger = LoggerFactory.getLogger(PostgisObsStoreImpl.class);
+    private static final GeometryFactory WGS84_GEOMETRY_FACTORY = new GeometryFactory();
     public static final int STREAM_FETCH_SIZE = 20_000;
     public static final String DEFAULT_TABLE_NAME = QueryBuilderObsStore.OBS_STORE_TABLE_NAME;
 
@@ -194,7 +199,8 @@ public class PostgisObsStoreImpl extends PostgisStore<QueryBuilderObsStore> impl
             String extraWhereClause) {
         Set<ObsField> requestedFields = fields == null || fields.isEmpty()
                 ? null : Set.copyOf(fields);
-        boolean projectAfterPredicate = filter.getValuePredicate() != null && requestedFields != null;
+        boolean hasJavaPostFilter = filter.getValuePredicate() != null || filter.getPhenomenonLocation() != null;
+        boolean projectAfterPredicate = hasJavaPostFilter && requestedFields != null;
         Set<ObsField> queryFields;
         Set<ObsField> parserFields;
         if (projectAfterPredicate || requestedFields == null) {
@@ -246,9 +252,11 @@ public class PostgisObsStoreImpl extends PostgisStore<QueryBuilderObsStore> impl
                         filter.getLimit(),
                         descending,
                         (resultSet) -> resultSetToEntry(resultSet, parserFields),
-                        (entry) -> filter.getValuePredicate() == null ||
-                                filter.getValuePredicate().test(entry.getValue()),
-                        filter.getValuePredicate() != null);
+                        (entry) -> (filter.getValuePredicate() == null ||
+                                filter.getValuePredicate().test(entry.getValue())) &&
+                                (filter.getPhenomenonLocation() == null ||
+                                        filter.testPhenomenonLocation(entry.getValue())),
+                        hasJavaPostFilter);
         Stream<Entry<BigId, IObsData>> entries = StreamSupport.stream(
                         Spliterators.spliteratorUnknownSize(iterator, Spliterator.ORDERED), false)
                 .onClose(iterator::close);
@@ -267,9 +275,21 @@ public class PostgisObsStoreImpl extends PostgisStore<QueryBuilderObsStore> impl
             builder.withPhenomenonTime(observation.getPhenomenonTime());
         if (fields.contains(RESULT_TIME) && observation.getResultTime() != null)
             builder.withResultTime(observation.getResultTime());
+        if (fields.contains(PHENOMENON_LOCATION) && observation.getPhenomenonLocation() != null)
+            builder.withPhenomenonLocation(observation.getPhenomenonLocation());
         builder.withResult(fields.contains(RESULT)
                 ? observation.getResult() : new DataBlockByte());
         return builder.build();
+    }
+
+    private static Geometry extractHotPhenomenonLocation(String resultJson) {
+        SpatialEnvelopeExtractor.SpatialPoint point = SpatialEnvelopeExtractor.extractPoint(resultJson);
+        if (point == null)
+            return null;
+        Coordinate coord = point.alt() != null
+                ? new Coordinate(point.lon(), point.lat(), point.alt())
+                : new Coordinate(point.lon(), point.lat());
+        return WGS84_GEOMETRY_FACTORY.createPoint(coord);
     }
 
     private Entry<BigId, IObsData> resultSetToEntry(ResultSet resultSet, Set<ObsField> fields) {
@@ -307,7 +327,11 @@ public class PostgisObsStoreImpl extends PostgisStore<QueryBuilderObsStore> impl
             // get datastream schema from datastreamId
             if (dataStreamId != null) {
                 IDataStreamInfo dataStreamInfo = getDataStreamInfo(dataStreamId);
-                DataBlock dataBlock = SerializerUtils.readDataBlockFromJson(dataStreamInfo.getRecordStructure(), resultSet.getString(String.valueOf(RESULT)));
+                String resultJson = resultSet.getString(String.valueOf(RESULT));
+                DataBlock dataBlock = SerializerUtils.readDataBlockFromJson(dataStreamInfo.getRecordStructure(), resultJson);
+                Geometry loc = extractHotPhenomenonLocation(resultJson);
+                if (loc != null)
+                    obsDataBuilder = obsDataBuilder.withPhenomenonLocation(loc);
                 obsData = obsDataBuilder.withResult(dataBlock).build();
             } else {
                 // fake result

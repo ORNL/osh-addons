@@ -77,6 +77,7 @@ public final class ArchiveCompactionManager {
     private static final long MAX_COMPACTION_CYCLE_NANOS = TimeUnit.SECONDS.toNanos(40);
     private static final int SOURCE_READ_CHUNK_ROWS = 50_000;
     private static final Duration STALE_PARTIAL_MIN_AGE = Duration.ofHours(2);
+    public static final Duration DEFAULT_FULL_PARTIAL_SWEEP_INTERVAL = Duration.ofHours(6);
     private static final Pattern ARCHIVE_PARTIAL_FILE_PATTERN = Pattern.compile(
             "^generation-([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})" +
                     "\\.(?:parquet|schemas\\.json\\.gz|manifest\\.json)\\.partial.*$");
@@ -90,6 +91,10 @@ public final class ArchiveCompactionManager {
     private final Path root;
     private final Consumer<Collection<UUID>> retiredGenerationHook;
     private volatile boolean lastJobDeferredBusy;
+    private volatile Instant lastFullPartialSweepAt;
+    private volatile Duration fullPartialSweepInterval = DEFAULT_FULL_PARTIAL_SWEEP_INTERVAL;
+    private final java.util.concurrent.atomic.AtomicLong fullPartialSweepCount = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong targetedPartialSweepCount = new java.util.concurrent.atomic.AtomicLong();
 
     public record CompactionCycleSummary(
             int daysCompacted,
@@ -1524,7 +1529,7 @@ public final class ArchiveCompactionManager {
                 finalized++;
             }
         }
-        sweepStaleUnregisteredPartials(now, allParentDirs);
+        sweepStaleUnregisteredPartials(now, allParentDirs, false);
         if (!allParentDirs.isEmpty()) {
             pruneEmptyProfileAndDateDirectories(allParentDirs);
         }
@@ -1601,12 +1606,42 @@ public final class ArchiveCompactionManager {
                 percentUsed, critical, retired.generationsRetired(), retired.queuedBytes());
     }
 
+    public void setFullPartialSweepInterval(Duration interval) {
+        this.fullPartialSweepInterval = Objects.requireNonNull(interval, "interval");
+    }
+
+    public Instant getLastFullPartialSweepAt() {
+        return lastFullPartialSweepAt;
+    }
+
+    long getFullPartialSweepCountForTesting() {
+        return fullPartialSweepCount.get();
+    }
+
+    long getTargetedPartialSweepCountForTesting() {
+        return targetedPartialSweepCount.get();
+    }
+
+    private boolean shouldRunFullPartialSweep(Instant now) {
+        Instant last = lastFullPartialSweepAt;
+        if (last == null)
+            return true;
+        Duration interval = fullPartialSweepInterval;
+        if (interval == null || interval.isZero() || interval.isNegative())
+            return true;
+        return now.isBefore(last) || !Duration.between(last, now).minus(interval).isNegative();
+    }
+
     /**
      * Sweeps stale (&gt;= 2 hours old) unregistered {@code .partial} files left
      * behind by an interrupted export or compaction attempt so online
      * {@code oscar.sh archive verify} reconciliation remains self-healing.
      */
     int sweepStaleUnregisteredPartials(Instant now, Set<Path> touchedProfileDirs) {
+        return sweepStaleUnregisteredPartials(now, touchedProfileDirs, true);
+    }
+
+    int sweepStaleUnregisteredPartials(Instant now, Set<Path> touchedProfileDirs, boolean forceFullTree) {
         Path observationsDir = root.resolve("datasets/observations").normalize();
         if (!Files.exists(observationsDir, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(observationsDir))
             return 0;
@@ -1622,7 +1657,7 @@ public final class ArchiveCompactionManager {
             if (!realObsDir.startsWith(realRoot))
                 return 0;
             final int[] removedCount = {0};
-            Files.walkFileTree(realObsDir, Collections.emptySet(), 3, new SimpleFileVisitor<>() {
+            SimpleFileVisitor<Path> visitor = new SimpleFileVisitor<>() {
                 @Override
                 public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
                     if (attrs.isSymbolicLink())
@@ -1668,7 +1703,54 @@ public final class ArchiveCompactionManager {
                 public FileVisitResult visitFileFailed(Path file, IOException exc) {
                     return FileVisitResult.CONTINUE;
                 }
-            });
+            };
+
+            if (forceFullTree || shouldRunFullPartialSweep(now)) {
+                Files.walkFileTree(realObsDir, Collections.emptySet(), 3, visitor);
+                lastFullPartialSweepAt = now;
+                fullPartialSweepCount.incrementAndGet();
+            } else {
+                // Routine lifecycle ticks sweep only today's and yesterday's UTC date
+                // partitions plus any profile directories touched by unlinked generations
+                // in this cycle, avoiding a 3,652-directory full-tree walk every tick.
+                targetedPartialSweepCount.incrementAndGet();
+                LocalDate today = LocalDate.ofInstant(now, ZoneOffset.UTC);
+                LocalDate yesterday = today.minusDays(1);
+                List<Path> sweptDateDirs = new ArrayList<>(2);
+                for (LocalDate date : List.of(today, yesterday)) {
+                    Path dateDir = realObsDir.resolve("date=" + date);
+                    if (Files.isDirectory(dateDir, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(dateDir)) {
+                        Path realDateDir = dateDir.toRealPath();
+                        if (realDateDir.startsWith(realObsDir) && !realDateDir.equals(realObsDir)) {
+                            Files.walkFileTree(realDateDir, Collections.emptySet(), 2, visitor);
+                            sweptDateDirs.add(realDateDir);
+                        }
+                    }
+                }
+                if (touchedProfileDirs != null && !touchedProfileDirs.isEmpty()) {
+                    Set<Path> initialTouched = new LinkedHashSet<>(touchedProfileDirs);
+                    for (Path touched : initialTouched) {
+                        if (touched == null
+                                || !Files.isDirectory(touched, LinkOption.NOFOLLOW_LINKS)
+                                || Files.isSymbolicLink(touched)) {
+                            continue;
+                        }
+                        Path realTouched = touched.toRealPath();
+                        if (!realTouched.startsWith(realObsDir) || realTouched.equals(realObsDir))
+                            continue;
+                        boolean alreadyCovered = false;
+                        for (Path sweptDate : sweptDateDirs) {
+                            if (realTouched.startsWith(sweptDate)) {
+                                alreadyCovered = true;
+                                break;
+                            }
+                        }
+                        if (!alreadyCovered) {
+                            Files.walkFileTree(realTouched, Collections.emptySet(), 1, visitor);
+                        }
+                    }
+                }
+            }
             removed = removedCount[0];
         } catch (IOException | RuntimeException ignored) {
         }
