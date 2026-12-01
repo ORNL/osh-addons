@@ -172,6 +172,11 @@ and Parquet row volume without losing live UI feeds or historical slice queries.
     **0 DuckDB opens**.
   - `oscar_event_locator` indexes `eventId`, and `oscar_archive_id_block`
     prunes point lookups before opening Parquet.
+- **Measured 50-Lane PostgreSQL 19 Catalog Footprint (`17,520` `RAW_TELEMETRY` Generations × `370` Streams = 1 Full Year):**
+  - `oscar_archive_schema` (heap + PK + `datastream_idx`): **`1.27 MiB/yr`** (~`13–25 MiB` over 10 yr vs. `~18 GiB` prior — **99.93% smaller**).
+  - `oscar_archive_generation` (heap + all indexes incl. `window_end_desc_idx`): **`13 MiB/yr`** (~`130 MiB` over 10 yr; 4-byte `telemetry_stream_set_id` FK avoids inline array TOAST).
+  - `oscar_obs_latest` (`152 KiB`), `oscar_archive_stream_catalog` (`96 KiB`), `oscar_archive_stream_set` (`48 KiB`), `oscar_archive_schema_blob` (`< 512 KiB`): **fixed `O(datastreams)` / `O(unique schemas)` forever**.
+  - Verified `EXPLAIN (ANALYZE, BUFFERS)` query times across 1 full year (`17,520` generations): `loadVerifiedColdLatestByDataStream` (50 active + 1 offline-11-months stream) **`0.299 ms`** (`17` shared buffer hits, both anti-joins skipped), `latestWindowEnd` **`0.095 ms`**, `candidatesInitialClusters` descending `LIMIT 20` **`0.032 ms`** (`5` shared buffer hits).
 - **Multi-year hygiene & interactive query isolation:**
   - `ArchiveCatalog.reindexMutableTables()` applies bloat-gated online
     `VACUUM (ANALYZE)` + `REINDEX TABLE CONCURRENTLY` to both
