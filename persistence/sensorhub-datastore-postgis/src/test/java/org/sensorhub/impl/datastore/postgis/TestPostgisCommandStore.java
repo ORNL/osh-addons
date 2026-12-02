@@ -505,4 +505,103 @@ public class TestPostgisCommandStore extends AbstractTestCommandStore<PostgisCom
                 .count();
         assertEquals(2L, completedCount);
     }
+
+    @Test
+    public void testCommandStatusCursorStreamingWithProjectedCommandStreamId() throws Exception {
+        SWEHelper fac = new SWEHelper();
+        var paramDesc = fac.createRecord()
+                .name("adjudicationControl")
+                .addField("feedback", fac.createText())
+                .build();
+        var resDesc = fac.createRecord()
+                .name("result")
+                .addField("username", fac.createText())
+                .addField("feedback", fac.createText())
+                .build();
+        var adjStream = new CommandStreamInfo.Builder()
+                .withName("adjudicationControl")
+                .withRecordDescription(paramDesc)
+                .withRecordEncoding(new TextEncodingImpl())
+                .withResultDescription(resDesc)
+                .withResultEncoding(new TextEncodingImpl())
+                .withSystem(new FeatureId(bigId(5), "urn:osh:system:lane:test-status-stream"))
+                .build();
+        var csKey = cmdStore.getCommandStreams().add(adjStream);
+
+        Instant t0 = Instant.parse("2026-07-01T00:00:00Z");
+        java.util.List<BigId> cmdIds = new java.util.ArrayList<>();
+        for (int i = 0; i < 30; i++) {
+            var p = paramDesc.createDataBlock();
+            p.setStringValue(0, "adj-param-" + i);
+            BigId cmdId = cmdStore.add(new CommandData.Builder()
+                    .withCommandStream(csKey.getInternalID())
+                    .withSender("operator")
+                    .withIssueTime(t0.plusSeconds(i * 10L))
+                    .withParams(p)
+                    .build());
+            cmdIds.add(cmdId);
+
+            var r = resDesc.createDataBlock();
+            r.setStringValue(0, "operator");
+            r.setStringValue(1, "adj-result-" + i);
+            cmdStore.getStatusReports().add(new CommandStatus.Builder()
+                    .withCommand(cmdId)
+                    .withReportTime(t0.plusSeconds(i * 10L + 1L))
+                    .withStatusCode(ICommandStatus.CommandStatusCode.COMPLETED)
+                    .withResult(CommandResult.withData(r))
+                    .build());
+        }
+
+        // 1. Unfiltered selectEntries (LEFT JOIN + _oscar_cmd_stream_id) deserializes every inline result
+        java.util.List<Map.Entry<BigId, ICommandStatus>> all;
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     cmdStore.getStatusReports().selectEntries(new CommandStatusFilter.Builder().build())) {
+            all = s.toList();
+        }
+        assertEquals(30, all.size());
+        for (Map.Entry<BigId, ICommandStatus> entry : all) {
+            assertNotNull(entry.getValue().getResult());
+            assertFalse(entry.getValue().getResult().getInlineRecords().isEmpty());
+            assertTrue(entry.getValue().getResult().getInlineRecords().iterator().next()
+                    .getStringValue(1).startsWith("adj-result-"));
+        }
+
+        // 2. Filtered by CommandFilter (reuses INNER JOIN + _oscar_cmd_stream_id without duplicate join)
+        var byStreamFilter = new CommandStatusFilter.Builder()
+                .withCommands(new org.sensorhub.api.datastore.command.CommandFilter.Builder()
+                        .withCommandStreams(csKey.getInternalID())
+                        .build())
+                .build();
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s = cmdStore.getStatusReports().selectEntries(byStreamFilter)) {
+            assertEquals(30L, s.count());
+        }
+
+        // 3. DISTINCT ON (latestReport) + CommandFilter + projected _oscar_cmd_stream_id
+        var latestByStream = new CommandStatusFilter.Builder()
+                .latestReport()
+                .withCommands(new org.sensorhub.api.datastore.command.CommandFilter.Builder()
+                        .withCommandStreams(csKey.getInternalID())
+                        .build())
+                .build();
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s = cmdStore.getStatusReports().selectEntries(latestByStream)) {
+            assertEquals(30L, s.count());
+        }
+
+        // 4. Early close with limit(5) and findFirst() plus Java valuePredicate + withLimit(5)
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     cmdStore.getStatusReports().selectEntries(new CommandStatusFilter.Builder().build())) {
+            assertEquals(5, s.limit(5).toList().size());
+        }
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     cmdStore.getStatusReports().selectEntries(new CommandStatusFilter.Builder().build())) {
+            assertTrue(s.findFirst().isPresent());
+        }
+        var predLimited = new CommandStatusFilter.Builder()
+                .withLimit(5L)
+                .withValuePredicate(st -> st.getCommandID().getIdAsLong() % 2L == 0L)
+                .build();
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s = cmdStore.getStatusReports().selectEntries(predLimited)) {
+            assertEquals(5, s.toList().size());
+        }
+    }
 }

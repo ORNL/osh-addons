@@ -46,16 +46,33 @@ public class SelectEntriesCommandStatusQuery extends SelectEntriesQuery {
             return self();
         }
         public T withStatusFilter(CommandStatusFilter filter) {
-            if(filter != null) {
+            if (filter != null) {
                 SelectCommandStatusFilterQuery commandStatusFilterQuery = new SelectCommandStatusFilterQuery(this.tableName, filterQueryGenerator);
-                commandStatusFilterQuery.setCommandStreamTableName(commandStreamStore.getDatastoreName());
-                commandStatusFilterQuery.setCommandTableName(commandStore.getDatastoreName());
+                if (commandStreamStore != null) {
+                    commandStatusFilterQuery.setCommandStreamTableName(commandStreamStore.getDatastoreName());
+                }
+                if (commandStore != null) {
+                    commandStatusFilterQuery.setCommandTableName(commandStore.getDatastoreName());
+                }
                 filterQueryGenerator = commandStatusFilterQuery.build(filter);
             }
             return self();
         }
 
+        @Override
+        public T withOnlyId() {
+            filterQueryGenerator.clearProjections();
+            return super.withOnlyId();
+        }
+
         public SelectEntriesCommandStatusQuery build() {
+            if (this.commandStore != null && this.tableName != null) {
+                filterQueryGenerator.clearProjections();
+                SelectCommandStatusFilterQuery projectionQuery =
+                        new SelectCommandStatusFilterQuery(this.tableName, filterQueryGenerator);
+                projectionQuery.setCommandTableName(this.commandStore.getDatastoreName());
+                projectionQuery.projectCommandStreamIdIfApplicable();
+            }
             return new SelectEntriesCommandStatusQuery(this);
         }
     }

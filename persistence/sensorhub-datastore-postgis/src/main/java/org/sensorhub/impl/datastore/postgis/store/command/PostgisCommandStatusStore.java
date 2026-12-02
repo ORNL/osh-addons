@@ -23,9 +23,9 @@ import org.sensorhub.api.datastore.command.*;
 import org.sensorhub.api.datastore.system.ISystemDescStore;
 import org.sensorhub.impl.datastore.postgis.IdProviderType;
 import org.sensorhub.impl.datastore.postgis.builder.ParameterizedQuery;
-import org.sensorhub.impl.datastore.postgis.store.PostgisStore;
-import org.sensorhub.impl.datastore.postgis.builder.IteratorResultSet;
 import org.sensorhub.impl.datastore.postgis.builder.QueryBuilderCommandStatusStore;
+import org.sensorhub.impl.datastore.postgis.connection.ConnectionManager;
+import org.sensorhub.impl.datastore.postgis.store.PostgisStore;
 import org.sensorhub.impl.datastore.postgis.utils.PostgisUtils;
 import org.sensorhub.impl.datastore.postgis.utils.SerializerUtils;
 import org.slf4j.Logger;
@@ -36,6 +36,9 @@ import java.io.IOException;
 import java.sql.*;
 import java.time.Instant;
 import java.util.*;
+import java.util.function.BiFunction;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
@@ -51,6 +54,21 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
                                      int idScope, IdProviderType dsIdProviderType, boolean useBatch) {
         super(idScope, dsIdProviderType, new QueryBuilderCommandStatusStore(),useBatch);
         this.init(commandStore, url,dbName,login,password);
+    }
+
+    protected PostgisCommandStatusStore(PostgisCommandStoreImpl commandStore,
+                                        int idScope,
+                                        IdProviderType dsIdProviderType,
+                                        QueryBuilderCommandStatusStore queryBuilder,
+                                        boolean useBatch) {
+        super(idScope, dsIdProviderType, queryBuilder, useBatch);
+        this.commandStore = commandStore;
+        if (commandStore != null) {
+            queryBuilder.linkTo(commandStore);
+            if (commandStore.getCommandStreams() != null) {
+                queryBuilder.linkTo(commandStore.getCommandStreams());
+            }
+        }
     }
 
     protected void init(PostgisCommandStoreImpl commandStore, String url, String dbName, String login, String password) {
@@ -75,91 +93,512 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
         return queryBuilder.getStoreTableName();
     }
 
+    protected Connection openCursorConnection() {
+        return this.connectionManager.getConnection();
+    }
+
+    protected BigId resolveCommandStreamIdFallback(BigId commandId) {
+        return commandStore != null ? commandStore.getCommandStreamId(commandId) : null;
+    }
+
+    protected ICommandStreamInfo resolveCommandStreamInfo(BigId commandStreamId) {
+        if (commandStore == null || commandStore.getCommandStreams() == null) {
+            return null;
+        }
+        return commandStore.getCommandStreams().get(new CommandStreamKey(commandStreamId));
+    }
+
+    protected int commandStreamIdScope() {
+        return commandStore != null ? commandStore.idScope : idScope;
+    }
+
     @Override
     public Stream<Entry<BigId, ICommandStatus>> selectEntries(CommandStatusFilter filter, Set<CommandStatusField> fields) {
-        Set<CommandStatusField> hashSet;
+        CommandStatusFilter effectiveFilter = filter != null ? filter : selectAllFilter();
+        long limit = effectiveFilter.getLimit();
+        if (limit <= 0L) {
+            return Stream.empty();
+        }
 
-        if (fields != null) {
+        Set<CommandStatusField> hashSet;
+        if (fields != null && !fields.isEmpty()) {
             hashSet = new HashSet<>(fields);
             hashSet.add(COMMAND_ID);
         } else {
             hashSet = null;
         }
 
-        ParameterizedQuery query = queryBuilder.createParameterizedSelectEntriesQuery(filter, hashSet);
-        if(logger.isDebugEnabled()) {
+        ParameterizedQuery query = queryBuilder.createParameterizedSelectEntriesQuery(effectiveFilter, hashSet);
+        if (logger.isDebugEnabled()) {
             logger.debug(query.sql());
         }
-        IteratorResultSet<Entry<BigId, ICommandStatus>> iteratorResultSet =
-                new IteratorResultSet<>(
-                        query,
-                        connectionManager,
-                        filter.getLimit(),
-                        (resultSet) -> resultSetToEntry(resultSet, fields),
-                        (entry) -> (filter.getValuePredicate() == null || filter.getValuePredicate().test(entry.getValue())));
-        return StreamSupport.stream(Spliterators.spliteratorUnknownSize(iteratorResultSet, Spliterator.ORDERED), false);
+        CommandStatusCursorIterator iterator = new CommandStatusCursorIterator(
+                this::openCursorConnection,
+                query,
+                limit,
+                STREAM_FETCH_SIZE,
+                (resultSet, columns) -> resultSetToEntry(resultSet, fields, columns),
+                effectiveFilter.getValuePredicate());
+        return StreamSupport.stream(
+                        Spliterators.spliteratorUnknownSize(iterator, Spliterator.ORDERED | Spliterator.NONNULL),
+                        false)
+                .onClose(iterator::close);
     }
 
-    private Entry<BigId, ICommandStatus> resultSetToEntry(ResultSet resultSet, Set<ICommandStatusStore.CommandStatusField> fields) {
+    private Entry<BigId, ICommandStatus> resultSetToEntry(
+            ResultSet resultSet,
+            Set<ICommandStatusStore.CommandStatusField> fields,
+            CommandStatusColumns columns) {
         try {
             var cmdStatusBuilder = new CommandStatus.Builder();
 
-            BigId id = BigId.fromLong(idScope, resultSet.getLong("id"));
-            boolean noFields = fields != null && !fields.isEmpty();
+            long idAsLong = columns.idCol > 0 ? resultSet.getLong(columns.idCol) : resultSet.getLong("id");
+            BigId id = BigId.fromLong(idScope, idAsLong);
+            boolean hasRequestedFields = fields != null && !fields.isEmpty();
             BigId commandId = null;
-            if (!noFields || fields.contains(COMMAND_ID)) {
-                long commandIdAsLong = resultSet.getLong(String.valueOf(COMMAND_ID));
+            if (columns.commandIdCol > 0) {
+                long commandIdAsLong = resultSet.getLong(columns.commandIdCol);
                 if (!resultSet.wasNull()) {
                     commandId = BigId.fromLong(idScope, commandIdAsLong);
                     cmdStatusBuilder.withCommand(commandId);
                 }
             }
 
-            int progress = resultSet.getInt("progress");
-            if (progress >= -1) {
-                cmdStatusBuilder.withProgress(progress);
+            if (columns.progressCol > 0) {
+                int progress = resultSet.getInt(columns.progressCol);
+                if (!resultSet.wasNull() && progress >= -1) {
+                    cmdStatusBuilder.withProgress(progress);
+                }
             }
 
-            // required
-            Timestamp reportTime = resultSet.getTimestamp(String.valueOf(REPORT_TIME));
-            if (!resultSet.wasNull()) {
-                cmdStatusBuilder.withReportTime(reportTime.toInstant());
+            if (columns.reportTimeCol > 0) {
+                Timestamp reportTime = resultSet.getTimestamp(columns.reportTimeCol);
+                if (!resultSet.wasNull() && reportTime != null) {
+                    cmdStatusBuilder.withReportTime(reportTime.toInstant());
+                }
             }
 
-            String statusCode = resultSet.getString(String.valueOf(STATUS_CODE));
-            if (!resultSet.wasNull()) {
-                cmdStatusBuilder.withStatusCode(ICommandStatus.CommandStatusCode.valueOf(statusCode));
+            if (columns.statusCodeCol > 0) {
+                String statusCode = resultSet.getString(columns.statusCodeCol);
+                if (!resultSet.wasNull() && statusCode != null) {
+                    cmdStatusBuilder.withStatusCode(ICommandStatus.CommandStatusCode.valueOf(statusCode));
+                }
             }
 
-            if (!noFields || fields.contains(EXEC_TIME)) {
-                PGobject pgRange = (PGobject) resultSet.getObject(String.valueOf(EXEC_TIME));
-                if (!resultSet.wasNull()) {
+            if ((!hasRequestedFields || fields.contains(EXEC_TIME)) && columns.execTimeCol > 0) {
+                PGobject pgRange = (PGobject) resultSet.getObject(columns.execTimeCol);
+                if (!resultSet.wasNull() && pgRange != null) {
                     Instant[] execTime = getInstantArray(pgRange);
                     cmdStatusBuilder.withExecutionTime(TimeExtent.period(execTime[0], execTime[1]));
                 }
             }
 
-            String message = resultSet.getString("message");
-            if (!resultSet.wasNull() && message != null && !message.isEmpty()) {
-                cmdStatusBuilder.withMessage(message);
+            if (columns.messageCol > 0) {
+                String message = resultSet.getString(columns.messageCol);
+                if (!resultSet.wasNull() && message != null && !message.isEmpty()) {
+                    cmdStatusBuilder.withMessage(message);
+                }
             }
 
-            String resultJson = resultSet.getString("result");
-            if (!resultSet.wasNull() && resultJson != null && !resultJson.isBlank()) {
-                ICommandResult cmdResult;
-                BigId commandStreamId = commandId != null ? commandStore.getCommandStreamId(commandId) : null;
-                if (commandStreamId != null) {
-                    ICommandStreamInfo commandStreamInfo = commandStore.getCommandStreams().get(new CommandStreamKey(commandStreamId));
-                    cmdResult = SerializerUtils.readICommandResultJson(resultJson, commandStreamInfo);
-                } else {
-                    cmdResult = SerializerUtils.readICommandResultJson(resultJson);
+            if (columns.resultCol > 0) {
+                String resultJson = resultSet.getString(columns.resultCol);
+                if (!resultSet.wasNull() && resultJson != null && !resultJson.isBlank()) {
+                    BigId commandStreamId = null;
+                    if (columns.hasCmdStreamIdCol) {
+                        long projectedStreamId = resultSet.getLong(columns.cmdStreamIdCol);
+                        if (!resultSet.wasNull()) {
+                            commandStreamId = BigId.fromLong(commandStreamIdScope(), projectedStreamId);
+                        }
+                    }
+                    if (commandStreamId == null && commandId != null) {
+                        commandStreamId = resolveCommandStreamIdFallback(commandId);
+                    }
+                    ICommandResult cmdResult;
+                    if (commandStreamId != null) {
+                        ICommandStreamInfo commandStreamInfo = resolveCommandStreamInfo(commandStreamId);
+                        cmdResult = commandStreamInfo != null
+                                ? SerializerUtils.readICommandResultJson(resultJson, commandStreamInfo)
+                                : SerializerUtils.readICommandResultJson(resultJson);
+                    } else {
+                        cmdResult = SerializerUtils.readICommandResultJson(resultJson);
+                    }
+                    cmdStatusBuilder.withResult(cmdResult);
                 }
-                cmdStatusBuilder.withResult(cmdResult);
             }
 
             return Map.entry(id, cmdStatusBuilder.build());
         } catch (Exception ex) {
-            throw new RuntimeException("Cannot parse resultSet to CommandStatus",ex);
+            throw new RuntimeException("Cannot parse resultSet to CommandStatus", ex);
+        }
+    }
+
+    static final class CommandStatusColumns {
+        final int idCol;
+        final int commandIdCol;
+        final int progressCol;
+        final int reportTimeCol;
+        final int statusCodeCol;
+        final int execTimeCol;
+        final int messageCol;
+        final int resultCol;
+        final int cmdStreamIdCol;
+        final boolean hasCmdStreamIdCol;
+
+        private CommandStatusColumns(
+                int idCol,
+                int commandIdCol,
+                int progressCol,
+                int reportTimeCol,
+                int statusCodeCol,
+                int execTimeCol,
+                int messageCol,
+                int resultCol,
+                int cmdStreamIdCol) {
+            this.idCol = idCol;
+            this.commandIdCol = commandIdCol;
+            this.progressCol = progressCol;
+            this.reportTimeCol = reportTimeCol;
+            this.statusCodeCol = statusCodeCol;
+            this.execTimeCol = execTimeCol;
+            this.messageCol = messageCol;
+            this.resultCol = resultCol;
+            this.cmdStreamIdCol = cmdStreamIdCol;
+            this.hasCmdStreamIdCol = cmdStreamIdCol > 0;
+        }
+
+        static CommandStatusColumns fromMetaData(ResultSetMetaData metaData) throws SQLException {
+            int idCol = -1;
+            int commandIdCol = -1;
+            int progressCol = -1;
+            int reportTimeCol = -1;
+            int statusCodeCol = -1;
+            int execTimeCol = -1;
+            int messageCol = -1;
+            int resultCol = -1;
+            int cmdStreamIdCol = -1;
+
+            if (metaData != null) {
+                int count = metaData.getColumnCount();
+                for (int i = 1; i <= count; i++) {
+                    String label = metaData.getColumnLabel(i);
+                    if (label == null || label.isEmpty()) {
+                        label = metaData.getColumnName(i);
+                    }
+                    if (label == null) {
+                        continue;
+                    }
+                    switch (label.toLowerCase(Locale.ROOT)) {
+                        case "id" -> {
+                            if (idCol < 0) idCol = i;
+                        }
+                        case "commandid" -> {
+                            if (commandIdCol < 0) commandIdCol = i;
+                        }
+                        case "progress" -> {
+                            if (progressCol < 0) progressCol = i;
+                        }
+                        case "reporttime" -> {
+                            if (reportTimeCol < 0) reportTimeCol = i;
+                        }
+                        case "statuscode" -> {
+                            if (statusCodeCol < 0) statusCodeCol = i;
+                        }
+                        case "executiontime" -> {
+                            if (execTimeCol < 0) execTimeCol = i;
+                        }
+                        case "message" -> {
+                            if (messageCol < 0) messageCol = i;
+                        }
+                        case "result" -> {
+                            if (resultCol < 0) resultCol = i;
+                        }
+                        case QueryBuilderCommandStatusStore.PROJECTED_COMMAND_STREAM_ID_COLUMN -> {
+                            if (cmdStreamIdCol < 0) cmdStreamIdCol = i;
+                        }
+                        default -> {
+                        }
+                    }
+                }
+            }
+            return new CommandStatusColumns(
+                    idCol, commandIdCol, progressCol, reportTimeCol,
+                    statusCodeCol, execTimeCol, messageCol, resultCol, cmdStreamIdCol);
+        }
+    }
+
+    /**
+     * PostgreSQL server-side portal cursor iterator for command status rows.
+     * Streams rows in {@code fetchSize} batches with {@code autoCommit=false}
+     * instead of buffering the entire {@link ResultSet} into heap, and guarantees
+     * idempotent reverse-order JDBC cleanup on exhaustion, explicit stream close,
+     * limit completion, or any exception.
+     */
+    static final class CommandStatusCursorIterator implements Iterator<Entry<BigId, ICommandStatus>>, AutoCloseable {
+        private final Supplier<Connection> connectionSupplier;
+        private final ParameterizedQuery query;
+        private final long limit;
+        private final int fetchSize;
+        private final BiFunction<ResultSet, CommandStatusColumns, Entry<BigId, ICommandStatus>> rowMapper;
+        private final Predicate<ICommandStatus> valuePredicate;
+
+        private final Object closeLock = new Object();
+        private Connection connection;
+        private boolean previousAutoCommit = true;
+        private boolean transactionStarted = false;
+        private PreparedStatement statement;
+        private ResultSet resultSet;
+        private CommandStatusColumns columns;
+
+        private boolean opened = false;
+        private volatile boolean closed = false;
+        private long emittedCount = 0L;
+        private Entry<BigId, ICommandStatus> nextEntry = null;
+
+        CommandStatusCursorIterator(
+                Supplier<Connection> connectionSupplier,
+                ParameterizedQuery query,
+                long limit,
+                int fetchSize,
+                BiFunction<ResultSet, CommandStatusColumns, Entry<BigId, ICommandStatus>> rowMapper,
+                Predicate<ICommandStatus> valuePredicate) {
+            this.connectionSupplier = connectionSupplier;
+            this.query = query;
+            this.limit = limit;
+            this.fetchSize = fetchSize;
+            this.rowMapper = rowMapper;
+            this.valuePredicate = valuePredicate;
+        }
+
+        private void openIfNeeded() {
+            if (opened || closed) {
+                return;
+            }
+            opened = true;
+            try {
+                ConnectionManager.throwIfCancellableOperationCancelled();
+                Connection conn = connectionSupplier.get();
+                if (conn == null) {
+                    throw new IllegalStateException("Connection supplier returned null");
+                }
+                synchronized (closeLock) {
+                    if (closed) {
+                        closeDetachedConnection(conn, false, true);
+                        return;
+                    }
+                    this.connection = conn;
+                }
+                boolean prevAutoCommit = conn.getAutoCommit();
+                conn.setAutoCommit(false);
+                synchronized (closeLock) {
+                    if (closed) {
+                        // close() already owns and closes this.connection
+                        return;
+                    }
+                    this.previousAutoCommit = prevAutoCommit;
+                    this.transactionStarted = true;
+                }
+                PreparedStatement stmt = conn.prepareStatement(
+                        query.sql(),
+                        ResultSet.TYPE_FORWARD_ONLY,
+                        ResultSet.CONCUR_READ_ONLY);
+                synchronized (closeLock) {
+                    if (closed) {
+                        closeDetachedStatement(stmt);
+                        return;
+                    }
+                    this.statement = stmt;
+                }
+                stmt.setFetchSize(fetchSize);
+                query.bind(stmt);
+                ResultSet rs = stmt.executeQuery();
+                synchronized (closeLock) {
+                    if (closed) {
+                        closeDetachedResultSet(rs);
+                        return;
+                    }
+                    this.resultSet = rs;
+                }
+                this.columns = CommandStatusColumns.fromMetaData(rs.getMetaData());
+            } catch (RuntimeException e) {
+                closeInternal(e);
+                throw e;
+            } catch (SQLException e) {
+                RuntimeException wrapped = new RuntimeException("Failed to open command status cursor", e);
+                closeInternal(wrapped);
+                throw wrapped;
+            } catch (Error e) {
+                closeInternal(e);
+                throw e;
+            }
+        }
+
+        @Override
+        public boolean hasNext() {
+            if (nextEntry != null) {
+                return true;
+            }
+            if (closed) {
+                return false;
+            }
+            if (emittedCount >= limit) {
+                close();
+                return false;
+            }
+            openIfNeeded();
+            ResultSet rs = this.resultSet;
+            if (closed || rs == null) {
+                return false;
+            }
+            try {
+                while (rs.next()) {
+                    ConnectionManager.throwIfCancellableOperationCancelled();
+                    Entry<BigId, ICommandStatus> candidate = rowMapper.apply(rs, columns);
+                    if (candidate != null && (valuePredicate == null || valuePredicate.test(candidate.getValue()))) {
+                        nextEntry = candidate;
+                        return true;
+                    }
+                }
+                close();
+                return false;
+            } catch (RuntimeException e) {
+                closeInternal(e);
+                throw e;
+            } catch (SQLException e) {
+                RuntimeException wrapped = new RuntimeException("Failed while streaming command status rows", e);
+                closeInternal(wrapped);
+                throw wrapped;
+            } catch (Error e) {
+                closeInternal(e);
+                throw e;
+            }
+        }
+
+        @Override
+        public Entry<BigId, ICommandStatus> next() {
+            if (!hasNext()) {
+                throw new NoSuchElementException();
+            }
+            Entry<BigId, ICommandStatus> current = nextEntry;
+            nextEntry = null;
+            emittedCount++;
+            if (emittedCount >= limit) {
+                close();
+            }
+            return current;
+        }
+
+        @Override
+        public void close() {
+            closeInternal(null);
+        }
+
+        private void closeInternal(Throwable primaryError) {
+            ResultSet rsToClose;
+            PreparedStatement stmtToClose;
+            Connection connToClose;
+            boolean rollbackAndRestore;
+            boolean autoCommitToRestore;
+            synchronized (closeLock) {
+                if (closed) {
+                    return;
+                }
+                closed = true;
+                nextEntry = null;
+                rsToClose = this.resultSet;
+                stmtToClose = this.statement;
+                connToClose = this.connection;
+                rollbackAndRestore = this.transactionStarted;
+                autoCommitToRestore = this.previousAutoCommit;
+                this.resultSet = null;
+                this.statement = null;
+                this.connection = null;
+                this.transactionStarted = false;
+            }
+            Throwable firstFailure = null;
+            if (rsToClose != null) {
+                try {
+                    rsToClose.close();
+                } catch (Throwable t) {
+                    firstFailure = recordCloseFailure(primaryError, firstFailure, t);
+                }
+            }
+            if (stmtToClose != null) {
+                try {
+                    stmtToClose.close();
+                } catch (Throwable t) {
+                    firstFailure = recordCloseFailure(primaryError, firstFailure, t);
+                }
+            }
+            if (connToClose != null) {
+                if (rollbackAndRestore) {
+                    try {
+                        connToClose.rollback();
+                    } catch (Throwable t) {
+                        firstFailure = recordCloseFailure(primaryError, firstFailure, t);
+                    }
+                    try {
+                        connToClose.setAutoCommit(autoCommitToRestore);
+                    } catch (Throwable t) {
+                        firstFailure = recordCloseFailure(primaryError, firstFailure, t);
+                    }
+                }
+                try {
+                    connToClose.close();
+                } catch (Throwable t) {
+                    firstFailure = recordCloseFailure(primaryError, firstFailure, t);
+                }
+            }
+            if (primaryError == null && firstFailure != null) {
+                logger.debug("Error closing command status cursor resources", firstFailure);
+            }
+        }
+
+        private static Throwable recordCloseFailure(Throwable primaryError, Throwable firstFailure, Throwable failure) {
+            if (primaryError != null) {
+                primaryError.addSuppressed(failure);
+                return firstFailure;
+            }
+            if (firstFailure == null) {
+                return failure;
+            }
+            firstFailure.addSuppressed(failure);
+            return firstFailure;
+        }
+
+        private static void closeDetachedResultSet(ResultSet rs) {
+            try {
+                rs.close();
+            } catch (Throwable t) {
+                logger.debug("Error closing detached command status result set", t);
+            }
+        }
+
+        private static void closeDetachedStatement(PreparedStatement stmt) {
+            try {
+                stmt.close();
+            } catch (Throwable t) {
+                logger.debug("Error closing detached command status statement", t);
+            }
+        }
+
+        private static void closeDetachedConnection(Connection conn, boolean rollbackAndRestore, boolean prevAutoCommit) {
+            if (rollbackAndRestore) {
+                try {
+                    conn.rollback();
+                } catch (Throwable t) {
+                    logger.debug("Error rolling back detached command status connection", t);
+                }
+                try {
+                    conn.setAutoCommit(prevAutoCommit);
+                } catch (Throwable t) {
+                    logger.debug("Error restoring autoCommit on detached command status connection", t);
+                }
+            }
+            try {
+                conn.close();
+            } catch (Throwable t) {
+                logger.debug("Error closing detached command status connection", t);
+            }
         }
     }
 
@@ -465,7 +904,9 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
                         "Adjudication status records are immutable and cannot be deleted");
             }
         }
-        return ICommandStatusStore.super.removeEntries(filter);
+        try (Stream<BigId> keys = selectKeys(filter)) {
+            return keys.filter(k -> remove(k) != null).count();
+        }
     }
 
     @Override
@@ -482,7 +923,9 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
     @Override
     public Set<Map.Entry<BigId, ICommandStatus>> entrySet() {
         CommandStatusFilter filter = new CommandStatusFilter.Builder().build();
-        return this.selectEntries(filter, new HashSet<>()).collect(Collectors.toSet());
+        try (Stream<Entry<BigId, ICommandStatus>> entries = this.selectEntries(filter, new HashSet<>())) {
+            return entries.collect(Collectors.toSet());
+        }
     }
 
     public Collection<ICommandStatus> values() {
