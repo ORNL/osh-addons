@@ -157,6 +157,7 @@ public final class ParquetArchiveReader {
     private final AtomicLong cqlCountZeroMatchPrunedGenerations = new AtomicLong();
     private final AtomicLong cqlCountScannedGenerations = new AtomicLong();
     private final AtomicLong authorizeColdStatCount = new AtomicLong();
+    private final AtomicLong wideTelemetrySessionOpens = new AtomicLong();
     private final AtomicInteger maxBatchFileCountSeen = new AtomicInteger();
     private final AtomicInteger openCursors = new AtomicInteger();
     private final ConcurrentHashMap<UUID, AtomicInteger> activeGenerationPins = new ConcurrentHashMap<>();
@@ -285,6 +286,14 @@ public final class ParquetArchiveReader {
 
     public void resetMaxBatchFileCountSeenForTesting() {
         maxBatchFileCountSeen.set(0);
+    }
+
+    public long wideTelemetrySessionOpensForTesting() {
+        return wideTelemetrySessionOpens.get();
+    }
+
+    public void resetWideTelemetrySessionOpensForTesting() {
+        wideTelemetrySessionOpens.set(0L);
     }
 
     private void recordBatchFileCount(int fileCount) {
@@ -594,6 +603,19 @@ public final class ParquetArchiveReader {
     public Stream<ArchivedRow> stream(List<ArchiveGeneration> generations, ObsFilter filter,
                                       Set<Long> allowedDataStreams, Set<Long> allowedFois, long limit,
                                       Function<Collection<UUID>, Set<Long>> mutatedIdsByClusterLookup) {
+        long hint = filter != null ? Math.min(limit, filter.getLimit()) : limit;
+        return stream(generations, filter, allowedDataStreams, allowedFois, limit,
+                mutatedIdsByClusterLookup, hint, null, null, false, null);
+    }
+
+    public Stream<ArchivedRow> stream(List<ArchiveGeneration> generations, ObsFilter filter,
+                                      Set<Long> allowedDataStreams, Set<Long> allowedFois, long limit,
+                                      Function<Collection<UUID>, Set<Long>> mutatedIdsByClusterLookup,
+                                      long callerHintLimit,
+                                      Instant sliceStartInclusive,
+                                      Instant sliceEndExclusive,
+                                      boolean includeNullPhenomenon,
+                                      String operationNameOverride) {
         if (limit < 0)
             throw new IllegalArgumentException("Archive query limit cannot be negative");
         if (limit == 0 || generations.isEmpty() ||
@@ -604,8 +626,10 @@ public final class ParquetArchiveReader {
         boolean latestSelection = (filter.getPhenomenonTime() != null && filter.getPhenomenonTime().isLatestTime()) ||
                 (filter.getResultTime() != null && filter.getResultTime().isLatestTime());
         boolean javaCql = filter.getCQLFilter() != null;
+        long effectiveHint = callerHintLimit > 0L ? Math.min(callerHintLimit, Math.min(limit, filter.getLimit())) : Math.min(limit, filter.getLimit());
         if (!latestSelection && !javaCql && (limit != Long.MAX_VALUE || generations.size() > 1))
-            return streamWindowClusters(generations, filter, allowedDataStreams, allowedFois, limit);
+            return streamWindowClusters(generations, filter, allowedDataStreams, allowedFois, limit, effectiveHint,
+                    null, sliceStartInclusive, sliceEndExclusive, includeNullPhenomenon, operationNameOverride);
         if (latestSelection && !javaCql &&
                 filter.getValuePredicate() == null && filter.getPhenomenonLocation() == null &&
                 (generations.size() > 1 || mutatedIdsByClusterLookup != null))
@@ -619,9 +643,10 @@ public final class ParquetArchiveReader {
         Predicate<String> cqlMatcher = javaCql ? JsonCqlEvaluator.compileMatcher(filter.getCQLFilter()) : null;
         Stream<ArchivedRow> rows;
         if (generations.size() > 1) {
-            long callerHintLimit = javaLatest ? Long.MAX_VALUE : Math.min(limit, filter.getLimit());
+            long cqlHint = javaLatest ? Long.MAX_VALUE : effectiveHint;
             rows = streamWindowClusters(generations, filter, allowedDataStreams, allowedFois,
-                    Long.MAX_VALUE, callerHintLimit, javaLatest ? null : cqlMatcher);
+                    Long.MAX_VALUE, cqlHint, javaLatest ? null : cqlMatcher,
+                    sliceStartInclusive, sliceEndExclusive, includeNullPhenomenon, operationNameOverride);
             if (javaLatest && cqlMatcher != null) {
                 rows = rows.filter(row -> cqlMatcher.test(row.observation().resultJson()));
             }
@@ -639,10 +664,11 @@ public final class ParquetArchiveReader {
                                 filter.getCQLFilter(), "result_json", singleMode).orElse(null)
                         : null;
                 boolean applySqlLimit = !javaCql || singleExact != null;
+                String opName = resolveOperationName(filter, generations, operationNameOverride);
                 rows = openRowStreamWithPins(objects, auth -> queryPlan(auth, filter, allowedDataStreams, allowedFois,
                         Set.of(), true, !javaCql, applySqlLimit ? limit : Long.MAX_VALUE, true,
-                        singleExact, null, null, false), generations.size(),
-                        queryOperationName(filter), pinned);
+                        singleExact, sliceStartInclusive, sliceEndExclusive, includeNullPhenomenon), generations.size(),
+                        opName, pinned);
                 if (cqlMatcher != null && singleExact == null) {
                     rows = rows.filter(row -> cqlMatcher.test(row.observation().resultJson()));
                 }
@@ -680,12 +706,13 @@ public final class ParquetArchiveReader {
     private Stream<ArchivedRow> streamWindowClusters(
             List<ArchiveGeneration> generations, ObsFilter filter,
             Set<Long> allowedDataStreams, Set<Long> allowedFois, long limit) {
-        return streamWindowClusters(generations, filter, allowedDataStreams, allowedFois, limit, limit, null);
+        return streamWindowClusters(generations, filter, allowedDataStreams, allowedFois, limit, limit, null,
+                null, null, false, null);
     }
 
     private static final int MAX_CLUSTER_STEP_FILES = 16;
 
-    private record ClusterStep(
+    record ClusterStep(
             List<ArchiveGeneration> generations,
             Instant sliceStartInclusive,
             Instant sliceEndExclusive,
@@ -711,16 +738,6 @@ public final class ParquetArchiveReader {
         return JsonCqlEvaluator.ProjectedColumnMode.NONE;
     }
 
-    private static List<ArchiveGeneration> overlappingGenerations(
-            List<ArchiveGeneration> cluster, Instant sliceStart, Instant sliceEnd) {
-        List<ArchiveGeneration> matches = new ArrayList<>();
-        for (ArchiveGeneration gen : cluster) {
-            if (gen.start().isBefore(sliceEnd) && gen.end().isAfter(sliceStart))
-                matches.add(gen);
-        }
-        return matches;
-    }
-
     private static boolean sliceOverlapsTemporalFilter(
             Instant sliceStart, Instant sliceEnd, TemporalFilter filter) {
         if (filter == null || filter.isLatestTime())
@@ -739,21 +756,30 @@ public final class ParquetArchiveReader {
         return true;
     }
 
-    private static List<ClusterStep> sliceWideCluster(
+    static List<ClusterStep> sliceWideCluster(
             List<ArchiveGeneration> cluster,
             ObsFilter filter,
             boolean descending,
             long callerHintLimit) {
         TreeSet<Instant> cutSet = new TreeSet<>();
+        List<ArchiveGeneration> validGens = new ArrayList<>(cluster.size());
         for (ArchiveGeneration gen : cluster) {
             if (gen.start() != null)
                 cutSet.add(gen.start());
             if (gen.end() != null)
                 cutSet.add(gen.end());
+            if (gen.start() != null && gen.end() != null && gen.start().isBefore(gen.end()))
+                validGens.add(gen);
         }
-        if (cutSet.size() < 2) {
+        if (cutSet.size() < 2 || validGens.isEmpty()) {
             return List.of(new ClusterStep(cluster, null, null, false));
         }
+
+        int validCount = validGens.size();
+        ArchiveGeneration[] byStart = validGens.toArray(new ArchiveGeneration[0]);
+        java.util.Arrays.sort(byStart, Comparator.comparing(ArchiveGeneration::start));
+        ArchiveGeneration[] byEnd = validGens.toArray(new ArchiveGeneration[0]);
+        java.util.Arrays.sort(byEnd, Comparator.comparing(ArchiveGeneration::end));
 
         List<Instant> initialCuts = new ArrayList<>(cutSet);
         boolean sqlBoundedTopN = callerHintLimit > 0L && callerHintLimit <= 1_024L &&
@@ -766,11 +792,22 @@ public final class ParquetArchiveReader {
         // identical-window generations, artificial daily slicing cannot reduce
         // file count and would multiply empty-day DuckDB opens by up to 31x.
         if (!sqlBoundedTopN) {
+            int si = 0;
+            int ei = 0;
+            int activeCount = 0;
             for (int i = 0; i < initialCuts.size() - 1; i++) {
                 Instant a = initialCuts.get(i);
                 Instant b = initialCuts.get(i + 1);
+                while (si < validCount && !byStart[si].start().isAfter(a)) {
+                    activeCount++;
+                    si++;
+                }
+                while (ei < validCount && !byEnd[ei].end().isAfter(a)) {
+                    activeCount--;
+                    ei++;
+                }
                 if (java.time.Duration.between(a, b).toHours() >= 2 &&
-                        overlappingGenerations(cluster, a, b).size() > MAX_CLUSTER_STEP_FILES) {
+                        activeCount > MAX_CLUSTER_STEP_FILES) {
                     Instant day = a.truncatedTo(java.time.temporal.ChronoUnit.DAYS)
                             .plus(1, java.time.temporal.ChronoUnit.DAYS);
                     while (day.isBefore(b)) {
@@ -782,19 +819,28 @@ public final class ParquetArchiveReader {
         }
 
         List<Instant> cuts = new ArrayList<>(cutSet);
-        record Interval(Instant start, Instant end) {}
-        List<Interval> elementary = new ArrayList<>(cuts.size() - 1);
+        record ElementarySlice(Instant start, Instant end, List<ArchiveGeneration> generations) {}
+        List<ElementarySlice> elementary = new ArrayList<>(cuts.size() - 1);
+        LinkedHashSet<ArchiveGeneration> active = new LinkedHashSet<>();
+        int si = 0;
+        int ei = 0;
         for (int i = 0; i < cuts.size() - 1; i++) {
             Instant s = cuts.get(i);
             Instant e = cuts.get(i + 1);
-            if (s.isBefore(e) && sliceOverlapsTemporalFilter(s, e, filter.getPhenomenonTime())) {
-                elementary.add(new Interval(s, e));
+            while (si < validCount && !byStart[si].start().isAfter(s)) {
+                active.add(byStart[si++]);
+            }
+            while (ei < validCount && !byEnd[ei].end().isAfter(s)) {
+                active.remove(byEnd[ei++]);
+            }
+            if (s.isBefore(e) && !active.isEmpty() && sliceOverlapsTemporalFilter(s, e, filter.getPhenomenonTime())) {
+                elementary.add(new ElementarySlice(s, e, List.copyOf(active)));
             }
         }
         if (elementary.isEmpty())
             return List.of();
         if (elementary.size() == 1 &&
-                overlappingGenerations(cluster, elementary.get(0).start(), elementary.get(0).end()).size() == cluster.size() &&
+                elementary.get(0).generations().size() == cluster.size() &&
                 !elementary.get(0).start().isAfter(cuts.get(0)) &&
                 !elementary.get(0).end().isBefore(cuts.get(cuts.size() - 1))) {
             return List.of(new ClusterStep(cluster, null, null, false));
@@ -806,50 +852,73 @@ public final class ParquetArchiveReader {
         List<ClusterStep> steps = new ArrayList<>();
         Instant accStart = null;
         Instant accEnd = null;
-        List<ArchiveGeneration> accGens = null;
+        LinkedHashSet<ArchiveGeneration> accGens = null;
         boolean allowNullPhenomenonOnFirst = filter.getPhenomenonTime() == null;
 
-        for (Interval interval : elementary) {
-            List<ArchiveGeneration> intervalGens = overlappingGenerations(cluster, interval.start(), interval.end());
-            if (intervalGens.isEmpty())
-                continue;
+        for (ElementarySlice slice : elementary) {
+            List<ArchiveGeneration> intervalGens = slice.generations();
             if (accGens == null) {
-                accStart = interval.start();
-                accEnd = interval.end();
-                accGens = intervalGens;
+                accStart = slice.start();
+                accEnd = slice.end();
+                accGens = new LinkedHashSet<>(intervalGens);
                 continue;
             }
             boolean contiguous = descending
-                    ? interval.end().equals(accStart)
-                    : interval.start().equals(accEnd);
-            if (contiguous && steps.size() >= leadUnmerged) {
-                Instant mergedStart = descending ? interval.start() : accStart;
-                Instant mergedEnd = descending ? accEnd : interval.end();
-                List<ArchiveGeneration> mergedGens = overlappingGenerations(cluster, mergedStart, mergedEnd);
-                if (mergedGens.size() <= MAX_CLUSTER_STEP_FILES) {
-                    accStart = mergedStart;
-                    accEnd = mergedEnd;
-                    accGens = mergedGens;
+                    ? slice.end().equals(accStart)
+                    : slice.start().equals(accEnd);
+            if (contiguous && steps.size() >= leadUnmerged
+                    && accGens.size() <= MAX_CLUSTER_STEP_FILES
+                    && intervalGens.size() <= MAX_CLUSTER_STEP_FILES) {
+                int extra = 0;
+                for (ArchiveGeneration gen : intervalGens) {
+                    if (!accGens.contains(gen))
+                        extra++;
+                }
+                if (accGens.size() + extra <= MAX_CLUSTER_STEP_FILES) {
+                    accStart = descending ? slice.start() : accStart;
+                    accEnd = descending ? accEnd : slice.end();
+                    accGens.addAll(intervalGens);
                     continue;
                 }
             }
             boolean includeNull = allowNullPhenomenonOnFirst && steps.isEmpty();
-            steps.add(new ClusterStep(accGens, accStart, accEnd, includeNull));
-            accStart = interval.start();
-            accEnd = interval.end();
-            accGens = intervalGens;
+            steps.add(new ClusterStep(List.copyOf(accGens), accStart, accEnd, includeNull));
+            accStart = slice.start();
+            accEnd = slice.end();
+            accGens = new LinkedHashSet<>(intervalGens);
         }
         if (accGens != null) {
             boolean includeNull = allowNullPhenomenonOnFirst && steps.isEmpty();
-            steps.add(new ClusterStep(accGens, accStart, accEnd, includeNull));
+            steps.add(new ClusterStep(List.copyOf(accGens), accStart, accEnd, includeNull));
         }
         return steps;
+    }
+
+    private static ClusterStep intersectStepWithOuterSlice(
+            ClusterStep step,
+            Instant outerStartInclusive,
+            Instant outerEndExclusive,
+            boolean allowOuterIncludeNull) {
+        if (outerStartInclusive == null && outerEndExclusive == null)
+            return step;
+        Instant start = step.sliceStartInclusive();
+        if (outerStartInclusive != null && (start == null || outerStartInclusive.isAfter(start)))
+            start = outerStartInclusive;
+        Instant end = step.sliceEndExclusive();
+        if (outerEndExclusive != null && (end == null || outerEndExclusive.isBefore(end)))
+            end = outerEndExclusive;
+        if (start != null && end != null && !start.isBefore(end))
+            return null;
+        boolean includeNull = allowOuterIncludeNull && step.includeNullPhenomenon();
+        return new ClusterStep(step.generations(), start, end, includeNull);
     }
 
     private Stream<ArchivedRow> streamWindowClusters(
             List<ArchiveGeneration> generations, ObsFilter filter,
             Set<Long> allowedDataStreams, Set<Long> allowedFois,
-            long cursorLimit, long callerHintLimit, Predicate<String> cqlMatcher) {
+            long cursorLimit, long callerHintLimit, Predicate<String> cqlMatcher,
+            Instant outerSliceStartInclusive, Instant outerSliceEndExclusive,
+            boolean outerIncludeNullPhenomenon, String operationNameOverride) {
         List<List<ArchiveGeneration>> clusters = windowClusters(generations);
         boolean descending = filter.getPhenomenonTime() != null && filter.getPhenomenonTime().descendingOrder();
         if (descending)
@@ -865,11 +934,19 @@ public final class ParquetArchiveReader {
 
         List<ClusterStep> steps = new ArrayList<>();
         if (hasWideCluster) {
+            boolean firstStep = true;
             for (List<ArchiveGeneration> cluster : clusters) {
-                if (cluster.size() > MAX_CLUSTER_STEP_FILES) {
-                    steps.addAll(sliceWideCluster(cluster, filter, descending, callerHintLimit));
-                } else {
-                    steps.add(new ClusterStep(cluster, null, null, false));
+                List<ClusterStep> clusterSteps = cluster.size() > MAX_CLUSTER_STEP_FILES
+                        ? sliceWideCluster(cluster, filter, descending, callerHintLimit)
+                        : List.of(new ClusterStep(cluster, null, null, firstStep && outerIncludeNullPhenomenon));
+                for (ClusterStep rawStep : clusterSteps) {
+                    ClusterStep intersected = intersectStepWithOuterSlice(
+                            rawStep, outerSliceStartInclusive, outerSliceEndExclusive,
+                            firstStep && outerIncludeNullPhenomenon);
+                    if (intersected != null) {
+                        steps.add(intersected);
+                        firstStep = false;
+                    }
                 }
             }
         } else {
@@ -879,21 +956,33 @@ public final class ParquetArchiveReader {
             if (selectiveColdScan && clusters.size() > 1) {
                 int leadSingleClusters = callerHintLimit <= 64 ? 2 : 0;
                 clusters = batchOrderedClustersWithLeadProbe(clusters, leadSingleClusters, MAX_CQL_PAYLOAD_BATCH);
-            } else if (filter.getCQLFilter() == null && clusters.size() > 4 &&
-                    ((cursorLimit >= 2 && cursorLimit <= 64) ||
+            } else if (clusters.size() > 4 &&
+                    (filter.getCQLFilter() != null ||
+                     filter.getPhenomenonLocation() != null ||
+                     (cursorLimit >= 2 && cursorLimit <= 64) ||
                      (cursorLimit == Long.MAX_VALUE && allowedDataStreams != null && allowedDataStreams.size() <= 256))) {
-                clusters = batchOrderedClusters(clusters, MAX_CLUSTER_STEP_FILES);
+                int leadSingleClusters = (filter.getCQLFilter() != null || filter.getPhenomenonLocation() != null)
+                        && callerHintLimit <= 64 ? 2 : 0;
+                clusters = batchOrderedClustersWithLeadProbe(clusters, leadSingleClusters, MAX_CLUSTER_STEP_FILES);
             }
-            for (List<ArchiveGeneration> cluster : clusters) {
-                steps.add(new ClusterStep(cluster, null, null, false));
+            for (int i = 0; i < clusters.size(); i++) {
+                steps.add(new ClusterStep(
+                        clusters.get(i),
+                        outerSliceStartInclusive,
+                        outerSliceEndExclusive,
+                        i == 0 && outerIncludeNullPhenomenon));
             }
         }
 
+        if (steps.isEmpty())
+            return Stream.empty();
+
         PinnedGenerations pinned = pinGenerationsFor(generations);
         try {
+            String opName = resolveOperationName(filter, generations, operationNameOverride);
             WindowClusterCursor cursor = new WindowClusterCursor(
                     steps.iterator(), filter, allowedDataStreams, allowedFois, cursorLimit, cqlMatcher, pinned,
-                    queryOperationName(filter, generations));
+                    opName);
             return StreamSupport.stream(Spliterators.spliteratorUnknownSize(cursor,
                             Spliterator.ORDERED | Spliterator.NONNULL), false)
                     .onClose(cursor::close);
@@ -1158,7 +1247,7 @@ public final class ParquetArchiveReader {
         return clusters;
     }
 
-    static final int WIDE_RAW_TELEMETRY_GENERATION_THRESHOLD = 96;
+    public static final int WIDE_RAW_TELEMETRY_GENERATION_THRESHOLD = 96;
 
     private static String queryOperationName(ObsFilter filter) {
         return filter != null
@@ -1195,6 +1284,15 @@ public final class ParquetArchiveReader {
         return base;
     }
 
+    static String resolveOperationName(
+            ObsFilter filter, Collection<ArchiveGeneration> generations, String operationNameOverride) {
+        String base = queryOperationName(filter, generations);
+        if (operationNameOverride != null && "cold-query".equals(base)) {
+            return operationNameOverride;
+        }
+        return base;
+    }
+
     private Stream<ArchivedRow> openRowStream(AuthorizedObjects objects,
                                               Function<AuthorizedObjects, QueryPlan> planFactory,
                                               int generationCount) {
@@ -1221,6 +1319,8 @@ public final class ParquetArchiveReader {
         try {
             recordBatchFileCount(objects.byFilename().size());
             duckSession = DuckDbResourcePolicy.open(config, operationName);
+            if ("cold-telemetry-wide-query".equals(operationName))
+                wideTelemetrySessionOpens.incrementAndGet();
             AuthorizedObjects activeObjects = objects;
             if (shouldProactivelyStage(objects, duckSession.operationDirectory())) {
                 stagedObjects = stageAuthorizedObjectsLocally(objects, duckSession.operationDirectory());
@@ -3186,14 +3286,23 @@ public final class ParquetArchiveReader {
             }
         }
         appendTime(source, "phenomenon_time", filter.getPhenomenonTime(), parameters);
-        if (sliceStartInclusive != null && sliceEndExclusive != null) {
-            if (includeNullPhenomenon) {
-                source.append(" AND (phenomenon_time IS NULL OR (phenomenon_time >= ? AND phenomenon_time < ?))");
-            } else {
-                source.append(" AND phenomenon_time >= ? AND phenomenon_time < ?");
+        if (sliceStartInclusive != null || sliceEndExclusive != null) {
+            StringBuilder sliceCond = new StringBuilder();
+            if (sliceStartInclusive != null) {
+                sliceCond.append("phenomenon_time >= ?");
+                parameters.add(sliceStartInclusive);
             }
-            parameters.add(sliceStartInclusive);
-            parameters.add(sliceEndExclusive);
+            if (sliceEndExclusive != null) {
+                if (sliceCond.length() > 0)
+                    sliceCond.append(" AND ");
+                sliceCond.append("phenomenon_time < ?");
+                parameters.add(sliceEndExclusive);
+            }
+            if (includeNullPhenomenon) {
+                source.append(" AND (phenomenon_time IS NULL OR (").append(sliceCond).append("))");
+            } else {
+                source.append(" AND ").append(sliceCond);
+            }
         }
         appendTime(source, "result_time", filter.getResultTime(), parameters);
         if (includeResult && filter.getCQLFilter() != null) {
@@ -4240,6 +4349,8 @@ public final class ParquetArchiveReader {
             try {
                 if (sharedSession == null) {
                     sharedSession = DuckDbResourcePolicy.open(config, sessionOperationName);
+                    if ("cold-telemetry-wide-query".equals(sessionOperationName))
+                        wideTelemetrySessionOpens.incrementAndGet();
                     openCursors.incrementAndGet();
                     sessionCountedInOpenCursors = true;
                 }
@@ -4304,8 +4415,8 @@ public final class ParquetArchiveReader {
             Instant sliceStart = currentStep != null ? currentStep.sliceStartInclusive() : null;
             Instant sliceEnd = currentStep != null ? currentStep.sliceEndExclusive() : null;
             for (ArchiveGeneration generation : currentBatchGenerations) {
-                if (sliceStart != null && sliceEnd != null &&
-                        (generation.start().isBefore(sliceStart) || generation.end().isAfter(sliceEnd))) {
+                if ((sliceStart != null && generation.start().isBefore(sliceStart)) ||
+                        (sliceEnd != null && generation.end().isAfter(sliceEnd))) {
                     continue;
                 }
                 if (!currentBatchMatchedGenIds.contains(generation.id()) &&

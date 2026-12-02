@@ -11,6 +11,7 @@ import org.geotools.api.filter.BinaryComparisonOperator;
 import org.geotools.api.filter.Filter;
 import org.geotools.api.filter.Not;
 import org.geotools.api.filter.Or;
+import org.geotools.api.filter.PropertyIsBetween;
 import org.geotools.api.filter.PropertyIsEqualTo;
 import org.geotools.api.filter.PropertyIsGreaterThan;
 import org.geotools.api.filter.PropertyIsGreaterThanOrEqualTo;
@@ -217,6 +218,176 @@ public final class JsonCqlEvaluator {
             });
         }
         return Optional.empty();
+    }
+
+    /**
+     * Optional WGS-84 latitude/longitude bounds extracted from top-level conjunctive
+     * CQL range predicates (supports partial bounds such as latitude-only or
+     * longitude-only filters).
+     */
+    public record CqlSpatialBounds(Double minLat, Double maxLat, Double minLon, Double maxLon) {
+        public boolean isUnsatisfiable() {
+            return (minLat != null && maxLat != null && minLat > maxLat)
+                    || (minLon != null && maxLon != null && minLon > maxLon);
+        }
+
+        /**
+         * Returns {@code true} when uninitialized {@code (0.0, 0.0)} coordinates
+         * fall inside these bounds. Because {@code SpatialEnvelopeExtractor}
+         * ignores {@code (0.0, 0.0)} placeholders during archive summary extraction,
+         * catalog pruning must skip pruning when {@code (0.0, 0.0)} could match
+         * a CQL predicate directly.
+         */
+        public boolean includesNullIsland() {
+            boolean latAllowsZero = (minLat == null || minLat <= 0.0) && (maxLat == null || maxLat >= 0.0);
+            boolean lonAllowsZero = (minLon == null || minLon <= 0.0) && (maxLon == null || maxLon >= 0.0);
+            return latAllowsZero && lonAllowsZero;
+        }
+    }
+
+    private enum SpatialAxis { LAT, LON }
+
+    private record SpatialFieldRef(String namespace, SpatialAxis axis) {}
+
+    private static SpatialFieldRef classifySpatialProperty(String propertyName) {
+        if (propertyName == null)
+            return null;
+        String normalized = propertyName.replace('/', '.');
+        return switch (normalized) {
+            case "lat", "latitude" -> new SpatialFieldRef("", SpatialAxis.LAT);
+            case "lon", "lng", "longitude" -> new SpatialFieldRef("", SpatialAxis.LON);
+            case "location.lat", "location.latitude" -> new SpatialFieldRef("location", SpatialAxis.LAT);
+            case "location.lon", "location.lng", "location.longitude" -> new SpatialFieldRef("location", SpatialAxis.LON);
+            case "sensorLocation.lat", "sensorLocation.latitude" -> new SpatialFieldRef("sensorLocation", SpatialAxis.LAT);
+            case "sensorLocation.lon", "sensorLocation.lng", "sensorLocation.longitude" -> new SpatialFieldRef("sensorLocation", SpatialAxis.LON);
+            default -> null;
+        };
+    }
+
+    private static Double extractFiniteNumericLiteral(Literal literal) {
+        if (literal == null)
+            return null;
+        Object val = literal.getValue();
+        if (val instanceof Number number) {
+            double d = number.doubleValue();
+            return Double.isFinite(d) ? d : null;
+        }
+        return null;
+    }
+
+    /**
+     * Extracts optional WGS-84 {@code [minLat, maxLat, minLon, maxLon]} bounds from
+     * top-level conjunctive CQL range predicates on canonical coordinate fields
+     * ({@code lat}/{@code latitude}, {@code lon}/{@code lng}/{@code longitude}, and
+     * nested {@code location.*} / {@code sensorLocation.*} equivalents).
+     */
+    public static Optional<CqlSpatialBounds> extractSpatialBounds(Filter filter) {
+        if (filter == null || filter == Filter.INCLUDE || filter == Filter.EXCLUDE)
+            return Optional.empty();
+        List<Filter> conjuncts = new ArrayList<>();
+        flattenAndChildren(filter, conjuncts);
+        if (conjuncts.isEmpty())
+            return Optional.empty();
+
+        String namespace = null;
+        Double minLat = null;
+        Double maxLat = null;
+        Double minLon = null;
+        Double maxLon = null;
+
+        for (Filter child : conjuncts) {
+            if (child instanceof PropertyIsBetween between) {
+                if (!(between.getExpression() instanceof PropertyName prop)
+                        || !(between.getLowerBoundary() instanceof Literal lowLit)
+                        || !(between.getUpperBoundary() instanceof Literal highLit)) {
+                    continue;
+                }
+                SpatialFieldRef ref = classifySpatialProperty(prop.getPropertyName());
+                if (ref == null)
+                    continue;
+                Double lo = extractFiniteNumericLiteral(lowLit);
+                Double hi = extractFiniteNumericLiteral(highLit);
+                if (lo == null || hi == null)
+                    continue;
+                if (namespace != null && !namespace.equals(ref.namespace()))
+                    return Optional.empty();
+                namespace = ref.namespace();
+                if (ref.axis() == SpatialAxis.LAT) {
+                    minLat = minLat == null ? lo : Math.max(minLat, lo);
+                    maxLat = maxLat == null ? hi : Math.min(maxLat, hi);
+                } else {
+                    minLon = minLon == null ? lo : Math.max(minLon, lo);
+                    maxLon = maxLon == null ? hi : Math.min(maxLon, hi);
+                }
+                continue;
+            }
+            if (!(child instanceof BinaryComparisonOperator cmp) || child instanceof PropertyIsNotEqualTo)
+                continue;
+
+            PropertyName prop = null;
+            Literal lit = null;
+            boolean reversed = false;
+            if (cmp.getExpression1() instanceof PropertyName p && cmp.getExpression2() instanceof Literal l) {
+                prop = p;
+                lit = l;
+            } else if (cmp.getExpression1() instanceof Literal l && cmp.getExpression2() instanceof PropertyName p) {
+                prop = p;
+                lit = l;
+                reversed = true;
+            } else {
+                continue;
+            }
+            SpatialFieldRef ref = classifySpatialProperty(prop.getPropertyName());
+            if (ref == null)
+                continue;
+            Double val = extractFiniteNumericLiteral(lit);
+            if (val == null)
+                continue;
+            if (namespace != null && !namespace.equals(ref.namespace()))
+                return Optional.empty();
+            namespace = ref.namespace();
+
+            boolean tightenMin = false;
+            boolean tightenMax = false;
+            if (child instanceof PropertyIsEqualTo) {
+                tightenMin = true;
+                tightenMax = true;
+            } else if (child instanceof PropertyIsGreaterThan || child instanceof PropertyIsGreaterThanOrEqualTo) {
+                if (reversed)
+                    tightenMax = true;
+                else
+                    tightenMin = true;
+            } else if (child instanceof PropertyIsLessThan || child instanceof PropertyIsLessThanOrEqualTo) {
+                if (reversed)
+                    tightenMin = true;
+                else
+                    tightenMax = true;
+            } else {
+                continue;
+            }
+
+            if (ref.axis() == SpatialAxis.LAT) {
+                if (tightenMin)
+                    minLat = minLat == null ? val : Math.max(minLat, val);
+                if (tightenMax)
+                    maxLat = maxLat == null ? val : Math.min(maxLat, val);
+            } else {
+                if (tightenMin)
+                    minLon = minLon == null ? val : Math.max(minLon, val);
+                if (tightenMax)
+                    maxLon = maxLon == null ? val : Math.min(maxLon, val);
+            }
+        }
+
+        if (minLat == null && maxLat == null && minLon == null && maxLon == null)
+            return Optional.empty();
+        if ((minLat != null && (minLat < -90.0 || minLat > 90.0))
+                || (maxLat != null && (maxLat < -90.0 || maxLat > 90.0))
+                || (minLon != null && (minLon < -180.0 || minLon > 180.0))
+                || (maxLon != null && (maxLon < -180.0 || maxLon > 180.0))) {
+            return Optional.empty();
+        }
+        return Optional.of(new CqlSpatialBounds(minLat, maxLat, minLon, maxLon));
     }
 
     /**

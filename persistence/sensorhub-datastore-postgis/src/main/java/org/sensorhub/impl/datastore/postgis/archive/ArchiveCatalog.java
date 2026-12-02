@@ -82,6 +82,7 @@ public final class ArchiveCatalog {
     static final short BACKFILL_FLAG_EXTENDED_SUMMARY = 4;
     static final short BACKFILL_FLAGS_ALL =
             BACKFILL_FLAG_SQL_UPGRADE | BACKFILL_FLAG_GEN_SUMMARY | BACKFILL_FLAG_EXTENDED_SUMMARY;
+    static final int BACKFILL_SCAN_BATCH_SIZE = 1_000;
     static final long SCHEMA_REINDEX_SMALL_TABLE_BYTES = 256L * 1024L * 1024L;
     static final long SCHEMA_REINDEX_MIN_DEAD_TUPLES = 50_000L;
     static final double SCHEMA_REINDEX_MIN_DEAD_RATIO = 0.10d;
@@ -100,6 +101,7 @@ public final class ArchiveCatalog {
     private record NamespaceKey(String storeKey, int idScope) {}
     private record CachedWindowEnd(Optional<Instant> value, long epoch, long expiresAtNanos) {}
     private record CachedMutationCounts(MutationCounts counts, long epoch, long expiresAtNanos) {}
+    private record BackfillCursor(Instant windowEnd, UUID id) {}
 
     private static final ConcurrentHashMap<NamespaceKey, AtomicLong> NAMESPACE_GENERATION_EPOCH =
             new ConcurrentHashMap<>();
@@ -118,6 +120,13 @@ public final class ArchiveCatalog {
     private final Set<String> persistedSchemaBlobHashes = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<Long, CachedWindowEnd> latestWindowEndByStreamCache = new ConcurrentHashMap<>();
     private volatile CachedWindowEnd globalLatestWindowEndCache;
+    private final Object sqlUpgradeBackfillLock = new Object();
+    private final Object genSummaryBackfillLock = new Object();
+    private final Object extendedSummaryBackfillLock = new Object();
+    private volatile BackfillCursor sqlUpgradeCursor;
+    private volatile BackfillCursor genSummaryCursor;
+    private volatile BackfillCursor extendedSummaryCursor;
+    private volatile int backfillScanBatchSize = BACKFILL_SCAN_BATCH_SIZE;
     private final ConcurrentHashMap<Set<Long>, CachedMutationCounts> mutationBreakdownCache = new ConcurrentHashMap<>();
     private static final int SIDECAR_SCHEMA_CACHE_MAX_GENERATIONS = 64;
     private final Map<UUID, Map<Long, SchemaReference>> sidecarSchemasCache = Collections.synchronizedMap(
@@ -1013,6 +1022,7 @@ public final class ArchiveCatalog {
                 NAMESPACE_CONSERVATIVE_MAX_WINDOW_END.remove(namespaceKey);
                 invalidateGenerationCaches();
                 invalidateMutationBreakdownCache();
+                resetBackfillCursors();
             } catch (Exception e) {
                 connection.rollback();
                 throw e;
@@ -2885,6 +2895,137 @@ public final class ArchiveCatalog {
         return new InitialCandidateBatch(completePrefix, false);
     }
 
+    /**
+     * Keyset cursor for streaming candidate generations in bounded chunks over
+     * {@code oscar_archive_generation_window_idx} (ASC) or
+     * {@code oscar_archive_generation_window_end_desc_idx} (DESC) with zero new indexes.
+     */
+    public record CandidateCursor(Instant windowStart, Instant windowEnd, UUID id) {}
+
+    public record CandidateChunk(
+            List<ArchiveGeneration> generations,
+            CandidateCursor nextCursor,
+            Instant lookaheadBoundary,
+            boolean hasMore) {}
+
+    /**
+     * Fetches the next keyset-paginated chunk of candidate archive generations
+     * matching the temporal/stream/profile predicates in deterministic index order
+     * ({@code window_end DESC, id ASC} for descending reads;
+     * {@code window_start ASC, window_end ASC, id ASC} for ascending reads).
+     */
+    public CandidateChunk candidatesNextChunk(
+            Instant start, Instant end, Set<Long> dataStreams, Instant minResultTime,
+            Instant maxResultTime, boolean descending, Set<String> allowedProfiles,
+            CandidateCursor cursor, int chunkSize) {
+        if (chunkSize < 1)
+            throw new IllegalArgumentException("Candidate chunk size must be at least 1");
+        if ((dataStreams != null && dataStreams.isEmpty()) ||
+                (allowedProfiles != null && allowedProfiles.isEmpty())) {
+            return new CandidateChunk(List.of(), null, null, false);
+        }
+        boolean filterDataStreams = dataStreams != null;
+        boolean filterProfiles = allowedProfiles != null;
+        StringBuilder sql = new StringBuilder(
+                "SELECT g.id, g.profile, g.window_start, g.window_end, g.object_path, g.sha256, " +
+                "g.row_count, g.min_id, g.max_id, g.state, g.parity_verified, g.max_result_time, g.min_result_time " +
+                "FROM oscar_archive_generation g " +
+                "WHERE g.store_key=? AND g.id_scope=? AND g.state IN ('ACTIVE','SEALED') ");
+        if (filterProfiles)
+            sql.append("AND g.profile=ANY (?::text[]) ");
+        sql.append("AND g.window_start < ? AND g.window_end > ? ");
+        if (minResultTime != null)
+            sql.append("AND (g.max_result_time IS NULL OR g.max_result_time >= ?) ");
+        if (maxResultTime != null)
+            sql.append("AND (g.min_result_time IS NULL OR g.min_result_time <= ?) ");
+        if (cursor != null) {
+            if (descending) {
+                sql.append("AND g.window_end <= ? AND (g.window_end < ? OR g.id > ?) ");
+            } else {
+                sql.append("AND g.window_start >= ? AND (g.window_start > ? OR g.window_end > ? ")
+                        .append("OR (g.window_end = ? AND g.id > ?)) ");
+            }
+        }
+        if (filterDataStreams) {
+            sql.append("AND ((g.telemetry_stream_set_id IS NOT NULL AND g.telemetry_stream_set_id = ANY (")
+                    .append("ARRAY(SELECT ss.id FROM oscar_archive_stream_set ss WHERE ss.datastream_ids && ?::bigint[]))) ")
+                    .append("OR (g.telemetry_stream_set_id IS NULL AND EXISTS (SELECT 1 FROM oscar_archive_schema s ")
+                    .append("WHERE s.generation_id=g.id AND s.datastream_id=ANY (?::bigint[])))) ");
+        }
+        sql.append(descending
+                ? "ORDER BY g.window_end DESC, g.id ASC LIMIT ?"
+                : "ORDER BY g.window_start ASC, g.window_end ASC, g.id ASC LIMIT ?");
+
+        List<ArchiveGeneration> fetched = new ArrayList<>(Math.min(chunkSize + 1, 1_025));
+        try (Connection connection = connections.open()) {
+            boolean oldReadOnly = connection.isReadOnly();
+            connection.setReadOnly(true);
+            java.sql.Array profileArray = filterProfiles
+                    ? connection.createArrayOf("text", allowedProfiles.toArray(String[]::new))
+                    : null;
+            java.sql.Array streamArray = filterDataStreams
+                    ? connection.createArrayOf("bigint", dataStreams.toArray(Long[]::new))
+                    : null;
+            try {
+                if (cursor == null && streamArray != null) {
+                    if (!hasAnyArchivedStream(connection, streamArray))
+                        return new CandidateChunk(List.of(), null, null, false);
+                }
+                try (PreparedStatement statement = connection.prepareStatement(sql.toString())) {
+                    int parameter = 1;
+                    statement.setString(parameter++, storeKey);
+                    statement.setInt(parameter++, idScope);
+                    if (profileArray != null)
+                        statement.setArray(parameter++, profileArray);
+                    UtcJdbcTime.setInstant(statement, parameter++, end);
+                    UtcJdbcTime.setInstant(statement, parameter++, start);
+                    if (minResultTime != null)
+                        UtcJdbcTime.setInstant(statement, parameter++, minResultTime);
+                    if (maxResultTime != null)
+                        UtcJdbcTime.setInstant(statement, parameter++, maxResultTime);
+                    if (cursor != null) {
+                        if (descending) {
+                            UtcJdbcTime.setInstant(statement, parameter++, cursor.windowEnd());
+                            UtcJdbcTime.setInstant(statement, parameter++, cursor.windowEnd());
+                            statement.setObject(parameter++, cursor.id());
+                        } else {
+                            UtcJdbcTime.setInstant(statement, parameter++, cursor.windowStart());
+                            UtcJdbcTime.setInstant(statement, parameter++, cursor.windowStart());
+                            UtcJdbcTime.setInstant(statement, parameter++, cursor.windowEnd());
+                            UtcJdbcTime.setInstant(statement, parameter++, cursor.windowEnd());
+                            statement.setObject(parameter++, cursor.id());
+                        }
+                    }
+                    if (streamArray != null) {
+                        statement.setArray(parameter++, streamArray);
+                        statement.setArray(parameter++, streamArray);
+                    }
+                    statement.setInt(parameter, Math.addExact(chunkSize, 1));
+                    try (ResultSet result = statement.executeQuery()) {
+                        while (result.next())
+                            fetched.add(readGeneration(result));
+                    }
+                }
+            } finally {
+                freeQuietly(profileArray);
+                freeQuietly(streamArray);
+                connection.setReadOnly(oldReadOnly);
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot fetch candidate archive chunk", e);
+        }
+
+        if (fetched.size() <= chunkSize) {
+            return new CandidateChunk(List.copyOf(fetched), null, null, false);
+        }
+        List<ArchiveGeneration> page = List.copyOf(fetched.subList(0, chunkSize));
+        ArchiveGeneration last = page.get(chunkSize - 1);
+        ArchiveGeneration lookahead = fetched.get(chunkSize);
+        CandidateCursor nextCursor = new CandidateCursor(last.start(), last.end(), last.id());
+        Instant lookaheadBoundary = descending ? lookahead.end() : lookahead.start();
+        return new CandidateChunk(page, nextCursor, lookaheadBoundary, true);
+    }
+
     static boolean shouldReindexArchiveSchema(long relationBytes, long deadTuples, long liveTuples) {
         if (relationBytes < SCHEMA_REINDEX_SMALL_TABLE_BYTES)
             return true;
@@ -3026,6 +3167,32 @@ public final class ArchiveCatalog {
         this.inlineMigrationMaxGenerations = Math.max(0, maxGenerations);
     }
 
+    void setBackfillScanBatchSizeForTesting(int scanBatchSize) {
+        this.backfillScanBatchSize = Math.max(1, scanBatchSize);
+    }
+
+    void resetBackfillCursors() {
+        synchronized (sqlUpgradeBackfillLock) {
+            this.sqlUpgradeCursor = null;
+        }
+        synchronized (genSummaryBackfillLock) {
+            this.genSummaryCursor = null;
+        }
+        synchronized (extendedSummaryBackfillLock) {
+            this.extendedSummaryCursor = null;
+        }
+    }
+
+    boolean hasActiveBackfillCursorForTesting(short flagBit) {
+        if (flagBit == BACKFILL_FLAG_SQL_UPGRADE)
+            return sqlUpgradeCursor != null;
+        if (flagBit == BACKFILL_FLAG_GEN_SUMMARY)
+            return genSummaryCursor != null;
+        if (flagBit == BACKFILL_FLAG_EXTENDED_SUMMARY)
+            return extendedSummaryCursor != null;
+        return false;
+    }
+
     /**
      * Returns {@code true} when {@code oscar_archive_generation} holds at most
      * {@code maxGenerations} rows (bounded probe, never scans full history).
@@ -3054,217 +3221,279 @@ public final class ArchiveCatalog {
      * Combines all pending column updates into a single per-batch UPDATE so multi-year
      * upgrades touch each row at most once and never block datastore startup.
      *
+     * <p>Seeks directly along {@code oscar_archive_generation_window_end_desc_idx}
+     * ({@code window_end DESC, id ASC}) via an in-memory keyset cursor so multi-year
+     * upgrades complete in {@code O(N)} instead of re-scanning already-flagged rows.</p>
+     *
      * @return number of generations updated in this batch ({@code 0} when caught up)
      */
     public int backfillPendingSchemaUpgradeColumnsBatch(int maxGenerations) {
         if (maxGenerations < 1)
             return 0;
-        int totalUpdated = 0;
-        List<String> ineligibleNh = null;
-        List<String> ineligibleAc = null;
-        while (totalUpdated < maxGenerations) {
-            int remaining = maxGenerations - totalUpdated;
-            List<UUID> uncheckedIds = new ArrayList<>();
-            List<UUID> pendingIds = new ArrayList<>();
-            boolean anyInlineSchemaJson = false;
-            try (Connection connection = connections.open()) {
-                connection.setReadOnly(true);
-                try (PreparedStatement uncheckedStmt = connection.prepareStatement(
-                        "SELECT g.id FROM oscar_archive_generation g " +
-                                "WHERE g.store_key=? AND g.id_scope=? AND g.state IN ('ACTIVE','SEALED') " +
-                                "AND (g.summary_backfill_flags & " + BACKFILL_FLAG_SQL_UPGRADE + ") = 0 " +
-                                "ORDER BY g.window_end DESC, g.id LIMIT ?")) {
-                    uncheckedStmt.setString(1, storeKey);
-                    uncheckedStmt.setInt(2, idScope);
-                    uncheckedStmt.setInt(3, remaining);
-                    try (ResultSet rs = uncheckedStmt.executeQuery()) {
-                        while (rs.next())
-                            uncheckedIds.add(rs.getObject(1, UUID.class));
+        synchronized (sqlUpgradeBackfillLock) {
+            int totalUpdated = 0;
+            List<String> ineligibleNh = null;
+            List<String> ineligibleAc = null;
+            BackfillCursor cursor = this.sqlUpgradeCursor;
+            while (totalUpdated < maxGenerations) {
+                int remaining = maxGenerations - totalUpdated;
+                int scanLimit = Math.max(remaining, backfillScanBatchSize);
+                List<BackfillCursor> slice = new ArrayList<>();
+                Map<UUID, Boolean> slicePendingInlineJson = new HashMap<>();
+                try (Connection connection = connections.open()) {
+                    connection.setReadOnly(true);
+                    String selectSql = "SELECT g.id, g.window_end FROM oscar_archive_generation g " +
+                            "WHERE g.store_key=? AND g.id_scope=? AND g.state IN ('ACTIVE','SEALED') " +
+                            "AND (g.summary_backfill_flags & " + BACKFILL_FLAG_SQL_UPGRADE + ") = 0 " +
+                            (cursor != null
+                                    ? "AND g.window_end <= ? AND (g.window_end < ? OR g.id > ?) "
+                                    : "") +
+                            "ORDER BY g.window_end DESC, g.id ASC LIMIT ?";
+                    try (PreparedStatement uncheckedStmt = connection.prepareStatement(selectSql)) {
+                        int p = 1;
+                        uncheckedStmt.setString(p++, storeKey);
+                        uncheckedStmt.setInt(p++, idScope);
+                        if (cursor != null) {
+                            UtcJdbcTime.setInstant(uncheckedStmt, p++, cursor.windowEnd());
+                            UtcJdbcTime.setInstant(uncheckedStmt, p++, cursor.windowEnd());
+                            uncheckedStmt.setObject(p++, cursor.id());
+                        }
+                        uncheckedStmt.setInt(p, scanLimit);
+                        try (ResultSet rs = uncheckedStmt.executeQuery()) {
+                            while (rs.next()) {
+                                slice.add(new BackfillCursor(
+                                        UtcJdbcTime.getInstant(rs, 2),
+                                        rs.getObject(1, UUID.class)));
+                            }
+                        }
                     }
-                }
-                if (uncheckedIds.isEmpty())
+                    if (slice.isEmpty()) {
+                        this.sqlUpgradeCursor = null;
+                        return totalUpdated;
+                    }
+
+                    if (ineligibleNh == null) {
+                        ineligibleNh = new ArrayList<>();
+                        ineligibleAc = new ArrayList<>();
+                        loadIneligibleExtendedSchemaHashes(connection, ineligibleNh, ineligibleAc);
+                    }
+                    UUID[] sliceIds = new UUID[slice.size()];
+                    for (int i = 0; i < slice.size(); i++)
+                        sliceIds[i] = slice.get(i).id();
+                    java.sql.Array uncheckedSqlArr = connection.createArrayOf("uuid", sliceIds);
+                    java.sql.Array nhSqlArr = connection.createArrayOf("text", ineligibleNh.toArray(new String[0]));
+                    java.sql.Array acSqlArr = connection.createArrayOf("text", ineligibleAc.toArray(new String[0]));
+                    String pendingSql = "SELECT s.generation_id, bool_or(s.schema_json IS NOT NULL) AS has_inline_json " +
+                            "FROM oscar_archive_schema s " +
+                            "WHERE s.generation_id = ANY (?::uuid[]) AND (" +
+                            "  s.schema_json IS NOT NULL " +
+                            "  OR (s.summary_populated AND COALESCE(s.summary_version, 0) < 2 AND (" +
+                            "    ((s.unadjudicated_gamma_alarm_count IS NULL " +
+                            "      OR s.unadjudicated_neutron_alarm_count IS NULL " +
+                            "      OR s.unadjudicated_gamma_neutron_alarm_count IS NULL) " +
+                            "     AND (COALESCE(s.any_alarm_count, 0) = 0 " +
+                            "       OR COALESCE(s.unadjudicated_alarm_count, 0) = 0 " +
+                            "       OR COALESCE(s.adjudicated_alarm_count, 0) = 0 " +
+                            "       OR (COALESCE(s.neutron_alarm_count, 0) = 0 AND COALESCE(s.gamma_neutron_alarm_count, 0) = 0) " +
+                            "       OR (COALESCE(s.gamma_alarm_count, 0) = 0 AND COALESCE(s.gamma_neutron_alarm_count, 0) = 0) " +
+                            "       OR (COALESCE(s.gamma_alarm_count, 0) = 0 AND COALESCE(s.neutron_alarm_count, 0) = 0))) " +
+                            "    OR (s.neutron_high_fault_count IS NULL " +
+                            "        AND (COALESCE(s.row_count, 0) = 0 OR s.schema_sha256 = ANY (?::text[]))) " +
+                            "    OR ((s.alarm_category_gamma_count IS NULL OR s.alarm_category_neutron_count IS NULL) " +
+                            "        AND (COALESCE(s.row_count, 0) = 0 OR s.schema_sha256 = ANY (?::text[])))" +
+                            "  ))" +
+                            ") GROUP BY s.generation_id";
+                    try (PreparedStatement stmt = connection.prepareStatement(pendingSql)) {
+                        stmt.setArray(1, uncheckedSqlArr);
+                        stmt.setArray(2, nhSqlArr);
+                        stmt.setArray(3, acSqlArr);
+                        try (ResultSet rs = stmt.executeQuery()) {
+                            while (rs.next()) {
+                                slicePendingInlineJson.put(rs.getObject(1, UUID.class), rs.getBoolean(2));
+                            }
+                        }
+                    } finally {
+                        uncheckedSqlArr.free();
+                        nhSqlArr.free();
+                        acSqlArr.free();
+                    }
+                } catch (SQLException e) {
                     return totalUpdated;
-
-                if (ineligibleNh == null) {
-                    ineligibleNh = new ArrayList<>();
-                    ineligibleAc = new ArrayList<>();
-                    loadIneligibleExtendedSchemaHashes(connection, ineligibleNh, ineligibleAc);
                 }
-                java.sql.Array uncheckedSqlArr = connection.createArrayOf("uuid", uncheckedIds.toArray(new UUID[0]));
-                java.sql.Array nhSqlArr = connection.createArrayOf("text", ineligibleNh.toArray(new String[0]));
-                java.sql.Array acSqlArr = connection.createArrayOf("text", ineligibleAc.toArray(new String[0]));
-                String pendingSql = "SELECT s.generation_id, bool_or(s.schema_json IS NOT NULL) AS has_inline_json " +
-                        "FROM oscar_archive_schema s " +
-                        "WHERE s.generation_id = ANY (?::uuid[]) AND (" +
-                        "  s.schema_json IS NOT NULL " +
-                        "  OR (s.summary_populated AND COALESCE(s.summary_version, 0) < 2 AND (" +
-                        "    ((s.unadjudicated_gamma_alarm_count IS NULL " +
-                        "      OR s.unadjudicated_neutron_alarm_count IS NULL " +
-                        "      OR s.unadjudicated_gamma_neutron_alarm_count IS NULL) " +
-                        "     AND (COALESCE(s.any_alarm_count, 0) = 0 " +
-                        "       OR COALESCE(s.unadjudicated_alarm_count, 0) = 0 " +
-                        "       OR COALESCE(s.adjudicated_alarm_count, 0) = 0 " +
-                        "       OR (COALESCE(s.neutron_alarm_count, 0) = 0 AND COALESCE(s.gamma_neutron_alarm_count, 0) = 0) " +
-                        "       OR (COALESCE(s.gamma_alarm_count, 0) = 0 AND COALESCE(s.gamma_neutron_alarm_count, 0) = 0) " +
-                        "       OR (COALESCE(s.gamma_alarm_count, 0) = 0 AND COALESCE(s.neutron_alarm_count, 0) = 0))) " +
-                        "    OR (s.neutron_high_fault_count IS NULL " +
-                        "        AND (COALESCE(s.row_count, 0) = 0 OR s.schema_sha256 = ANY (?::text[]))) " +
-                        "    OR ((s.alarm_category_gamma_count IS NULL OR s.alarm_category_neutron_count IS NULL) " +
-                        "        AND (COALESCE(s.row_count, 0) = 0 OR s.schema_sha256 = ANY (?::text[])))" +
-                        "  ))" +
-                        ") GROUP BY s.generation_id";
-                try (PreparedStatement stmt = connection.prepareStatement(pendingSql)) {
-                    stmt.setArray(1, uncheckedSqlArr);
-                    stmt.setArray(2, nhSqlArr);
-                    stmt.setArray(3, acSqlArr);
-                    try (ResultSet rs = stmt.executeQuery()) {
-                        while (rs.next()) {
-                            pendingIds.add(rs.getObject(1, UUID.class));
-                            if (rs.getBoolean(2))
-                                anyInlineSchemaJson = true;
-                        }
-                    }
-                } finally {
-                    uncheckedSqlArr.free();
-                    nhSqlArr.free();
-                    acSqlArr.free();
-                }
-            } catch (SQLException e) {
-                return totalUpdated;
-            }
 
-            try (Connection connection = connections.open()) {
-                boolean oldAutoCommit = connection.getAutoCommit();
-                connection.setAutoCommit(false);
-                try {
-                    if (!pendingIds.isEmpty()) {
-                        java.sql.Array genArray = connection.createArrayOf("uuid", pendingIds.toArray(new UUID[0]));
-                        try {
-                            if (anyInlineSchemaJson) {
-                                try (PreparedStatement insBlob = connection.prepareStatement(
-                                        "INSERT INTO oscar_archive_schema_blob(schema_sha256, schema_json) " +
-                                                "SELECT DISTINCT encode(sha256(convert_to(schema_json::text, 'UTF8')), 'hex'), schema_json " +
-                                                "FROM oscar_archive_schema WHERE generation_id = ANY (?::uuid[]) AND schema_json IS NOT NULL " +
-                                                "ON CONFLICT (schema_sha256) DO NOTHING")) {
-                                    insBlob.setArray(1, genArray);
-                                    insBlob.executeUpdate();
-                                }
-                                try (PreparedStatement updBlob = connection.prepareStatement(
-                                        "UPDATE oscar_archive_schema " +
-                                                "SET schema_sha256=encode(sha256(convert_to(schema_json::text, 'UTF8')), 'hex'), " +
-                                                "schema_json=NULL " +
-                                                "WHERE generation_id = ANY (?::uuid[]) AND schema_json IS NOT NULL")) {
-                                    updBlob.setArray(1, genArray);
-                                    updBlob.executeUpdate();
-                                }
-                                ineligibleNh.clear();
-                                ineligibleAc.clear();
-                                loadIneligibleExtendedSchemaHashes(connection, ineligibleNh, ineligibleAc);
-                            }
-                            java.sql.Array nhSqlArr = connection.createArrayOf("text", ineligibleNh.toArray(new String[0]));
-                            java.sql.Array acSqlArr = connection.createArrayOf("text", ineligibleAc.toArray(new String[0]));
-                            try (PreparedStatement upd = connection.prepareStatement(
-                                    "UPDATE oscar_archive_schema SET " +
-                                            "unadjudicated_gamma_alarm_count = COALESCE(unadjudicated_gamma_alarm_count, CASE " +
-                                            "  WHEN COALESCE(any_alarm_count, 0) = 0 OR COALESCE(unadjudicated_alarm_count, 0) = 0 THEN 0 " +
-                                            "  WHEN COALESCE(adjudicated_alarm_count, 0) = 0 THEN COALESCE(gamma_alarm_count, 0) " +
-                                            "  WHEN COALESCE(neutron_alarm_count, 0) = 0 AND COALESCE(gamma_neutron_alarm_count, 0) = 0 THEN COALESCE(unadjudicated_alarm_count, 0) " +
-                                            "  WHEN COALESCE(gamma_alarm_count, 0) = 0 THEN 0 ELSE NULL END), " +
-                                            "unadjudicated_neutron_alarm_count = COALESCE(unadjudicated_neutron_alarm_count, CASE " +
-                                            "  WHEN COALESCE(any_alarm_count, 0) = 0 OR COALESCE(unadjudicated_alarm_count, 0) = 0 THEN 0 " +
-                                            "  WHEN COALESCE(adjudicated_alarm_count, 0) = 0 THEN COALESCE(neutron_alarm_count, 0) " +
-                                            "  WHEN COALESCE(gamma_alarm_count, 0) = 0 AND COALESCE(gamma_neutron_alarm_count, 0) = 0 THEN COALESCE(unadjudicated_alarm_count, 0) " +
-                                            "  WHEN COALESCE(neutron_alarm_count, 0) = 0 THEN 0 ELSE NULL END), " +
-                                            "unadjudicated_gamma_neutron_alarm_count = COALESCE(unadjudicated_gamma_neutron_alarm_count, CASE " +
-                                            "  WHEN COALESCE(any_alarm_count, 0) = 0 OR COALESCE(unadjudicated_alarm_count, 0) = 0 THEN 0 " +
-                                            "  WHEN COALESCE(adjudicated_alarm_count, 0) = 0 THEN COALESCE(gamma_neutron_alarm_count, 0) " +
-                                            "  WHEN COALESCE(gamma_alarm_count, 0) = 0 AND COALESCE(neutron_alarm_count, 0) = 0 THEN COALESCE(unadjudicated_alarm_count, 0) " +
-                                            "  WHEN COALESCE(gamma_neutron_alarm_count, 0) = 0 THEN 0 ELSE NULL END), " +
-                                            "adjudicated_gamma_alarm_count = COALESCE(adjudicated_gamma_alarm_count, CASE " +
-                                            "  WHEN COALESCE(any_alarm_count, 0) = 0 OR COALESCE(adjudicated_alarm_count, 0) = 0 THEN 0 " +
-                                            "  WHEN COALESCE(unadjudicated_alarm_count, 0) = 0 THEN COALESCE(gamma_alarm_count, 0) " +
-                                            "  WHEN COALESCE(neutron_alarm_count, 0) = 0 AND COALESCE(gamma_neutron_alarm_count, 0) = 0 THEN COALESCE(adjudicated_alarm_count, 0) " +
-                                            "  WHEN COALESCE(gamma_alarm_count, 0) = 0 THEN 0 ELSE NULL END), " +
-                                            "adjudicated_neutron_alarm_count = COALESCE(adjudicated_neutron_alarm_count, CASE " +
-                                            "  WHEN COALESCE(any_alarm_count, 0) = 0 OR COALESCE(adjudicated_alarm_count, 0) = 0 THEN 0 " +
-                                            "  WHEN COALESCE(unadjudicated_alarm_count, 0) = 0 THEN COALESCE(neutron_alarm_count, 0) " +
-                                            "  WHEN COALESCE(gamma_alarm_count, 0) = 0 AND COALESCE(gamma_neutron_alarm_count, 0) = 0 THEN COALESCE(adjudicated_alarm_count, 0) " +
-                                            "  WHEN COALESCE(neutron_alarm_count, 0) = 0 THEN 0 ELSE NULL END), " +
-                                            "adjudicated_gamma_neutron_alarm_count = COALESCE(adjudicated_gamma_neutron_alarm_count, CASE " +
-                                            "  WHEN COALESCE(any_alarm_count, 0) = 0 OR COALESCE(adjudicated_alarm_count, 0) = 0 THEN 0 " +
-                                            "  WHEN COALESCE(unadjudicated_alarm_count, 0) = 0 THEN COALESCE(gamma_neutron_alarm_count, 0) " +
-                                            "  WHEN COALESCE(gamma_alarm_count, 0) = 0 AND COALESCE(neutron_alarm_count, 0) = 0 THEN COALESCE(adjudicated_alarm_count, 0) " +
-                                            "  WHEN COALESCE(gamma_neutron_alarm_count, 0) = 0 THEN 0 ELSE NULL END), " +
-                                            "neutron_high_fault_count = CASE " +
-                                            "  WHEN neutron_high_fault_count IS NOT NULL THEN neutron_high_fault_count " +
-                                            "  WHEN COALESCE(row_count, 0) = 0 OR schema_sha256 = ANY (?::text[]) THEN 0 " +
-                                            "  ELSE NULL END, " +
-                                            "alarm_category_gamma_count = CASE " +
-                                            "  WHEN alarm_category_gamma_count IS NOT NULL THEN alarm_category_gamma_count " +
-                                            "  WHEN COALESCE(row_count, 0) = 0 OR schema_sha256 = ANY (?::text[]) THEN 0 " +
-                                            "  ELSE NULL END, " +
-                                            "alarm_category_neutron_count = CASE " +
-                                            "  WHEN alarm_category_neutron_count IS NOT NULL THEN alarm_category_neutron_count " +
-                                            "  WHEN COALESCE(row_count, 0) = 0 OR schema_sha256 = ANY (?::text[]) THEN 0 " +
-                                            "  ELSE NULL END " +
-                                            "WHERE generation_id = ANY (?::uuid[]) AND summary_populated AND COALESCE(summary_version, 0) < 2 AND (" +
-                                            "  ((unadjudicated_gamma_alarm_count IS NULL OR unadjudicated_neutron_alarm_count IS NULL OR unadjudicated_gamma_neutron_alarm_count IS NULL) " +
-                                            "   AND (COALESCE(any_alarm_count, 0) = 0 OR COALESCE(unadjudicated_alarm_count, 0) = 0 OR COALESCE(adjudicated_alarm_count, 0) = 0 " +
-                                            "     OR (COALESCE(neutron_alarm_count, 0) = 0 AND COALESCE(gamma_neutron_alarm_count, 0) = 0) " +
-                                            "     OR (COALESCE(gamma_alarm_count, 0) = 0 AND COALESCE(gamma_neutron_alarm_count, 0) = 0) " +
-                                            "     OR (COALESCE(gamma_alarm_count, 0) = 0 AND COALESCE(neutron_alarm_count, 0) = 0))) " +
-                                            "  OR (neutron_high_fault_count IS NULL AND (COALESCE(row_count, 0) = 0 OR schema_sha256 = ANY (?::text[]))) " +
-                                            "  OR ((alarm_category_gamma_count IS NULL OR alarm_category_neutron_count IS NULL) AND (COALESCE(row_count, 0) = 0 OR schema_sha256 = ANY (?::text[])))" +
-                                            ")")) {
-                                upd.setArray(1, nhSqlArr);
-                                upd.setArray(2, acSqlArr);
-                                upd.setArray(3, acSqlArr);
-                                upd.setArray(4, genArray);
-                                upd.setArray(5, nhSqlArr);
-                                upd.setArray(6, acSqlArr);
-                                upd.executeUpdate();
-                            } finally {
-                                nhSqlArr.free();
-                                acSqlArr.free();
-                            }
-                        } finally {
-                            genArray.free();
+                List<UUID> consumedIds = new ArrayList<>(slice.size());
+                List<UUID> pendingIds = new ArrayList<>(Math.min(remaining, slicePendingInlineJson.size()));
+                boolean anyInlineSchemaJson = false;
+                BackfillCursor lastConsumed = null;
+                boolean stoppedEarlyForBudget = false;
+                for (BackfillCursor entry : slice) {
+                    Boolean hasInline = slicePendingInlineJson.get(entry.id());
+                    if (hasInline != null) {
+                        if (pendingIds.size() >= remaining) {
+                            stoppedEarlyForBudget = true;
+                            break;
                         }
-                    }
-                    markGenerationsBackfillFlag(connection, uncheckedIds, BACKFILL_FLAG_SQL_UPGRADE);
-                    connection.commit();
-                    totalUpdated += pendingIds.size();
-                    if (uncheckedIds.size() < remaining)
+                        pendingIds.add(entry.id());
+                        if (hasInline)
+                            anyInlineSchemaJson = true;
+                    } else if (pendingIds.size() >= remaining) {
+                        stoppedEarlyForBudget = true;
                         break;
-                } catch (Exception e) {
-                    connection.rollback();
-                    return totalUpdated;
-                } finally {
-                    connection.setAutoCommit(oldAutoCommit);
+                    }
+                    consumedIds.add(entry.id());
+                    lastConsumed = entry;
                 }
-            } catch (SQLException e) {
-                return totalUpdated;
+
+                try (Connection connection = connections.open()) {
+                    boolean oldAutoCommit = connection.getAutoCommit();
+                    connection.setAutoCommit(false);
+                    try {
+                        if (!pendingIds.isEmpty()) {
+                            java.sql.Array genArray = connection.createArrayOf("uuid", pendingIds.toArray(new UUID[0]));
+                            try {
+                                if (anyInlineSchemaJson) {
+                                    try (PreparedStatement insBlob = connection.prepareStatement(
+                                            "INSERT INTO oscar_archive_schema_blob(schema_sha256, schema_json) " +
+                                                    "SELECT DISTINCT encode(sha256(convert_to(schema_json::text, 'UTF8')), 'hex'), schema_json " +
+                                                    "FROM oscar_archive_schema WHERE generation_id = ANY (?::uuid[]) AND schema_json IS NOT NULL " +
+                                                    "ON CONFLICT (schema_sha256) DO NOTHING")) {
+                                        insBlob.setArray(1, genArray);
+                                        insBlob.executeUpdate();
+                                    }
+                                    try (PreparedStatement updBlob = connection.prepareStatement(
+                                            "UPDATE oscar_archive_schema " +
+                                                    "SET schema_sha256=encode(sha256(convert_to(schema_json::text, 'UTF8')), 'hex'), " +
+                                                    "schema_json=NULL " +
+                                                    "WHERE generation_id = ANY (?::uuid[]) AND schema_json IS NOT NULL")) {
+                                        updBlob.setArray(1, genArray);
+                                        updBlob.executeUpdate();
+                                    }
+                                    ineligibleNh.clear();
+                                    ineligibleAc.clear();
+                                    loadIneligibleExtendedSchemaHashes(connection, ineligibleNh, ineligibleAc);
+                                }
+                                java.sql.Array nhSqlArr = connection.createArrayOf("text", ineligibleNh.toArray(new String[0]));
+                                java.sql.Array acSqlArr = connection.createArrayOf("text", ineligibleAc.toArray(new String[0]));
+                                try (PreparedStatement upd = connection.prepareStatement(
+                                        "UPDATE oscar_archive_schema SET " +
+                                                "unadjudicated_gamma_alarm_count = COALESCE(unadjudicated_gamma_alarm_count, CASE " +
+                                                "  WHEN COALESCE(any_alarm_count, 0) = 0 OR COALESCE(unadjudicated_alarm_count, 0) = 0 THEN 0 " +
+                                                "  WHEN COALESCE(adjudicated_alarm_count, 0) = 0 THEN COALESCE(gamma_alarm_count, 0) " +
+                                                "  WHEN COALESCE(neutron_alarm_count, 0) = 0 AND COALESCE(gamma_neutron_alarm_count, 0) = 0 THEN COALESCE(unadjudicated_alarm_count, 0) " +
+                                                "  WHEN COALESCE(gamma_alarm_count, 0) = 0 THEN 0 ELSE NULL END), " +
+                                                "unadjudicated_neutron_alarm_count = COALESCE(unadjudicated_neutron_alarm_count, CASE " +
+                                                "  WHEN COALESCE(any_alarm_count, 0) = 0 OR COALESCE(unadjudicated_alarm_count, 0) = 0 THEN 0 " +
+                                                "  WHEN COALESCE(adjudicated_alarm_count, 0) = 0 THEN COALESCE(neutron_alarm_count, 0) " +
+                                                "  WHEN COALESCE(gamma_alarm_count, 0) = 0 AND COALESCE(gamma_neutron_alarm_count, 0) = 0 THEN COALESCE(unadjudicated_alarm_count, 0) " +
+                                                "  WHEN COALESCE(neutron_alarm_count, 0) = 0 THEN 0 ELSE NULL END), " +
+                                                "unadjudicated_gamma_neutron_alarm_count = COALESCE(unadjudicated_gamma_neutron_alarm_count, CASE " +
+                                                "  WHEN COALESCE(any_alarm_count, 0) = 0 OR COALESCE(unadjudicated_alarm_count, 0) = 0 THEN 0 " +
+                                                "  WHEN COALESCE(adjudicated_alarm_count, 0) = 0 THEN COALESCE(gamma_neutron_alarm_count, 0) " +
+                                                "  WHEN COALESCE(gamma_alarm_count, 0) = 0 AND COALESCE(neutron_alarm_count, 0) = 0 THEN COALESCE(unadjudicated_alarm_count, 0) " +
+                                                "  WHEN COALESCE(gamma_neutron_alarm_count, 0) = 0 THEN 0 ELSE NULL END), " +
+                                                "adjudicated_gamma_alarm_count = COALESCE(adjudicated_gamma_alarm_count, CASE " +
+                                                "  WHEN COALESCE(any_alarm_count, 0) = 0 OR COALESCE(adjudicated_alarm_count, 0) = 0 THEN 0 " +
+                                                "  WHEN COALESCE(unadjudicated_alarm_count, 0) = 0 THEN COALESCE(gamma_alarm_count, 0) " +
+                                                "  WHEN COALESCE(neutron_alarm_count, 0) = 0 AND COALESCE(gamma_neutron_alarm_count, 0) = 0 THEN COALESCE(adjudicated_alarm_count, 0) " +
+                                                "  WHEN COALESCE(gamma_alarm_count, 0) = 0 THEN 0 ELSE NULL END), " +
+                                                "adjudicated_neutron_alarm_count = COALESCE(adjudicated_neutron_alarm_count, CASE " +
+                                                "  WHEN COALESCE(any_alarm_count, 0) = 0 OR COALESCE(adjudicated_alarm_count, 0) = 0 THEN 0 " +
+                                                "  WHEN COALESCE(unadjudicated_alarm_count, 0) = 0 THEN COALESCE(neutron_alarm_count, 0) " +
+                                                "  WHEN COALESCE(gamma_alarm_count, 0) = 0 AND COALESCE(gamma_neutron_alarm_count, 0) = 0 THEN COALESCE(adjudicated_alarm_count, 0) " +
+                                                "  WHEN COALESCE(neutron_alarm_count, 0) = 0 THEN 0 ELSE NULL END), " +
+                                                "adjudicated_gamma_neutron_alarm_count = COALESCE(adjudicated_gamma_neutron_alarm_count, CASE " +
+                                                "  WHEN COALESCE(any_alarm_count, 0) = 0 OR COALESCE(adjudicated_alarm_count, 0) = 0 THEN 0 " +
+                                                "  WHEN COALESCE(unadjudicated_alarm_count, 0) = 0 THEN COALESCE(gamma_neutron_alarm_count, 0) " +
+                                                "  WHEN COALESCE(gamma_alarm_count, 0) = 0 AND COALESCE(neutron_alarm_count, 0) = 0 THEN COALESCE(adjudicated_alarm_count, 0) " +
+                                                "  WHEN COALESCE(gamma_neutron_alarm_count, 0) = 0 THEN 0 ELSE NULL END), " +
+                                                "neutron_high_fault_count = CASE " +
+                                                "  WHEN neutron_high_fault_count IS NOT NULL THEN neutron_high_fault_count " +
+                                                "  WHEN COALESCE(row_count, 0) = 0 OR schema_sha256 = ANY (?::text[]) THEN 0 " +
+                                                "  ELSE NULL END, " +
+                                                "alarm_category_gamma_count = CASE " +
+                                                "  WHEN alarm_category_gamma_count IS NOT NULL THEN alarm_category_gamma_count " +
+                                                "  WHEN COALESCE(row_count, 0) = 0 OR schema_sha256 = ANY (?::text[]) THEN 0 " +
+                                                "  ELSE NULL END, " +
+                                                "alarm_category_neutron_count = CASE " +
+                                                "  WHEN alarm_category_neutron_count IS NOT NULL THEN alarm_category_neutron_count " +
+                                                "  WHEN COALESCE(row_count, 0) = 0 OR schema_sha256 = ANY (?::text[]) THEN 0 " +
+                                                "  ELSE NULL END " +
+                                                "WHERE generation_id = ANY (?::uuid[]) AND summary_populated AND COALESCE(summary_version, 0) < 2 AND (" +
+                                                "  ((unadjudicated_gamma_alarm_count IS NULL OR unadjudicated_neutron_alarm_count IS NULL OR unadjudicated_gamma_neutron_alarm_count IS NULL) " +
+                                                "   AND (COALESCE(any_alarm_count, 0) = 0 OR COALESCE(unadjudicated_alarm_count, 0) = 0 OR COALESCE(adjudicated_alarm_count, 0) = 0 " +
+                                                "     OR (COALESCE(neutron_alarm_count, 0) = 0 AND COALESCE(gamma_neutron_alarm_count, 0) = 0) " +
+                                                "     OR (COALESCE(gamma_alarm_count, 0) = 0 AND COALESCE(gamma_neutron_alarm_count, 0) = 0) " +
+                                                "     OR (COALESCE(gamma_alarm_count, 0) = 0 AND COALESCE(neutron_alarm_count, 0) = 0))) " +
+                                                "  OR (neutron_high_fault_count IS NULL AND (COALESCE(row_count, 0) = 0 OR schema_sha256 = ANY (?::text[]))) " +
+                                                "  OR ((alarm_category_gamma_count IS NULL OR alarm_category_neutron_count IS NULL) AND (COALESCE(row_count, 0) = 0 OR schema_sha256 = ANY (?::text[])))" +
+                                                ")")) {
+                                    upd.setArray(1, nhSqlArr);
+                                    upd.setArray(2, acSqlArr);
+                                    upd.setArray(3, acSqlArr);
+                                    upd.setArray(4, genArray);
+                                    upd.setArray(5, nhSqlArr);
+                                    upd.setArray(6, acSqlArr);
+                                    upd.executeUpdate();
+                                } finally {
+                                    nhSqlArr.free();
+                                    acSqlArr.free();
+                                }
+                            } finally {
+                                genArray.free();
+                            }
+                        }
+                        markGenerationsBackfillFlag(connection, consumedIds, BACKFILL_FLAG_SQL_UPGRADE);
+                        connection.commit();
+                        totalUpdated += pendingIds.size();
+                        if (!stoppedEarlyForBudget && slice.size() < scanLimit) {
+                            this.sqlUpgradeCursor = null;
+                            break;
+                        }
+                        if (lastConsumed != null) {
+                            cursor = lastConsumed;
+                            this.sqlUpgradeCursor = cursor;
+                        }
+                        if (stoppedEarlyForBudget)
+                            break;
+                    } catch (Exception e) {
+                        connection.rollback();
+                        return totalUpdated;
+                    } finally {
+                        connection.setAutoCommit(oldAutoCommit);
+                    }
+                } catch (SQLException e) {
+                    return totalUpdated;
+                }
             }
+            return totalUpdated;
         }
-        return totalUpdated;
     }
 
     private void markGenerationsBackfillFlag(Connection connection, Collection<UUID> generationIds, short flagBit)
             throws SQLException {
         if (generationIds == null || generationIds.isEmpty())
             return;
-        java.sql.Array idArr = connection.createArrayOf("uuid", generationIds.toArray(new UUID[0]));
+        List<UUID> idList = generationIds instanceof List<UUID> list
+                ? list
+                : new ArrayList<>(generationIds);
         try (PreparedStatement mark = connection.prepareStatement(
                 "UPDATE oscar_archive_generation " +
                         "SET summary_backfill_flags = summary_backfill_flags | ? " +
                         "WHERE id = ANY (?::uuid[]) AND store_key=? AND id_scope=?")) {
-            mark.setShort(1, flagBit);
-            mark.setArray(2, idArr);
-            mark.setString(3, storeKey);
-            mark.setInt(4, idScope);
-            mark.executeUpdate();
-        } finally {
-            idArr.free();
+            for (int offset = 0; offset < idList.size(); offset += BACKFILL_SCAN_BATCH_SIZE) {
+                int end = Math.min(idList.size(), offset + BACKFILL_SCAN_BATCH_SIZE);
+                UUID[] chunk = idList.subList(offset, end).toArray(new UUID[0]);
+                java.sql.Array idArr = connection.createArrayOf("uuid", chunk);
+                try {
+                    mark.setShort(1, flagBit);
+                    mark.setArray(2, idArr);
+                    mark.setString(3, storeKey);
+                    mark.setInt(4, idScope);
+                    mark.executeUpdate();
+                } finally {
+                    idArr.free();
+                }
+            }
         }
     }
 
@@ -3294,185 +3523,228 @@ public final class ArchiveCatalog {
 
     /**
      * Incrementally populates per-datastream summary counters, event locators,
-     * and {@code oscar_obs_latest} for pre-upgrade archive generations.
+     * and {@code oscar_obs_latest} for pre-upgrade archive generations using a
+     * keyset cursor over {@code oscar_archive_generation_window_end_desc_idx}.
      */
     public int backfillGenerationSummariesBatch(Path archiveRoot, int maxGenerations) {
         if (archiveRoot == null || maxGenerations < 1)
             return 0;
-        List<ArchiveGeneration> pending = new ArrayList<>();
-        while (pending.size() < maxGenerations) {
-            int remaining = maxGenerations - pending.size();
-            List<ArchiveGeneration> unchecked = new ArrayList<>();
-            Set<UUID> needsWork = new HashSet<>();
-            try (Connection connection = connections.open()) {
-                connection.setReadOnly(true);
-                try (PreparedStatement stmt = connection.prepareStatement(
-                        "SELECT g.id, g.profile, g.window_start, g.window_end, g.object_path, g.sha256, " +
+        synchronized (genSummaryBackfillLock) {
+            int backfilled = 0;
+            BackfillCursor cursor = this.genSummaryCursor;
+            boolean reachedTail = false;
+            while (backfilled == 0 && !reachedTail) {
+                List<ArchiveGeneration> pending = new ArrayList<>();
+                while (pending.size() < maxGenerations) {
+                    int remaining = maxGenerations - pending.size();
+                    int scanLimit = Math.max(remaining, backfillScanBatchSize);
+                    List<ArchiveGeneration> unchecked = new ArrayList<>();
+                    Set<UUID> needsWork = new HashSet<>();
+                    try (Connection connection = connections.open()) {
+                        connection.setReadOnly(true);
+                        String selectSql = "SELECT g.id, g.profile, g.window_start, g.window_end, g.object_path, g.sha256, " +
                                 "g.row_count, g.min_id, g.max_id, g.state, g.parity_verified, g.max_result_time, g.min_result_time " +
                                 "FROM oscar_archive_generation g " +
                                 "WHERE g.store_key=? AND g.id_scope=? AND g.state IN ('ACTIVE','SEALED') " +
                                 "AND (g.summary_backfill_flags & " + BACKFILL_FLAG_GEN_SUMMARY + ") = 0 " +
-                                "ORDER BY g.window_end DESC, g.id LIMIT ?")) {
-                    stmt.setString(1, storeKey);
-                    stmt.setInt(2, idScope);
-                    stmt.setInt(3, remaining);
-                    try (ResultSet rs = stmt.executeQuery()) {
-                        while (rs.next())
-                            unchecked.add(readGeneration(rs));
-                    }
-                }
-                if (unchecked.isEmpty())
-                    break;
-                java.sql.Array idArr = connection.createArrayOf("uuid",
-                        unchecked.stream().map(ArchiveGeneration::id).toArray(UUID[]::new));
-                try (PreparedStatement check = connection.prepareStatement(
-                        "SELECT DISTINCT generation_id FROM oscar_archive_schema " +
-                                "WHERE generation_id = ANY (?::uuid[]) " +
-                                "AND (NOT summary_populated OR (COALESCE(summary_version, 0) < 2 AND unadjudicated_gamma_alarm_count IS NULL))")) {
-                    check.setArray(1, idArr);
-                    try (ResultSet rs = check.executeQuery()) {
-                        while (rs.next())
-                            needsWork.add(rs.getObject(1, UUID.class));
-                    }
-                } finally {
-                    idArr.free();
-                }
-            } catch (SQLException e) {
-                break;
-            }
-            List<UUID> cleanIds = new ArrayList<>();
-            for (ArchiveGeneration gen : unchecked) {
-                if (needsWork.contains(gen.id()))
-                    pending.add(gen);
-                else
-                    cleanIds.add(gen.id());
-            }
-            if (!cleanIds.isEmpty()) {
-                try (Connection connection = connections.open()) {
-                    markGenerationsBackfillFlag(connection, cleanIds, BACKFILL_FLAG_GEN_SUMMARY);
-                } catch (SQLException ignored) {
-                    break;
-                }
-            }
-            if (unchecked.size() < remaining)
-                break;
-        }
-        if (pending.isEmpty())
-            return 0;
-        // Scoped fast-path strictly for the bounded pending batch (never a full-table UPDATE)
-        try (Connection connection = connections.open()) {
-            java.sql.Array genArray = connection.createArrayOf("uuid",
-                    pending.stream().map(ArchiveGeneration::id).toArray(UUID[]::new));
-            try (PreparedStatement fastPath = connection.prepareStatement(
-                    "UPDATE oscar_archive_schema s SET " +
-                            "summary_populated = TRUE, " +
-                            "unadjudicated_gamma_alarm_count = COALESCE(s.unadjudicated_gamma_alarm_count, 0), " +
-                            "unadjudicated_neutron_alarm_count = COALESCE(s.unadjudicated_neutron_alarm_count, 0), " +
-                            "unadjudicated_gamma_neutron_alarm_count = COALESCE(s.unadjudicated_gamma_neutron_alarm_count, 0), " +
-                            "adjudicated_gamma_alarm_count = COALESCE(s.adjudicated_gamma_alarm_count, 0), " +
-                            "adjudicated_neutron_alarm_count = COALESCE(s.adjudicated_neutron_alarm_count, 0), " +
-                            "adjudicated_gamma_neutron_alarm_count = COALESCE(s.adjudicated_gamma_neutron_alarm_count, 0) " +
-                            "FROM oscar_archive_generation g, " + safeIdentifier(storeKey + "_datastreams") + " d, oscar_obs_latest l " +
-                            "WHERE g.id = s.generation_id AND g.id = ANY (?::uuid[]) AND g.store_key=? AND g.id_scope=? " +
-                            "AND (NOT s.summary_populated OR (COALESCE(s.summary_version, 0) < 2 AND s.unadjudicated_gamma_alarm_count IS NULL)) " +
-                            "AND d.id = s.datastream_id " +
-                            "AND l.store_key = g.store_key AND l.id_scope = g.id_scope AND l.datastream_id = s.datastream_id " +
-                            "AND l.phenomenon_time >= g.window_end " +
-                            "AND COALESCE(d.data->>'outputName', d.data->'recordSchema'->>'name', '') " +
-                            "    NOT IN ('occupancy', 'tamper', 'connectionStatus', 'occupancyStatus', 'adjudication', 'report')")) {
-                fastPath.setArray(1, genArray);
-                fastPath.setString(2, storeKey);
-                fastPath.setInt(3, idScope);
-                fastPath.executeUpdate();
-            } finally {
-                genArray.free();
-            }
-        } catch (Exception ignored) {
-            // Optional fast-path when datastream table is accessible.
-        }
-        // Re-check which of the bounded pending generations still need Parquet backfill
-        List<ArchiveGeneration> stillPending = new ArrayList<>();
-        try (Connection connection = connections.open()) {
-            java.sql.Array genArray = connection.createArrayOf("uuid",
-                    pending.stream().map(ArchiveGeneration::id).toArray(UUID[]::new));
-            try (PreparedStatement recheck = connection.prepareStatement(
-                    "SELECT DISTINCT generation_id FROM oscar_archive_schema " +
-                            "WHERE generation_id = ANY (?::uuid[]) " +
-                            "AND (NOT summary_populated OR (COALESCE(summary_version, 0) < 2 AND unadjudicated_gamma_alarm_count IS NULL))")) {
-                recheck.setArray(1, genArray);
-                Set<UUID> remaining = new HashSet<>();
-                try (ResultSet rs = recheck.executeQuery()) {
-                    while (rs.next())
-                        remaining.add(rs.getObject(1, UUID.class));
-                }
-                for (ArchiveGeneration g : pending) {
-                    if (remaining.contains(g.id()))
-                        stillPending.add(g);
-                }
-            } finally {
-                genArray.free();
-            }
-        } catch (SQLException e) {
-            stillPending = pending;
-        }
-        int backfilled = pending.size() - stillPending.size();
-        if (backfilled > 0) {
-            Set<UUID> stillIds = stillPending.stream().map(ArchiveGeneration::id).collect(java.util.stream.Collectors.toSet());
-            List<UUID> fastDoneIds = pending.stream()
-                    .map(ArchiveGeneration::id)
-                    .filter(id -> !stillIds.contains(id))
-                    .toList();
-            try (Connection connection = connections.open()) {
-                markGenerationsBackfillFlag(connection, fastDoneIds, BACKFILL_FLAG_GEN_SUMMARY);
-            } catch (SQLException ignored) {
-            }
-        }
-        for (ArchiveGeneration generation : stillPending) {
-            try {
-                Path normalizedRoot = archiveRoot.toAbsolutePath().normalize();
-                Path parquetPath = normalizedRoot.resolve(generation.objectPath()).normalize();
-                if (!parquetPath.startsWith(normalizedRoot))
-                    throw new IllegalStateException("Archive object path escapes root");
-                StagedExportSummary staged = stageExportedRows(parquetPath, generation, false);
-                try (Connection connection = connections.open()) {
-                    boolean oldAutoCommit = connection.getAutoCommit();
-                    connection.setAutoCommit(false);
-                    try {
-                        if (staged.minResultTime() != null || staged.maxResultTime() != null) {
-                            try (PreparedStatement updateBounds = connection.prepareStatement(
-                                    "UPDATE oscar_archive_generation " +
-                                            "SET min_result_time = COALESCE(min_result_time, ?), " +
-                                            "max_result_time = COALESCE(max_result_time, ?) " +
-                                            "WHERE id=? AND store_key=? AND id_scope=?")) {
-                                UtcJdbcTime.setInstant(updateBounds, 1, staged.minResultTime());
-                                UtcJdbcTime.setInstant(updateBounds, 2, staged.maxResultTime());
-                                updateBounds.setObject(3, generation.id());
-                                updateBounds.setString(4, storeKey);
-                                updateBounds.setInt(5, idScope);
-                                updateBounds.executeUpdate();
+                                (cursor != null
+                                        ? "AND g.window_end <= ? AND (g.window_end < ? OR g.id > ?) "
+                                        : "") +
+                                "ORDER BY g.window_end DESC, g.id ASC LIMIT ?";
+                        try (PreparedStatement stmt = connection.prepareStatement(selectSql)) {
+                            int p = 1;
+                            stmt.setString(p++, storeKey);
+                            stmt.setInt(p++, idScope);
+                            if (cursor != null) {
+                                UtcJdbcTime.setInstant(stmt, p++, cursor.windowEnd());
+                                UtcJdbcTime.setInstant(stmt, p++, cursor.windowEnd());
+                                stmt.setObject(p++, cursor.id());
+                            }
+                            stmt.setInt(p, scanLimit);
+                            try (ResultSet rs = stmt.executeQuery()) {
+                                while (rs.next())
+                                    unchecked.add(readGeneration(rs));
                             }
                         }
-                        populateGenerationSummariesAndLatest(connection, generation, staged);
-                        markGenerationsBackfillFlag(connection, List.of(generation.id()), BACKFILL_FLAG_GEN_SUMMARY);
-                        connection.commit();
-                        backfilled++;
-                    } catch (Exception ignored) {
-                        connection.rollback();
+                        if (unchecked.isEmpty()) {
+                            this.genSummaryCursor = null;
+                            reachedTail = true;
+                            break;
+                        }
+                        java.sql.Array idArr = connection.createArrayOf("uuid",
+                                unchecked.stream().map(ArchiveGeneration::id).toArray(UUID[]::new));
+                        try (PreparedStatement check = connection.prepareStatement(
+                                "SELECT DISTINCT generation_id FROM oscar_archive_schema " +
+                                        "WHERE generation_id = ANY (?::uuid[]) " +
+                                        "AND (NOT summary_populated OR (COALESCE(summary_version, 0) < 2 AND unadjudicated_gamma_alarm_count IS NULL))")) {
+                            check.setArray(1, idArr);
+                            try (ResultSet rs = check.executeQuery()) {
+                                while (rs.next())
+                                    needsWork.add(rs.getObject(1, UUID.class));
+                            }
+                        } finally {
+                            idArr.free();
+                        }
+                    } catch (SQLException e) {
+                        return backfilled;
+                    }
+                    List<UUID> cleanIds = new ArrayList<>();
+                    BackfillCursor lastConsumed = null;
+                    boolean stoppedEarlyForBudget = false;
+                    for (ArchiveGeneration gen : unchecked) {
+                        if (pending.size() >= maxGenerations) {
+                            stoppedEarlyForBudget = true;
+                            break;
+                        }
+                        if (needsWork.contains(gen.id()))
+                            pending.add(gen);
+                        else
+                            cleanIds.add(gen.id());
+                        lastConsumed = new BackfillCursor(gen.end(), gen.id());
+                    }
+                    if (!cleanIds.isEmpty()) {
+                        try (Connection connection = connections.open()) {
+                            markGenerationsBackfillFlag(connection, cleanIds, BACKFILL_FLAG_GEN_SUMMARY);
+                        } catch (SQLException ignored) {
+                            return backfilled;
+                        }
+                    }
+                    if (!stoppedEarlyForBudget && unchecked.size() < scanLimit) {
+                        cursor = null;
+                        this.genSummaryCursor = null;
+                        reachedTail = true;
+                        break;
+                    }
+                    if (lastConsumed != null) {
+                        cursor = lastConsumed;
+                        this.genSummaryCursor = cursor;
+                    }
+                    if (stoppedEarlyForBudget)
+                        break;
+                }
+                if (pending.isEmpty())
+                    break;
+                // Scoped fast-path strictly for the bounded pending batch (never a full-table UPDATE)
+                try (Connection connection = connections.open()) {
+                    java.sql.Array genArray = connection.createArrayOf("uuid",
+                            pending.stream().map(ArchiveGeneration::id).toArray(UUID[]::new));
+                    try (PreparedStatement fastPath = connection.prepareStatement(
+                            "UPDATE oscar_archive_schema s SET " +
+                                    "summary_populated = TRUE, " +
+                                    "unadjudicated_gamma_alarm_count = COALESCE(s.unadjudicated_gamma_alarm_count, 0), " +
+                                    "unadjudicated_neutron_alarm_count = COALESCE(s.unadjudicated_neutron_alarm_count, 0), " +
+                                    "unadjudicated_gamma_neutron_alarm_count = COALESCE(s.unadjudicated_gamma_neutron_alarm_count, 0), " +
+                                    "adjudicated_gamma_alarm_count = COALESCE(s.adjudicated_gamma_alarm_count, 0), " +
+                                    "adjudicated_neutron_alarm_count = COALESCE(s.adjudicated_neutron_alarm_count, 0), " +
+                                    "adjudicated_gamma_neutron_alarm_count = COALESCE(s.adjudicated_gamma_neutron_alarm_count, 0) " +
+                                    "FROM oscar_archive_generation g, " + safeIdentifier(storeKey + "_datastreams") + " d, oscar_obs_latest l " +
+                                    "WHERE g.id = s.generation_id AND g.id = ANY (?::uuid[]) AND g.store_key=? AND g.id_scope=? " +
+                                    "AND (NOT s.summary_populated OR (COALESCE(s.summary_version, 0) < 2 AND s.unadjudicated_gamma_alarm_count IS NULL)) " +
+                                    "AND d.id = s.datastream_id " +
+                                    "AND l.store_key = g.store_key AND l.id_scope = g.id_scope AND l.datastream_id = s.datastream_id " +
+                                    "AND l.phenomenon_time >= g.window_end " +
+                                    "AND COALESCE(d.data->>'outputName', d.data->'recordSchema'->>'name', '') " +
+                                    "    NOT IN ('occupancy', 'tamper', 'connectionStatus', 'occupancyStatus', 'adjudication', 'report')")) {
+                        fastPath.setArray(1, genArray);
+                        fastPath.setString(2, storeKey);
+                        fastPath.setInt(3, idScope);
+                        fastPath.executeUpdate();
                     } finally {
-                        connection.setAutoCommit(oldAutoCommit);
+                        genArray.free();
+                    }
+                } catch (Exception ignored) {
+                    // Optional fast-path when datastream table is accessible.
+                }
+                // Re-check which of the bounded pending generations still need Parquet backfill
+                List<ArchiveGeneration> stillPending = new ArrayList<>();
+                try (Connection connection = connections.open()) {
+                    java.sql.Array genArray = connection.createArrayOf("uuid",
+                            pending.stream().map(ArchiveGeneration::id).toArray(UUID[]::new));
+                    try (PreparedStatement recheck = connection.prepareStatement(
+                            "SELECT DISTINCT generation_id FROM oscar_archive_schema " +
+                                    "WHERE generation_id = ANY (?::uuid[]) " +
+                                    "AND (NOT summary_populated OR (COALESCE(summary_version, 0) < 2 AND unadjudicated_gamma_alarm_count IS NULL))")) {
+                        recheck.setArray(1, genArray);
+                        Set<UUID> remaining = new HashSet<>();
+                        try (ResultSet rs = recheck.executeQuery()) {
+                            while (rs.next())
+                                remaining.add(rs.getObject(1, UUID.class));
+                        }
+                        for (ArchiveGeneration g : pending) {
+                            if (remaining.contains(g.id()))
+                                stillPending.add(g);
+                        }
+                    } finally {
+                        genArray.free();
+                    }
+                } catch (SQLException e) {
+                    stillPending = pending;
+                }
+                int fastDone = pending.size() - stillPending.size();
+                backfilled += fastDone;
+                if (fastDone > 0) {
+                    Set<UUID> stillIds = stillPending.stream().map(ArchiveGeneration::id).collect(java.util.stream.Collectors.toSet());
+                    List<UUID> fastDoneIds = pending.stream()
+                            .map(ArchiveGeneration::id)
+                            .filter(id -> !stillIds.contains(id))
+                            .toList();
+                    try (Connection connection = connections.open()) {
+                        markGenerationsBackfillFlag(connection, fastDoneIds, BACKFILL_FLAG_GEN_SUMMARY);
+                    } catch (SQLException ignored) {
                     }
                 }
-            } catch (Exception ignored) {
-                // Best-effort background backfill; skips missing/corrupt test fixtures.
+                for (ArchiveGeneration generation : stillPending) {
+                    try {
+                        Path normalizedRoot = archiveRoot.toAbsolutePath().normalize();
+                        Path parquetPath = normalizedRoot.resolve(generation.objectPath()).normalize();
+                        if (!parquetPath.startsWith(normalizedRoot))
+                            throw new IllegalStateException("Archive object path escapes root");
+                        StagedExportSummary staged = stageExportedRows(parquetPath, generation, false);
+                        try (Connection connection = connections.open()) {
+                            boolean oldAutoCommit = connection.getAutoCommit();
+                            connection.setAutoCommit(false);
+                            try {
+                                if (staged.minResultTime() != null || staged.maxResultTime() != null) {
+                                    try (PreparedStatement updateBounds = connection.prepareStatement(
+                                            "UPDATE oscar_archive_generation " +
+                                                    "SET min_result_time = COALESCE(min_result_time, ?), " +
+                                                    "max_result_time = COALESCE(max_result_time, ?) " +
+                                                    "WHERE id=? AND store_key=? AND id_scope=?")) {
+                                        UtcJdbcTime.setInstant(updateBounds, 1, staged.minResultTime());
+                                        UtcJdbcTime.setInstant(updateBounds, 2, staged.maxResultTime());
+                                        updateBounds.setObject(3, generation.id());
+                                        updateBounds.setString(4, storeKey);
+                                        updateBounds.setInt(5, idScope);
+                                        updateBounds.executeUpdate();
+                                    }
+                                }
+                                populateGenerationSummariesAndLatest(connection, generation, staged);
+                                markGenerationsBackfillFlag(connection, List.of(generation.id()), BACKFILL_FLAG_GEN_SUMMARY);
+                                connection.commit();
+                                backfilled++;
+                            } catch (Exception ignored) {
+                                connection.rollback();
+                            } finally {
+                                connection.setAutoCommit(oldAutoCommit);
+                            }
+                        }
+                    } catch (Exception ignored) {
+                        // Best-effort background backfill; cursor already advanced past broken fixtures.
+                    }
+                }
             }
+            return backfilled;
         }
-        return backfilled;
     }
 
     /**
      * Targeted DuckDB backfill for extended fault ({@code Fault - Neutron High})
      * and RS-350 {@code alarmCategoryCode} summary counters on pre-upgrade archive
      * generations without staging rows into PostgreSQL temporary tables.
+     *
+     * <p>Seeks directly along {@code oscar_archive_generation_window_end_desc_idx}
+     * ({@code window_end DESC, id ASC}) via an in-memory keyset cursor so multi-year
+     * upgrades scan each generation at most once.</p>
      *
      * @return number of generations backfilled, {@code 0} when no readable pending
      *         generations remain, or {@code -1} when DuckDB background admission
@@ -3481,83 +3753,6 @@ public final class ArchiveCatalog {
     public int backfillExtendedSummaryCountersBatch(Path archiveRoot, int maxGenerations) {
         if (archiveRoot == null || maxGenerations < 1)
             return 0;
-        List<ArchiveGeneration> pending = new ArrayList<>();
-        Map<UUID, Set<Long>> neededStreamsByGen = new HashMap<>();
-        Set<UUID> gensNeedingNh = new HashSet<>();
-        Set<UUID> gensNeedingAc = new HashSet<>();
-        while (pending.size() < maxGenerations) {
-            int remaining = maxGenerations - pending.size();
-            List<ArchiveGeneration> unchecked = new ArrayList<>();
-            Set<UUID> chunkPendingIds = new HashSet<>();
-            try (Connection connection = connections.open()) {
-                connection.setReadOnly(true);
-                try (PreparedStatement statement = connection.prepareStatement(
-                        "SELECT g.id, g.profile, g.window_start, g.window_end, g.object_path, g.sha256, " +
-                                "g.row_count, g.min_id, g.max_id, g.state, g.parity_verified, g.max_result_time, g.min_result_time " +
-                                "FROM oscar_archive_generation g " +
-                                "WHERE g.store_key=? AND g.id_scope=? AND g.state IN ('ACTIVE','SEALED') " +
-                                "AND (g.summary_backfill_flags & " + BACKFILL_FLAG_EXTENDED_SUMMARY + ") = 0 " +
-                                "ORDER BY g.window_end DESC, g.id LIMIT ?")) {
-                    statement.setString(1, storeKey);
-                    statement.setInt(2, idScope);
-                    statement.setInt(3, remaining);
-                    try (ResultSet result = statement.executeQuery()) {
-                        while (result.next())
-                            unchecked.add(readGeneration(result));
-                    }
-                }
-                if (unchecked.isEmpty())
-                    break;
-                java.sql.Array genArray = connection.createArrayOf("uuid",
-                        unchecked.stream().map(ArchiveGeneration::id).toArray(UUID[]::new));
-                try (PreparedStatement streamsStmt = connection.prepareStatement(
-                        "SELECT generation_id, datastream_id, " +
-                                "(neutron_high_fault_count IS NULL) AS need_nh, " +
-                                "(alarm_category_gamma_count IS NULL OR alarm_category_neutron_count IS NULL) AS need_ac " +
-                                "FROM oscar_archive_schema " +
-                                "WHERE generation_id = ANY (?::uuid[]) AND summary_populated AND COALESCE(summary_version, 0) < 2 " +
-                                "AND (neutron_high_fault_count IS NULL OR alarm_category_gamma_count IS NULL " +
-                                "OR alarm_category_neutron_count IS NULL)")) {
-                    streamsStmt.setArray(1, genArray);
-                    try (ResultSet rs = streamsStmt.executeQuery()) {
-                        while (rs.next()) {
-                            UUID genId = rs.getObject(1, UUID.class);
-                            chunkPendingIds.add(genId);
-                            neededStreamsByGen
-                                    .computeIfAbsent(genId, ignored -> new HashSet<>())
-                                    .add(rs.getLong(2));
-                            if (rs.getBoolean(3))
-                                gensNeedingNh.add(genId);
-                            if (rs.getBoolean(4))
-                                gensNeedingAc.add(genId);
-                        }
-                    }
-                } finally {
-                    genArray.free();
-                }
-            } catch (SQLException e) {
-                break;
-            }
-            List<UUID> cleanIds = new ArrayList<>();
-            for (ArchiveGeneration gen : unchecked) {
-                if (chunkPendingIds.contains(gen.id()))
-                    pending.add(gen);
-                else
-                    cleanIds.add(gen.id());
-            }
-            if (!cleanIds.isEmpty()) {
-                try (Connection connection = connections.open()) {
-                    markGenerationsBackfillFlag(connection, cleanIds, BACKFILL_FLAG_EXTENDED_SUMMARY);
-                } catch (SQLException ignored) {
-                    break;
-                }
-            }
-            if (unchecked.size() < remaining)
-                break;
-        }
-        if (pending.isEmpty() || neededStreamsByGen.isEmpty())
-            return 0;
-
         Path realRoot;
         try {
             Path normalizedRoot = archiveRoot.toAbsolutePath().normalize();
@@ -3567,168 +3762,303 @@ public final class ArchiveCatalog {
         } catch (Exception e) {
             return 0;
         }
+        synchronized (extendedSummaryBackfillLock) {
+            int backfilled = 0;
+            boolean transientBusy = false;
+            boolean reachedTail = false;
+            BackfillCursor cursor = this.extendedSummaryCursor;
+            boolean stageFor9p = ParquetArchiveReader.isPathOn9pMount(realRoot);
+            final int chunkSize = stageFor9p ? 8 : 16;
 
-        List<ArchiveGeneration> readable = new ArrayList<>(pending.size());
-        Map<UUID, Path> realPathByGen = new HashMap<>(pending.size() * 2);
-        for (ArchiveGeneration generation : pending) {
-            Set<Long> needed = neededStreamsByGen.get(generation.id());
-            if (needed == null || needed.isEmpty())
-                continue;
-            Path resolved = resolveReadableArchiveFile(realRoot, generation.objectPath());
-            if (resolved != null) {
-                readable.add(generation);
-                realPathByGen.put(generation.id(), resolved);
-            }
-        }
-        if (readable.isEmpty())
-            return 0;
+            while (backfilled == 0 && !transientBusy && !reachedTail) {
+                List<ArchiveGeneration> readable = new ArrayList<>();
+                Map<UUID, Path> realPathByGen = new HashMap<>();
+                Map<UUID, Set<Long>> neededStreamsByGen = new HashMap<>();
+                Set<UUID> gensNeedingNh = new HashSet<>();
+                Set<UUID> gensNeedingAc = new HashSet<>();
+                BackfillCursor cursorBeforeFirstPending = cursor;
+                boolean scanReachedTail = false;
+                BackfillCursor afterScanCursor = cursor;
 
-        int backfilled = 0;
-        boolean transientBusy = false;
-        boolean stageFor9p = ParquetArchiveReader.isPathOn9pMount(realRoot);
-        final int chunkSize = stageFor9p ? 8 : 16;
-        for (int start = 0; start < readable.size(); start += chunkSize) {
-            List<ArchiveGeneration> chunk = readable.subList(start, Math.min(readable.size(), start + chunkSize));
-            Set<Long> chunkStreams = new HashSet<>();
-            boolean chunkNeedNh = false;
-            boolean chunkNeedAc = false;
-            for (ArchiveGeneration gen : chunk) {
-                chunkStreams.addAll(neededStreamsByGen.getOrDefault(gen.id(), Set.of()));
-                if (gensNeedingNh.contains(gen.id()))
-                    chunkNeedNh = true;
-                if (gensNeedingAc.contains(gen.id()))
-                    chunkNeedAc = true;
-            }
-            if (chunkStreams.isEmpty() || (!chunkNeedNh && !chunkNeedAc))
-                continue;
-
-            List<Long> sortedStreams = new ArrayList<>(chunkStreams);
-            sortedStreams.sort(Long::compareTo);
-            StringBuilder streamList = new StringBuilder(sortedStreams.size() * 6);
-            for (int i = 0; i < sortedStreams.size(); i++) {
-                if (i > 0)
-                    streamList.append(',');
-                streamList.append(sortedStreams.get(i));
-            }
-
-            // Pre-filter in WHERE so non-matching rows (~99.99% of telemetry) never enter DuckDB's
-            // GROUP BY hash aggregate, and omit FILTER expressions for columns already populated.
-            List<String> whereMatchTerms = new ArrayList<>(3);
-            if (chunkNeedNh)
-                whereMatchTerms.add("contains(result_json, 'Fault - Neutron High')");
-            if (chunkNeedAc)
-                whereMatchTerms.add("contains(result_json, 'alarmCategoryCode')");
-            whereMatchTerms.add("contains(result_json, '\\u')");
-
-            String nhExpr = chunkNeedNh
-                    ? "count(*) FILTER (WHERE json_valid(result_json) " +
-                      "  AND json_type(json_extract(result_json, '$.alarmState')) = 'VARCHAR' " +
-                      "  AND json_extract_string(result_json, '$.alarmState') = 'Fault - Neutron High')::bigint"
-                    : "0::bigint";
-            String acGammaExpr = chunkNeedAc
-                    ? "count(*) FILTER (WHERE json_valid(result_json) " +
-                      "  AND json_type(json_extract(result_json, '$.alarmCategoryCode')) = 'VARCHAR' " +
-                      "  AND json_extract_string(result_json, '$.alarmCategoryCode') = 'Gamma')::bigint"
-                    : "0::bigint";
-            String acNeutronExpr = chunkNeedAc
-                    ? "count(*) FILTER (WHERE json_valid(result_json) " +
-                      "  AND json_type(json_extract(result_json, '$.alarmCategoryCode')) = 'VARCHAR' " +
-                      "  AND json_extract_string(result_json, '$.alarmCategoryCode') = 'Neutron')::bigint"
-                    : "0::bigint";
-
-            Map<UUID, Map<Long, long[]>> countsByGenStream = new HashMap<>(chunk.size() * 2);
-            try (DuckDbResourcePolicy.Session duckSession = DuckDbResourcePolicy.open(
-                    resourceConfig, "summary-backfill")) {
-                Map<String, UUID> genByPathString = new HashMap<>(chunk.size() * 2);
-                Map<Path, UUID> genByNormPath = new HashMap<>(chunk.size() * 2);
-                StringBuilder fileList = new StringBuilder();
-                int idx = 0;
-                for (ArchiveGeneration gen : chunk) {
-                    Path sourceFile = realPathByGen.get(gen.id());
-                    // On Windows WSL 2 9p/drvfs bind mounts, DuckDB C++ pread(>=64 KiB) can fail
-                    // with ENOMEM; stage into the ext4 operationDirectory via 16 KiB bounded reads.
-                    Path readableFile = stageFor9p
-                            ? ArchiveExporter.stageToLocalDirectory(
-                                    sourceFile, duckSession.operationDirectory(), "bf-" + (idx++) + ".parquet")
-                            : sourceFile;
-                    String pathStr = readableFile.toString();
-                    if (fileList.length() > 0)
-                        fileList.append(',');
-                    fileList.append('\'').append(pathStr.replace("'", "''")).append('\'');
-                    genByPathString.put(pathStr, gen.id());
-                    genByNormPath.put(readableFile.toAbsolutePath().normalize(), gen.id());
-                }
-                String duckSql = "SELECT filename, datastream_id, " +
-                        nhExpr + ", " + acGammaExpr + ", " + acNeutronExpr + " " +
-                        "FROM read_parquet([" + fileList + "], filename=true, union_by_name=true) " +
-                        "WHERE datastream_id IN (" + streamList + ") " +
-                        "AND result_json IS NOT NULL " +
-                        "AND (" + String.join(" OR ", whereMatchTerms) + ") " +
-                        "GROUP BY filename, datastream_id";
-                try (Statement stmt = duckSession.connection().createStatement();
-                     ResultSet rs = stmt.executeQuery(duckSql)) {
-                    while (rs.next()) {
-                        String rawFile = rs.getString(1);
-                        UUID genId = genByPathString.get(rawFile);
-                        if (genId == null && rawFile != null) {
-                            genId = genByNormPath.get(Path.of(rawFile).toAbsolutePath().normalize());
+                while (readable.size() < maxGenerations) {
+                    int remaining = maxGenerations - readable.size();
+                    int scanLimit = Math.max(remaining, backfillScanBatchSize);
+                    List<ArchiveGeneration> unchecked = new ArrayList<>();
+                    Set<UUID> chunkPendingIds = new HashSet<>();
+                    try (Connection connection = connections.open()) {
+                        connection.setReadOnly(true);
+                        String selectSql = "SELECT g.id, g.profile, g.window_start, g.window_end, g.object_path, g.sha256, " +
+                                "g.row_count, g.min_id, g.max_id, g.state, g.parity_verified, g.max_result_time, g.min_result_time " +
+                                "FROM oscar_archive_generation g " +
+                                "WHERE g.store_key=? AND g.id_scope=? AND g.state IN ('ACTIVE','SEALED') " +
+                                "AND (g.summary_backfill_flags & " + BACKFILL_FLAG_EXTENDED_SUMMARY + ") = 0 " +
+                                (cursor != null
+                                        ? "AND g.window_end <= ? AND (g.window_end < ? OR g.id > ?) "
+                                        : "") +
+                                "ORDER BY g.window_end DESC, g.id ASC LIMIT ?";
+                        try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
+                            int p = 1;
+                            statement.setString(p++, storeKey);
+                            statement.setInt(p++, idScope);
+                            if (cursor != null) {
+                                UtcJdbcTime.setInstant(statement, p++, cursor.windowEnd());
+                                UtcJdbcTime.setInstant(statement, p++, cursor.windowEnd());
+                                statement.setObject(p++, cursor.id());
+                            }
+                            statement.setInt(p, scanLimit);
+                            try (ResultSet result = statement.executeQuery()) {
+                                while (result.next())
+                                    unchecked.add(readGeneration(result));
+                            }
                         }
-                        if (genId == null)
-                            continue;
-                        long dsId = rs.getLong(2);
-                        long[] counts = new long[]{rs.getLong(3), rs.getLong(4), rs.getLong(5)};
-                        countsByGenStream.computeIfAbsent(genId, ignored -> new HashMap<>()).put(dsId, counts);
+                        if (unchecked.isEmpty()) {
+                            scanReachedTail = true;
+                            afterScanCursor = null;
+                            break;
+                        }
+                        java.sql.Array genArray = connection.createArrayOf("uuid",
+                                unchecked.stream().map(ArchiveGeneration::id).toArray(UUID[]::new));
+                        try (PreparedStatement streamsStmt = connection.prepareStatement(
+                                "SELECT generation_id, datastream_id, " +
+                                        "(neutron_high_fault_count IS NULL) AS need_nh, " +
+                                        "(alarm_category_gamma_count IS NULL OR alarm_category_neutron_count IS NULL) AS need_ac " +
+                                        "FROM oscar_archive_schema " +
+                                        "WHERE generation_id = ANY (?::uuid[]) AND summary_populated AND COALESCE(summary_version, 0) < 2 " +
+                                        "AND (neutron_high_fault_count IS NULL OR alarm_category_gamma_count IS NULL " +
+                                        "OR alarm_category_neutron_count IS NULL)")) {
+                            streamsStmt.setArray(1, genArray);
+                            try (ResultSet rs = streamsStmt.executeQuery()) {
+                                while (rs.next()) {
+                                    UUID genId = rs.getObject(1, UUID.class);
+                                    chunkPendingIds.add(genId);
+                                    neededStreamsByGen
+                                            .computeIfAbsent(genId, ignored -> new HashSet<>())
+                                            .add(rs.getLong(2));
+                                    if (rs.getBoolean(3))
+                                        gensNeedingNh.add(genId);
+                                    if (rs.getBoolean(4))
+                                        gensNeedingAc.add(genId);
+                                }
+                            }
+                        } finally {
+                            genArray.free();
+                        }
+                    } catch (SQLException e) {
+                        return backfilled;
                     }
+                    List<UUID> cleanIds = new ArrayList<>();
+                    BackfillCursor lastConsumed = null;
+                    boolean stoppedEarlyForBudget = false;
+                    for (ArchiveGeneration gen : unchecked) {
+                        if (readable.size() >= maxGenerations) {
+                            stoppedEarlyForBudget = true;
+                            break;
+                        }
+                        if (chunkPendingIds.contains(gen.id())) {
+                            Set<Long> needed = neededStreamsByGen.get(gen.id());
+                            Path resolved = (needed != null && !needed.isEmpty())
+                                    ? resolveReadableArchiveFile(realRoot, gen.objectPath())
+                                    : null;
+                            if (resolved != null) {
+                                if (readable.isEmpty()) {
+                                    cursorBeforeFirstPending = lastConsumed != null ? lastConsumed : cursor;
+                                }
+                                readable.add(gen);
+                                realPathByGen.put(gen.id(), resolved);
+                            }
+                        } else {
+                            cleanIds.add(gen.id());
+                        }
+                        lastConsumed = new BackfillCursor(gen.end(), gen.id());
+                    }
+                    if (!cleanIds.isEmpty()) {
+                        try (Connection connection = connections.open()) {
+                            markGenerationsBackfillFlag(connection, cleanIds, BACKFILL_FLAG_EXTENDED_SUMMARY);
+                        } catch (SQLException ignored) {
+                            return backfilled;
+                        }
+                    }
+                    if (!stoppedEarlyForBudget && unchecked.size() < scanLimit) {
+                        scanReachedTail = true;
+                        afterScanCursor = null;
+                        break;
+                    }
+                    if (lastConsumed != null) {
+                        cursor = lastConsumed;
+                        afterScanCursor = lastConsumed;
+                        if (readable.isEmpty()) {
+                            this.extendedSummaryCursor = cursor;
+                        }
+                    }
+                    if (stoppedEarlyForBudget)
+                        break;
                 }
-            } catch (java.sql.SQLTransientException busy) {
-                transientBusy = true;
-                break;
-            } catch (Exception ignored) {
-                continue;
-            }
 
-            try (Connection connection = connections.open()) {
-                boolean oldAutoCommit = connection.getAutoCommit();
-                connection.setAutoCommit(false);
-                try (PreparedStatement update = connection.prepareStatement(
-                        "UPDATE oscar_archive_schema SET " +
-                                "neutron_high_fault_count = COALESCE(neutron_high_fault_count, ?), " +
-                                "alarm_category_gamma_count = COALESCE(alarm_category_gamma_count, ?), " +
-                                "alarm_category_neutron_count = COALESCE(alarm_category_neutron_count, ?) " +
-                                "WHERE generation_id = ? AND datastream_id = ?")) {
-                    int batchCount = 0;
+                if (readable.isEmpty()) {
+                    this.extendedSummaryCursor = afterScanCursor;
+                    if (scanReachedTail)
+                        reachedTail = true;
+                    break;
+                }
+
+                BackfillCursor lastProcessedPendingCursor = cursorBeforeFirstPending;
+                for (int start = 0; start < readable.size(); start += chunkSize) {
+                    List<ArchiveGeneration> chunk = readable.subList(start, Math.min(readable.size(), start + chunkSize));
+                    ArchiveGeneration lastInChunk = chunk.get(chunk.size() - 1);
+                    Set<Long> chunkStreams = new HashSet<>();
+                    boolean chunkNeedNh = false;
+                    boolean chunkNeedAc = false;
                     for (ArchiveGeneration gen : chunk) {
-                        Map<Long, long[]> streamCounts = countsByGenStream.getOrDefault(gen.id(), Map.of());
-                        for (Long dsId : neededStreamsByGen.getOrDefault(gen.id(), Set.of())) {
-                            long[] c = streamCounts.get(dsId);
-                            update.setLong(1, c != null ? c[0] : 0L);
-                            update.setLong(2, c != null ? c[1] : 0L);
-                            update.setLong(3, c != null ? c[2] : 0L);
-                            update.setObject(4, gen.id());
-                            update.setLong(5, dsId);
-                            update.addBatch();
-                            batchCount++;
-                            if (batchCount % 500 == 0)
-                                update.executeBatch();
-                        }
+                        chunkStreams.addAll(neededStreamsByGen.getOrDefault(gen.id(), Set.of()));
+                        if (gensNeedingNh.contains(gen.id()))
+                            chunkNeedNh = true;
+                        if (gensNeedingAc.contains(gen.id()))
+                            chunkNeedAc = true;
                     }
-                    if (batchCount > 0)
-                        update.executeBatch();
-                    markGenerationsBackfillFlag(connection,
-                            chunk.stream().map(ArchiveGeneration::id).toList(),
-                            BACKFILL_FLAG_EXTENDED_SUMMARY);
-                    connection.commit();
-                    backfilled += chunk.size();
-                } catch (Exception ignored) {
-                    connection.rollback();
-                } finally {
-                    connection.setAutoCommit(oldAutoCommit);
+                    if (chunkStreams.isEmpty() || (!chunkNeedNh && !chunkNeedAc)) {
+                        lastProcessedPendingCursor = new BackfillCursor(lastInChunk.end(), lastInChunk.id());
+                        continue;
+                    }
+
+                    List<Long> sortedStreams = new ArrayList<>(chunkStreams);
+                    sortedStreams.sort(Long::compareTo);
+                    StringBuilder streamList = new StringBuilder(sortedStreams.size() * 6);
+                    for (int i = 0; i < sortedStreams.size(); i++) {
+                        if (i > 0)
+                            streamList.append(',');
+                        streamList.append(sortedStreams.get(i));
+                    }
+
+                    // Pre-filter in WHERE so non-matching rows (~99.99% of telemetry) never enter DuckDB's
+                    // GROUP BY hash aggregate, and omit FILTER expressions for columns already populated.
+                    List<String> whereMatchTerms = new ArrayList<>(3);
+                    if (chunkNeedNh)
+                        whereMatchTerms.add("contains(result_json, 'Fault - Neutron High')");
+                    if (chunkNeedAc)
+                        whereMatchTerms.add("contains(result_json, 'alarmCategoryCode')");
+                    whereMatchTerms.add("contains(result_json, '\\u')");
+
+                    String nhExpr = chunkNeedNh
+                            ? "count(*) FILTER (WHERE json_valid(result_json) " +
+                              "  AND json_type(json_extract(result_json, '$.alarmState')) = 'VARCHAR' " +
+                              "  AND json_extract_string(result_json, '$.alarmState') = 'Fault - Neutron High')::bigint"
+                            : "0::bigint";
+                    String acGammaExpr = chunkNeedAc
+                            ? "count(*) FILTER (WHERE json_valid(result_json) " +
+                              "  AND json_type(json_extract(result_json, '$.alarmCategoryCode')) = 'VARCHAR' " +
+                              "  AND json_extract_string(result_json, '$.alarmCategoryCode') = 'Gamma')::bigint"
+                            : "0::bigint";
+                    String acNeutronExpr = chunkNeedAc
+                            ? "count(*) FILTER (WHERE json_valid(result_json) " +
+                              "  AND json_type(json_extract(result_json, '$.alarmCategoryCode')) = 'VARCHAR' " +
+                              "  AND json_extract_string(result_json, '$.alarmCategoryCode') = 'Neutron')::bigint"
+                            : "0::bigint";
+
+                    Map<UUID, Map<Long, long[]>> countsByGenStream = new HashMap<>(chunk.size() * 2);
+                    try (DuckDbResourcePolicy.Session duckSession = DuckDbResourcePolicy.open(
+                            resourceConfig, "summary-backfill")) {
+                        Map<String, UUID> genByPathString = new HashMap<>(chunk.size() * 2);
+                        Map<Path, UUID> genByNormPath = new HashMap<>(chunk.size() * 2);
+                        StringBuilder fileList = new StringBuilder();
+                        int idx = 0;
+                        for (ArchiveGeneration gen : chunk) {
+                            Path sourceFile = realPathByGen.get(gen.id());
+                            // On Windows WSL 2 9p/drvfs bind mounts, DuckDB C++ pread(>=64 KiB) can fail
+                            // with ENOMEM; stage into the ext4 operationDirectory via 16 KiB bounded reads.
+                            Path readableFile = stageFor9p
+                                    ? ArchiveExporter.stageToLocalDirectory(
+                                            sourceFile, duckSession.operationDirectory(), "bf-" + (idx++) + ".parquet")
+                                    : sourceFile;
+                            String pathStr = readableFile.toString();
+                            if (fileList.length() > 0)
+                                fileList.append(',');
+                            fileList.append('\'').append(pathStr.replace("'", "''")).append('\'');
+                            genByPathString.put(pathStr, gen.id());
+                            genByNormPath.put(readableFile.toAbsolutePath().normalize(), gen.id());
+                        }
+                        String duckSql = "SELECT filename, datastream_id, " +
+                                nhExpr + ", " + acGammaExpr + ", " + acNeutronExpr + " " +
+                                "FROM read_parquet([" + fileList + "], filename=true, union_by_name=true) " +
+                                "WHERE datastream_id IN (" + streamList + ") " +
+                                "AND result_json IS NOT NULL " +
+                                "AND (" + String.join(" OR ", whereMatchTerms) + ") " +
+                                "GROUP BY filename, datastream_id";
+                        try (Statement stmt = duckSession.connection().createStatement();
+                             ResultSet rs = stmt.executeQuery(duckSql)) {
+                            while (rs.next()) {
+                                String rawFile = rs.getString(1);
+                                UUID genId = genByPathString.get(rawFile);
+                                if (genId == null && rawFile != null) {
+                                    genId = genByNormPath.get(Path.of(rawFile).toAbsolutePath().normalize());
+                                }
+                                if (genId == null)
+                                    continue;
+                                long dsId = rs.getLong(2);
+                                long[] counts = new long[]{rs.getLong(3), rs.getLong(4), rs.getLong(5)};
+                                countsByGenStream.computeIfAbsent(genId, ignored -> new HashMap<>()).put(dsId, counts);
+                            }
+                        }
+                    } catch (java.sql.SQLTransientException busy) {
+                        transientBusy = true;
+                        this.extendedSummaryCursor = lastProcessedPendingCursor;
+                        break;
+                    } catch (Exception ignored) {
+                        lastProcessedPendingCursor = new BackfillCursor(lastInChunk.end(), lastInChunk.id());
+                        continue;
+                    }
+
+                    try (Connection connection = connections.open()) {
+                        boolean oldAutoCommit = connection.getAutoCommit();
+                        connection.setAutoCommit(false);
+                        try (PreparedStatement update = connection.prepareStatement(
+                                "UPDATE oscar_archive_schema SET " +
+                                        "neutron_high_fault_count = COALESCE(neutron_high_fault_count, ?), " +
+                                        "alarm_category_gamma_count = COALESCE(alarm_category_gamma_count, ?), " +
+                                        "alarm_category_neutron_count = COALESCE(alarm_category_neutron_count, ?) " +
+                                        "WHERE generation_id = ? AND datastream_id = ?")) {
+                            int batchCount = 0;
+                            for (ArchiveGeneration gen : chunk) {
+                                Map<Long, long[]> streamCounts = countsByGenStream.getOrDefault(gen.id(), Map.of());
+                                for (Long dsId : neededStreamsByGen.getOrDefault(gen.id(), Set.of())) {
+                                    long[] c = streamCounts.get(dsId);
+                                    update.setLong(1, c != null ? c[0] : 0L);
+                                    update.setLong(2, c != null ? c[1] : 0L);
+                                    update.setLong(3, c != null ? c[2] : 0L);
+                                    update.setObject(4, gen.id());
+                                    update.setLong(5, dsId);
+                                    update.addBatch();
+                                    batchCount++;
+                                    if (batchCount % 500 == 0)
+                                        update.executeBatch();
+                                }
+                            }
+                            if (batchCount > 0)
+                                update.executeBatch();
+                            markGenerationsBackfillFlag(connection,
+                                    chunk.stream().map(ArchiveGeneration::id).toList(),
+                                    BACKFILL_FLAG_EXTENDED_SUMMARY);
+                            connection.commit();
+                            backfilled += chunk.size();
+                        } catch (Exception ignored) {
+                            connection.rollback();
+                        } finally {
+                            connection.setAutoCommit(oldAutoCommit);
+                        }
+                    } catch (Exception ignored) {
+                        // Best-effort background backfill.
+                    }
+                    lastProcessedPendingCursor = new BackfillCursor(lastInChunk.end(), lastInChunk.id());
                 }
-            } catch (Exception ignored) {
-                // Best-effort background backfill.
+
+                if (!transientBusy) {
+                    this.extendedSummaryCursor = afterScanCursor;
+                    cursor = afterScanCursor;
+                    if (scanReachedTail)
+                        reachedTail = true;
+                }
             }
+            return (backfilled == 0 && transientBusy) ? -1 : backfilled;
         }
-        return (backfilled == 0 && transientBusy) ? -1 : backfilled;
     }
 
     private static Path resolveReadableArchiveFile(Path realRoot, Path relativeObjectPath) {
@@ -7868,6 +8198,131 @@ public final class ArchiveCatalog {
                 filtered.add(gen);
         }
         return filtered;
+    }
+
+    /**
+     * Kept generations paired with the narrowed set of spatial datastream IDs
+     * matching the requested WGS-84 spatial bounds.
+     */
+    public record SpatialPruneResult(
+            List<ArchiveGeneration> generations,
+            Set<Long> matchedDataStreams) {}
+
+    /**
+     * Prunes candidate generations AND narrows spatial {@code datastream_id}s
+     * against {@code oscar_archive_schema} WGS-84 envelopes.
+     *
+     * <p>Unlike legacy conservative pruning, compact V2 ({@code summary_version >= 2})
+     * rows with {@code NULL} spatial bounds and {@code telemetry_summary_complete = true}
+     * omitted streams are proven to carry zero spatial observations and are excluded,
+     * cutting fixed non-spatial RPM portals out of mobile spatial queries while still
+     * preserving legacy pre-V2 ({@code COALESCE(summary_version, 0) < 2}) rows whose
+     * spatial envelopes have not been populated.</p>
+     */
+    public SpatialPruneResult pruneDisjointSpatialGenerationsAndStreams(
+            List<ArchiveGeneration> candidates,
+            Set<Long> dataStreamIds,
+            Double minLat,
+            Double maxLat,
+            Double minLon,
+            Double maxLon,
+            boolean allowAntimeridianWrap) {
+        if (candidates == null || candidates.isEmpty())
+            return new SpatialPruneResult(List.of(), Set.of());
+        if (dataStreamIds != null && dataStreamIds.isEmpty())
+            return new SpatialPruneResult(List.of(), Set.of());
+        if (minLat == null && maxLat == null && minLon == null && maxLon == null)
+            return new SpatialPruneResult(candidates, dataStreamIds);
+        if ((minLat != null && (!Double.isFinite(minLat) || minLat < -90.0 || minLat > 90.0))
+                || (maxLat != null && (!Double.isFinite(maxLat) || maxLat < -90.0 || maxLat > 90.0))
+                || (minLon != null && (!Double.isFinite(minLon) || minLon < -180.0 || minLon > 180.0))
+                || (maxLon != null && (!Double.isFinite(maxLon) || maxLon < -180.0 || maxLon > 180.0))) {
+            return new SpatialPruneResult(candidates, dataStreamIds);
+        }
+        if (minLat != null && maxLat != null && minLat > maxLat)
+            return new SpatialPruneResult(List.of(), Set.of());
+        if (!allowAntimeridianWrap && minLon != null && maxLon != null && minLon > maxLon)
+            return new SpatialPruneResult(List.of(), Set.of());
+
+        boolean filterStreams = dataStreamIds != null;
+        StringBuilder sql = new StringBuilder(
+                "SELECT DISTINCT s.generation_id, s.datastream_id FROM oscar_archive_schema s " +
+                "WHERE s.generation_id = ANY (?::uuid[]) ");
+        if (filterStreams)
+            sql.append("AND s.datastream_id = ANY (?::bigint[]) ");
+        sql.append("AND ((s.min_lat IS NOT NULL AND s.max_lat IS NOT NULL ")
+                .append("AND s.min_lon IS NOT NULL AND s.max_lon IS NOT NULL");
+        if (minLat != null)
+            sql.append(" AND s.max_lat >= ?");
+        if (maxLat != null)
+            sql.append(" AND s.min_lat <= ?");
+        if (minLon != null && maxLon != null) {
+            boolean crossesAntimeridian = allowAntimeridianWrap && minLon > maxLon;
+            sql.append(crossesAntimeridian
+                    ? " AND (s.max_lon >= ? OR s.min_lon <= ?)"
+                    : " AND (s.max_lon >= ? AND s.min_lon <= ?)");
+        } else if (minLon != null) {
+            sql.append(" AND s.max_lon >= ?");
+        } else if (maxLon != null) {
+            sql.append(" AND s.min_lon <= ?");
+        }
+        sql.append(") OR (COALESCE(s.summary_version, 0) < 2 ")
+                .append("AND (s.min_lat IS NULL OR s.max_lat IS NULL OR s.min_lon IS NULL OR s.max_lon IS NULL)))");
+
+        UUID[] candidateIds = candidates.stream().map(ArchiveGeneration::id).distinct().toArray(UUID[]::new);
+        Set<UUID> keptGenerations = new HashSet<>(candidateIds.length * 2);
+        Set<Long> matchedStreams = new HashSet<>();
+        try (Connection connection = connections.open()) {
+            boolean oldReadOnly = connection.isReadOnly();
+            connection.setReadOnly(true);
+            java.sql.Array genArray = connection.createArrayOf("uuid", candidateIds);
+            java.sql.Array streamArray = filterStreams
+                    ? connection.createArrayOf("bigint", dataStreamIds.toArray(Long[]::new))
+                    : null;
+            try (PreparedStatement stmt = connection.prepareStatement(sql.toString())) {
+                int p = 1;
+                stmt.setArray(p++, genArray);
+                if (streamArray != null)
+                    stmt.setArray(p++, streamArray);
+                if (minLat != null)
+                    stmt.setDouble(p++, minLat);
+                if (maxLat != null)
+                    stmt.setDouble(p++, maxLat);
+                if (minLon != null && maxLon != null) {
+                    stmt.setDouble(p++, minLon);
+                    stmt.setDouble(p, maxLon);
+                } else if (minLon != null) {
+                    stmt.setDouble(p, minLon);
+                } else if (maxLon != null) {
+                    stmt.setDouble(p, maxLon);
+                }
+                try (ResultSet rs = stmt.executeQuery()) {
+                    while (rs.next()) {
+                        keptGenerations.add(rs.getObject(1, UUID.class));
+                        matchedStreams.add(rs.getLong(2));
+                    }
+                }
+            } finally {
+                freeQuietly(genArray);
+                freeQuietly(streamArray);
+                connection.setReadOnly(oldReadOnly);
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot prune disjoint spatial archive generations and streams", e);
+        }
+        if (keptGenerations.isEmpty() || matchedStreams.isEmpty())
+            return new SpatialPruneResult(List.of(), Set.of());
+        List<ArchiveGeneration> filtered;
+        if (keptGenerations.size() == candidateIds.length) {
+            filtered = candidates;
+        } else {
+            filtered = new ArrayList<>(keptGenerations.size());
+            for (ArchiveGeneration gen : candidates) {
+                if (keptGenerations.contains(gen.id()))
+                    filtered.add(gen);
+            }
+        }
+        return new SpatialPruneResult(filtered, Collections.unmodifiableSet(matchedStreams));
     }
 
     /**

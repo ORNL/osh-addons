@@ -4,8 +4,10 @@ import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.google.gson.JsonParser;
 import net.opengis.swe.v20.DataBlock;
+import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.Envelope;
 import org.locationtech.jts.geom.Geometry;
+import org.locationtech.jts.geom.GeometryFactory;
 import org.postgresql.util.PGobject;
 import org.sensorhub.api.common.BigId;
 import org.sensorhub.api.data.IDataStreamInfo;
@@ -30,6 +32,7 @@ import org.sensorhub.impl.datastore.postgis.archive.ArchiveLifecycleManager;
 import org.sensorhub.impl.datastore.postgis.archive.ArchivedObservation;
 import org.sensorhub.impl.datastore.postgis.archive.ImmutableObservationStageManager;
 import org.sensorhub.impl.datastore.postgis.archive.ParquetArchiveReader;
+import org.sensorhub.impl.datastore.postgis.archive.SpatialEnvelopeExtractor;
 import org.sensorhub.impl.datastore.postgis.archive.TieredArchiveConfig;
 import org.sensorhub.impl.datastore.postgis.archive.UtcJdbcTime;
 import org.sensorhub.impl.datastore.postgis.builder.filter.JsonCqlEvaluator;
@@ -110,6 +113,10 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
     private static final Duration IMMUTABLE_RANGE_THROTTLE_WINDOW = Duration.ofSeconds(55);
     private static final Duration MUTABLE_INDEX_REINDEX_INTERVAL = Duration.ofDays(7);
     private static final int INITIAL_CANDIDATE_CLUSTER_BATCH = 64;
+    private static final int COLD_CHUNK_SMALL_LIMIT = 32;
+    private static final int COLD_CHUNK_STANDARD_LIMIT = 64;
+    private static final int COLD_CHUNK_PRUNED_MAX_LIMIT = 1_024;
+    private static final GeometryFactory WGS84_GEOMETRY_FACTORY = new GeometryFactory();
     private static final int REMOVE_BATCH_SIZE = 512;
     private static final int POINT_READ_COALESCER_BATCH = 64;
     private static final int OVERLAY_WRITE_COALESCER_BATCH = 64;
@@ -134,6 +141,10 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
             .build();
     private final java.util.concurrent.atomic.AtomicLong decodedArchivedResultCount =
             new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong coldCandidateChunksFetched =
+            new java.util.concurrent.atomic.AtomicLong();
+    private volatile int coldChunkInitialLimitOverride = -1;
+    private volatile int coldChunkSubsequentLimitOverride = -1;
     private volatile boolean schemaUpgradeSqlBackfillComplete;
     private volatile boolean generationSummaryBackfillComplete;
     private volatile boolean extendedSummaryBackfillComplete;
@@ -1265,6 +1276,19 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
         return decodedArchivedResultCount.get();
     }
 
+    public long getColdCandidateChunksFetchedForTesting() {
+        return coldCandidateChunksFetched.get();
+    }
+
+    public void resetColdCandidateChunksFetchedForTesting() {
+        coldCandidateChunksFetched.set(0L);
+    }
+
+    public void setColdChunkLimitsForTesting(int initialLimit, int subsequentLimit) {
+        this.coldChunkInitialLimitOverride = initialLimit;
+        this.coldChunkSubsequentLimitOverride = subsequentLimit;
+    }
+
     @Override
     public Stream<Entry<BigId, IObsData>> selectEntries(
             ObsFilter filter, Set<ObsField> fields, long offset) {
@@ -1436,17 +1460,25 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
             allCandidates = archiveCatalog.pruneOcrCandidates(
                     allCandidates, dataStreams, resolvedFilter.getCQLFilter());
         }
+        Set<Long> effectiveDataStreams = dataStreams;
+        if (!allCandidates.isEmpty()) {
+            ArchiveCatalog.SpatialPruneResult spatial =
+                    pruneSpatialCandidatesAndStreams(allCandidates, effectiveDataStreams, resolvedFilter);
+            allCandidates = spatial.generations();
+            effectiveDataStreams = spatial.matchedDataStreams();
+        }
         if (allCandidates.isEmpty())
             return new ColdOffsetStream(Stream.empty(), 0L);
 
         boolean descending = resolvedFilter.getPhenomenonTime() != null &&
                 resolvedFilter.getPhenomenonTime().descendingOrder();
         long readerLimit = saturateAdd(callerLimit, mutationCount);
+        final Set<Long> planDataStreams = effectiveDataStreams;
         ArchiveCatalog.CandidateSelectionPlan plan = archiveCatalog.selectSummaryMatchedCandidates(
                 allCandidates,
                 resolvedFilter.getPhenomenonTime(),
                 resolvedFilter.getResultTime(),
-                dataStreams,
+                planDataStreams,
                 descending,
                 callerLimit,
                 readerLimit,
@@ -1456,7 +1488,7 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                 null,
                 hasMutations
                         ? (chunk, mutatedByGen) -> countMutatedSummaryBaseMatchesByGeneration(
-                                chunk, mutatedByGen, resolvedFilter, dataStreams, null)
+                                chunk, mutatedByGen, resolvedFilter, planDataStreams, null)
                         : null,
                 offsetForSkip,
                 nonColdPrecedingFn);
@@ -1475,14 +1507,14 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
             return new ColdOffsetStream(
                     lazyStream(() -> streamColdBasesFromPreprunedCandidates(
                             plan.primaryCandidates(), coldStreamFilter, remainingReaderLimit,
-                            dataStreams, null, hasMutations, mutationBatchSize)),
+                            planDataStreams, null, hasMutations, mutationBatchSize)),
                     skipped);
         }
         java.util.concurrent.atomic.AtomicLong emitted = new java.util.concurrent.atomic.AtomicLong();
         Supplier<Stream<Entry<BigId, IObsData>>> primarySupplier = () ->
                 streamColdBasesFromPreprunedCandidates(
                         plan.primaryCandidates(), coldStreamFilter, remainingReaderLimit,
-                        dataStreams, null, hasMutations, mutationBatchSize)
+                        planDataStreams, null, hasMutations, mutationBatchSize)
                         .peek(ignored -> emitted.incrementAndGet());
         Supplier<Stream<Entry<BigId, IObsData>>> overflowSupplier = () -> {
             long remainingLimit = remainingReaderLimit == Long.MAX_VALUE
@@ -1492,7 +1524,7 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                 return Stream.empty();
             return streamColdBasesFromPreprunedCandidates(
                     plan.overflowCandidates(), coldStreamFilter, remainingLimit,
-                    dataStreams, null, hasMutations, mutationBatchSize);
+                    planDataStreams, null, hasMutations, mutationBatchSize);
         };
         return new ColdOffsetStream(
                 Stream.of(primarySupplier, overflowSupplier).flatMap(Supplier::get),
@@ -1951,14 +1983,27 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                 ? filter.getInternalIDs().last().getIdAsLong() : null;
 
         if (oneId == null && minId == null && !hasLatestSelection(filter)) {
+            if (filter.getCQLFilter() != null) {
+                JsonCqlEvaluator.CqlSpatialBounds cqlBounds =
+                        JsonCqlEvaluator.extractSpatialBounds(filter.getCQLFilter()).orElse(null);
+                if (cqlBounds != null && cqlBounds.isUnsatisfiable()) {
+                    return Stream.empty();
+                }
+            }
             boolean descending = filter.getPhenomenonTime() != null &&
                     filter.getPhenomenonTime().descendingOrder();
             JsonCqlEvaluator.SummaryCounterSpec summarySpec =
                     fois == null && filter.getCQLFilter() != null
                             ? JsonCqlEvaluator.summaryCounterSpec(filter.getCQLFilter()).orElse(null)
                             : null;
+            if (summarySpec != null && filter.getPhenomenonLocation() != null
+                    && !"0::bigint".equals(summarySpec.upperBoundExpr())) {
+                summarySpec = new JsonCqlEvaluator.SummaryCounterSpec(
+                        summarySpec.upperBoundExpr(), "0::bigint", "false");
+            }
             JsonCqlEvaluator.TimeContainedSummarySpec timeContainedSpec =
                     fois == null && filter.getCQLFilter() != null &&
+                            filter.getPhenomenonLocation() == null &&
                             (summarySpec == null || "false".equals(summarySpec.exactReadyExpr()))
                             ? JsonCqlEvaluator.timeContainedSummarySpec(filter.getCQLFilter()).orElse(null)
                             : null;
@@ -1973,31 +2018,40 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                         minResultTime);
                 if (allCandidates.isEmpty())
                     return Stream.empty();
+                ArchiveCatalog.SpatialPruneResult spatial =
+                        pruneSpatialCandidatesAndStreams(allCandidates, dataStreams, filter);
+                allCandidates = spatial.generations();
+                final Set<Long> effectiveDataStreams = spatial.matchedDataStreams();
+                if (allCandidates.isEmpty())
+                    return Stream.empty();
                 ArchiveCatalog.CandidateSelectionPlan plan =
                         archiveCatalog.selectSummaryMatchedCandidates(
                                 allCandidates, filter.getPhenomenonTime(), filter.getResultTime(),
-                                dataStreams, descending, callerLimit, readerLimit, hasMutations,
+                                effectiveDataStreams, descending, callerLimit, readerLimit, hasMutations,
                                 summarySpec, timeContainedSpec, exactEventId,
                                 (summarySpec != null || timeContainedSpec != null) && hasMutations
                                         ? (chunk, mutatedByGen) -> countMutatedSummaryBaseMatchesByGeneration(
-                                                chunk, mutatedByGen, filter, dataStreams, fois)
+                                                chunk, mutatedByGen, filter, effectiveDataStreams, fois)
                                         : null,
                                 0L, null);
                 if (plan.primaryCandidates().isEmpty())
                     return Stream.empty();
+                long hintLimit = Math.min(callerLimit, readerLimit);
                 ObsFilter coldStreamFilter = callerLimit == readerLimit
                         ? filter
                         : ObsFilter.Builder.from(filter).withLimit(callerLimit).build();
                 if (plan.overflowCandidates().isEmpty()) {
                     return streamColdBasesFromPreprunedCandidates(
-                            plan.primaryCandidates(), coldStreamFilter, readerLimit,
-                            dataStreams, fois, hasMutations, mutationBatchSize);
+                            plan.primaryCandidates(), coldStreamFilter, readerLimit, hintLimit,
+                            effectiveDataStreams, fois, hasMutations, mutationBatchSize,
+                            null, null, false, null);
                 }
                 java.util.concurrent.atomic.AtomicLong emitted = new java.util.concurrent.atomic.AtomicLong();
                 Supplier<Stream<Entry<BigId, IObsData>>> primarySupplier = () ->
                         streamColdBasesFromPreprunedCandidates(
-                                plan.primaryCandidates(), coldStreamFilter, readerLimit,
-                                dataStreams, fois, hasMutations, mutationBatchSize)
+                                plan.primaryCandidates(), coldStreamFilter, readerLimit, hintLimit,
+                                effectiveDataStreams, fois, hasMutations, mutationBatchSize,
+                                null, null, false, null)
                                 .peek(ignored -> emitted.incrementAndGet());
                 Supplier<Stream<Entry<BigId, IObsData>>> overflowSupplier = () -> {
                     long remainingLimit = readerLimit == Long.MAX_VALUE
@@ -2006,132 +2060,22 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                     if (readerLimit != Long.MAX_VALUE && remainingLimit <= 0)
                         return Stream.empty();
                     return streamColdBasesFromPreprunedCandidates(
-                            plan.overflowCandidates(), coldStreamFilter, remainingLimit,
-                            dataStreams, fois, hasMutations, mutationBatchSize);
+                            plan.overflowCandidates(), coldStreamFilter, remainingLimit, hintLimit,
+                            effectiveDataStreams, fois, hasMutations, mutationBatchSize,
+                            null, null, false, null);
                 };
                 return Stream.of(primarySupplier, overflowSupplier).flatMap(Supplier::get);
             }
 
-            int initialClusterLimit = readerLimit <= 64
-                    ? 16
-                    : INITIAL_CANDIDATE_CLUSTER_BATCH;
-            ArchiveCatalog.InitialCandidateBatch initialBatch =
-                    archiveCatalog.candidatesInitialClusters(
-                            bounds.start(), bounds.end(), dataStreams, minResultTime, maxResultTime,
-                            descending, initialClusterLimit, allowedProfiles);
-            boolean plainUnfilteredBounded = fois == null &&
-                    readerLimit != Long.MAX_VALUE &&
-                    (filter.getCQLFilter() == null || filter.getCQLFilter() == org.geotools.api.filter.Filter.INCLUDE);
-            if (plainUnfilteredBounded && initialBatch.generations().size() > 1) {
-                List<ArchiveGeneration> initialEffective = pruneAndBackfillLegacyResultTimeCandidates(
-                        initialBatch.generations(), minResultTime);
-                JsonCqlEvaluator.SummaryCounterSpec rowCountSpec =
-                        JsonCqlEvaluator.summaryCounterSpec(null).orElseThrow();
-                ArchiveCatalog.CandidateSelectionPlan initialPlan = initialEffective.isEmpty()
-                        ? new ArchiveCatalog.CandidateSelectionPlan(List.of(), List.of())
-                        : archiveCatalog.selectSummaryMatchedCandidates(
-                                initialEffective, filter.getPhenomenonTime(), filter.getResultTime(),
-                                dataStreams, descending, callerLimit, readerLimit, hasMutations,
-                                rowCountSpec, null, null,
-                                hasMutations
-                                        ? (chunk, mutatedByGen) -> countMutatedSummaryBaseMatchesByGeneration(
-                                                chunk, mutatedByGen, filter, dataStreams, fois)
-                                        : null,
-                                0L, null);
-                ObsFilter coldStreamFilter = callerLimit == readerLimit
-                        ? filter
-                        : ObsFilter.Builder.from(filter).withLimit(callerLimit).build();
-                if (initialBatch.complete()) {
-                    if (initialPlan.primaryCandidates().isEmpty())
-                        return Stream.empty();
-                    if (initialPlan.overflowCandidates().isEmpty()) {
-                        return streamColdBasesFromPreprunedCandidates(
-                                initialPlan.primaryCandidates(), coldStreamFilter, readerLimit,
-                                dataStreams, fois, hasMutations, mutationBatchSize);
-                    }
-                    java.util.concurrent.atomic.AtomicLong emitted = new java.util.concurrent.atomic.AtomicLong();
-                    Supplier<Stream<Entry<BigId, IObsData>>> primarySupplier = () ->
-                            streamColdBasesFromPreprunedCandidates(
-                                    initialPlan.primaryCandidates(), coldStreamFilter, readerLimit,
-                                    dataStreams, fois, hasMutations, mutationBatchSize)
-                                    .peek(ignored -> emitted.incrementAndGet());
-                    Supplier<Stream<Entry<BigId, IObsData>>> overflowSupplier = () -> {
-                        long remainingLimit = readerLimit - emitted.get();
-                        if (remainingLimit <= 0)
-                            return Stream.empty();
-                        return streamColdBasesFromPreprunedCandidates(
-                                initialPlan.overflowCandidates(), coldStreamFilter, remainingLimit,
-                                dataStreams, fois, hasMutations, mutationBatchSize);
-                    };
-                    return Stream.of(primarySupplier, overflowSupplier).flatMap(Supplier::get);
-                }
-                Set<UUID> initialIds = initialBatch.generations().stream()
-                        .map(ArchiveGeneration::id)
-                        .collect(Collectors.toSet());
-                java.util.concurrent.atomic.AtomicLong emitted = new java.util.concurrent.atomic.AtomicLong();
-                Supplier<Stream<Entry<BigId, IObsData>>> primarySupplier = () ->
-                        initialPlan.primaryCandidates().isEmpty()
-                                ? Stream.empty()
-                                : streamColdBasesFromPreprunedCandidates(
-                                        initialPlan.primaryCandidates(), coldStreamFilter, readerLimit,
-                                        dataStreams, fois, hasMutations, mutationBatchSize)
-                                        .peek(ignored -> emitted.incrementAndGet());
-                Supplier<Stream<Entry<BigId, IObsData>>> overflowSupplier = () -> {
-                    long remainingLimit = readerLimit - emitted.get();
-                    if (remainingLimit <= 0 || initialPlan.overflowCandidates().isEmpty())
-                        return Stream.empty();
-                    return streamColdBasesFromPreprunedCandidates(
-                            initialPlan.overflowCandidates(), coldStreamFilter, remainingLimit,
-                            dataStreams, fois, hasMutations, mutationBatchSize)
-                            .peek(ignored -> emitted.incrementAndGet());
-                };
-                Supplier<Stream<Entry<BigId, IObsData>>> remainderSupplier = () -> {
-                    long remainingLimit = readerLimit - emitted.get();
-                    if (remainingLimit <= 0)
-                        return Stream.empty();
-                    List<ArchiveGeneration> remaining = archiveCatalog.candidates(
-                                    bounds.start(), bounds.end(), null, null, null, dataStreams,
-                                    minResultTime, maxResultTime, allowedProfiles)
-                            .stream()
-                            .filter(generation -> !initialIds.contains(generation.id()))
-                            .toList();
-                    return streamColdBasesFromCandidates(
-                            remaining, filter, remainingLimit,
-                            dataStreams, fois, hasMutations, mutationBatchSize);
-                };
-                return Stream.of(primarySupplier, overflowSupplier, remainderSupplier).flatMap(Supplier::get);
-            }
-            if (initialBatch.complete()) {
-                return streamColdBasesFromCandidates(
-                        initialBatch.generations(), filter, readerLimit,
-                        dataStreams, fois, hasMutations, mutationBatchSize);
-            }
-            Set<UUID> initialIds = initialBatch.generations().stream()
-                    .map(ArchiveGeneration::id)
-                    .collect(Collectors.toSet());
-            java.util.concurrent.atomic.AtomicLong emitted = new java.util.concurrent.atomic.AtomicLong();
-            Supplier<Stream<Entry<BigId, IObsData>>> initialSupplier = () ->
-                    streamColdBasesFromCandidates(
-                            initialBatch.generations(), filter, readerLimit,
-                            dataStreams, fois, hasMutations, mutationBatchSize)
-                            .peek(ignored -> emitted.incrementAndGet());
-            Supplier<Stream<Entry<BigId, IObsData>>> remainderSupplier = () -> {
-                long remainingLimit = readerLimit == Long.MAX_VALUE
-                        ? Long.MAX_VALUE
-                        : readerLimit - emitted.get();
-                if (readerLimit != Long.MAX_VALUE && remainingLimit <= 0)
-                    return Stream.empty();
-                List<ArchiveGeneration> remaining = archiveCatalog.candidates(
-                                bounds.start(), bounds.end(), null, null, null, dataStreams,
-                                minResultTime, maxResultTime, allowedProfiles)
-                        .stream()
-                        .filter(generation -> !initialIds.contains(generation.id()))
-                        .toList();
-                return streamColdBasesFromCandidates(
-                        remaining, filter, remainingLimit,
-                        dataStreams, fois, hasMutations, mutationBatchSize);
-            };
-            return Stream.of(initialSupplier, remainderSupplier).flatMap(Supplier::get);
+            ChunkedColdCandidateIterator chunkedIterator = new ChunkedColdCandidateIterator(
+                    bounds, filter, callerLimit, readerLimit, dataStreams, fois,
+                    hasMutations, mutationBatchSize, minResultTime, maxResultTime,
+                    allowedProfiles, descending);
+            return StreamSupport.stream(
+                            Spliterators.spliteratorUnknownSize(
+                                    chunkedIterator, Spliterator.ORDERED | Spliterator.NONNULL),
+                            false)
+                    .onClose(chunkedIterator::close);
         }
 
         List<ArchiveGeneration> candidates;
@@ -2153,11 +2097,435 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                     minResultTime, maxResultTime, allowedProfiles);
         }
         return streamColdBasesFromCandidates(
-                candidates, filter, readerLimit, dataStreams, fois, hasMutations, mutationBatchSize);
+                candidates, filter, callerLimit, readerLimit, dataStreams, fois, hasMutations, mutationBatchSize);
+    }
+
+    private record PendingColdSubBatch(
+            List<ArchiveGeneration> generations,
+            Set<Long> dataStreams,
+            Instant sliceStartInclusive,
+            Instant sliceEndExclusive,
+            boolean includeNullPhenomenon) {}
+
+    /**
+     * Progressively streams keyset-paginated candidate chunks ({@code 32}–{@code 64}
+     * generations per chunk) instead of materializing all multi-year catalog rows
+     * after a tiny prefix, applying spatial/OCR pruning per chunk and escalating
+     * DuckDB admission from {@code cold-query} to {@code cold-telemetry-wide-query}
+     * once a request scans more than {@code 96} {@code RAW_TELEMETRY} generations.
+     */
+    private final class ChunkedColdCandidateIterator implements Iterator<Entry<BigId, IObsData>>, AutoCloseable {
+        private final ArchiveBounds bounds;
+        private final ObsFilter filter;
+        private final ObsFilter coldStreamFilter;
+        private final long callerLimit;
+        private final long readerLimit;
+        private final long effectiveHintLimit;
+        private final Set<Long> dataStreams;
+        private final Set<Long> fois;
+        private final boolean hasMutations;
+        private final int mutationBatchSize;
+        private final Instant minResultTime;
+        private final Instant maxResultTime;
+        private final Set<String> allowedProfiles;
+        private final boolean descending;
+        private final boolean plainUnfilteredBounded;
+        private final boolean hasCatalogPruner;
+        private final int standardChunkSize;
+        private final ArrayDeque<PendingColdSubBatch> pendingSubBatches = new ArrayDeque<>();
+
+        private ArchiveCatalog.CandidateCursor cursor;
+        private boolean catalogExhausted;
+        private List<ArchiveGeneration> carryOver = new ArrayList<>();
+        private Instant activeSliceBound;
+        private boolean isFirstSlice = true;
+        private int nextCatalogChunkSize;
+        private long emitted;
+        private int cumulativeRawTelemetryScanned;
+        private Stream<Entry<BigId, IObsData>> currentChunkStream;
+        private Iterator<Entry<BigId, IObsData>> currentChunkIterator;
+        private Entry<BigId, IObsData> prefetched;
+        private boolean hasPrefetched;
+        private boolean closed;
+
+        ChunkedColdCandidateIterator(
+                ArchiveBounds bounds,
+                ObsFilter filter,
+                long callerLimit,
+                long readerLimit,
+                Set<Long> dataStreams,
+                Set<Long> fois,
+                boolean hasMutations,
+                int mutationBatchSize,
+                Instant minResultTime,
+                Instant maxResultTime,
+                Set<String> allowedProfiles,
+                boolean descending) {
+            this.bounds = bounds;
+            this.filter = filter;
+            this.callerLimit = callerLimit;
+            this.readerLimit = readerLimit;
+            this.effectiveHintLimit = Math.min(callerLimit, readerLimit);
+            this.coldStreamFilter = callerLimit == readerLimit
+                    ? filter
+                    : ObsFilter.Builder.from(filter).withLimit(callerLimit).build();
+            this.dataStreams = dataStreams;
+            this.fois = fois;
+            this.hasMutations = hasMutations;
+            this.mutationBatchSize = mutationBatchSize;
+            this.minResultTime = minResultTime;
+            this.maxResultTime = maxResultTime;
+            this.allowedProfiles = allowedProfiles;
+            this.descending = descending;
+            this.plainUnfilteredBounded = fois == null &&
+                    readerLimit != Long.MAX_VALUE &&
+                    filter.getPhenomenonLocation() == null &&
+                    (filter.getCQLFilter() == null || filter.getCQLFilter() == org.geotools.api.filter.Filter.INCLUDE);
+            boolean hasCqlSpatial = filter.getCQLFilter() != null &&
+                    JsonCqlEvaluator.extractSpatialBounds(filter.getCQLFilter())
+                            .map(b -> !b.includesNullIsland()).orElse(false);
+            boolean hasCqlOcr = filter.getCQLFilter() != null &&
+                    JsonCqlEvaluator.extractOcrGenerationMatcher(filter.getCQLFilter()).isPresent();
+            this.hasCatalogPruner = filter.getPhenomenonLocation() != null || hasCqlSpatial || hasCqlOcr;
+            int defaultInitial = effectiveHintLimit <= 64 ? COLD_CHUNK_SMALL_LIMIT : COLD_CHUNK_STANDARD_LIMIT;
+            this.nextCatalogChunkSize = coldChunkInitialLimitOverride > 0
+                    ? coldChunkInitialLimitOverride
+                    : defaultInitial;
+            this.standardChunkSize = coldChunkSubsequentLimitOverride > 0
+                    ? coldChunkSubsequentLimitOverride
+                    : COLD_CHUNK_STANDARD_LIMIT;
+        }
+
+        @Override
+        public boolean hasNext() {
+            if (hasPrefetched)
+                return true;
+            if (closed)
+                return false;
+            if (readerLimit != Long.MAX_VALUE && emitted >= readerLimit) {
+                close();
+                return false;
+            }
+            try {
+                while (true) {
+                    if (currentChunkIterator != null && currentChunkIterator.hasNext()) {
+                        prefetched = currentChunkIterator.next();
+                        hasPrefetched = true;
+                        return true;
+                    }
+                    closeCurrentChunkStream();
+                    if (readerLimit != Long.MAX_VALUE && emitted >= readerLimit) {
+                        close();
+                        return false;
+                    }
+                    if (!openNextSubBatch()) {
+                        close();
+                        return false;
+                    }
+                }
+            } catch (RuntimeException | Error err) {
+                close();
+                throw err;
+            }
+        }
+
+        @Override
+        public Entry<BigId, IObsData> next() {
+            if (!hasNext())
+                throw new NoSuchElementException();
+            Entry<BigId, IObsData> next = prefetched;
+            prefetched = null;
+            hasPrefetched = false;
+            emitted++;
+            return next;
+        }
+
+        private boolean openNextSubBatch() {
+            while (true) {
+                if (pendingSubBatches.isEmpty()) {
+                    if (!enqueueNextCatalogSlice())
+                        return false;
+                }
+                PendingColdSubBatch batch = pendingSubBatches.poll();
+                if (batch == null || batch.generations().isEmpty())
+                    continue;
+                int batchRawTelemetry = 0;
+                for (ArchiveGeneration gen : batch.generations()) {
+                    if (TieredArchiveConfig.PROFILE_RAW_TELEMETRY.equals(gen.profile())) {
+                        batchRawTelemetry++;
+                    }
+                }
+                int cumulativeAfter = cumulativeRawTelemetryScanned + batchRawTelemetry;
+                String opNameOverride = cumulativeAfter > ParquetArchiveReader.WIDE_RAW_TELEMETRY_GENERATION_THRESHOLD
+                        ? "cold-telemetry-wide-query"
+                        : null;
+                cumulativeRawTelemetryScanned = cumulativeAfter;
+
+                long remainingLimit = readerLimit == Long.MAX_VALUE
+                        ? Long.MAX_VALUE
+                        : Math.max(0L, readerLimit - emitted);
+                if (readerLimit != Long.MAX_VALUE && remainingLimit <= 0L)
+                    return false;
+                long batchHint = callerLimit == Long.MAX_VALUE
+                        ? remainingLimit
+                        : Math.min(remainingLimit, Math.max(1L, callerLimit - emitted));
+                currentChunkStream = streamColdBasesFromPreprunedCandidates(
+                        batch.generations(),
+                        plainUnfilteredBounded ? coldStreamFilter : filter,
+                        remainingLimit,
+                        batchHint,
+                        batch.dataStreams(),
+                        fois,
+                        hasMutations,
+                        mutationBatchSize,
+                        batch.sliceStartInclusive(),
+                        batch.sliceEndExclusive(),
+                        batch.includeNullPhenomenon(),
+                        opNameOverride);
+                currentChunkIterator = currentChunkStream.iterator();
+                return true;
+            }
+        }
+
+        private boolean enqueueNextCatalogSlice() {
+            while (pendingSubBatches.isEmpty()) {
+                if (catalogExhausted && carryOver.isEmpty())
+                    return false;
+
+                List<ArchiveGeneration> sliceGens;
+                Instant sliceStart;
+                Instant sliceEnd;
+
+                if (catalogExhausted) {
+                    sliceGens = carryOver;
+                    carryOver = List.of();
+                    sliceStart = descending ? null : activeSliceBound;
+                    sliceEnd = descending ? activeSliceBound : null;
+                } else {
+                    ArchiveCatalog.CandidateChunk chunk = archiveCatalog.candidatesNextChunk(
+                            bounds.start(), bounds.end(), dataStreams, minResultTime, maxResultTime,
+                            descending, allowedProfiles, cursor, nextCatalogChunkSize);
+                    coldCandidateChunksFetched.incrementAndGet();
+                    cursor = chunk.nextCursor();
+                    catalogExhausted = !chunk.hasMore();
+
+                    List<ArchiveGeneration> combined = carryOver.isEmpty()
+                            ? chunk.generations()
+                            : mergeUniqueGenerations(carryOver, chunk.generations());
+
+                    if (chunk.hasMore()) {
+                        Instant lookaheadBoundary = chunk.lookaheadBoundary();
+                        List<ArchiveGeneration> ready = new ArrayList<>(combined.size());
+                        List<ArchiveGeneration> nextCarry = new ArrayList<>();
+                        if (descending) {
+                            for (ArchiveGeneration gen : combined) {
+                                if (gen.end().isAfter(lookaheadBoundary)) {
+                                    ready.add(gen);
+                                }
+                                if (gen.start().isBefore(lookaheadBoundary)) {
+                                    nextCarry.add(gen);
+                                }
+                            }
+                            if (ready.isEmpty()) {
+                                carryOver = nextCarry;
+                                continue;
+                            }
+                            sliceGens = ready;
+                            sliceStart = lookaheadBoundary;
+                            sliceEnd = activeSliceBound;
+                            activeSliceBound = lookaheadBoundary;
+                            carryOver = nextCarry;
+                        } else {
+                            for (ArchiveGeneration gen : combined) {
+                                if (gen.start().isBefore(lookaheadBoundary)) {
+                                    ready.add(gen);
+                                }
+                                if (gen.end().isAfter(lookaheadBoundary)) {
+                                    nextCarry.add(gen);
+                                }
+                            }
+                            if (ready.isEmpty()) {
+                                carryOver = nextCarry;
+                                continue;
+                            }
+                            sliceGens = ready;
+                            sliceStart = activeSliceBound;
+                            sliceEnd = lookaheadBoundary;
+                            activeSliceBound = lookaheadBoundary;
+                            carryOver = nextCarry;
+                        }
+                    } else {
+                        sliceGens = combined;
+                        carryOver = List.of();
+                        sliceStart = descending ? null : activeSliceBound;
+                        sliceEnd = descending ? activeSliceBound : null;
+                    }
+                }
+
+                boolean needsSliceBounds = false;
+                if (sliceStart != null || sliceEnd != null) {
+                    for (ArchiveGeneration gen : sliceGens) {
+                        if ((sliceStart != null && gen.start().isBefore(sliceStart))
+                                || (sliceEnd != null && gen.end().isAfter(sliceEnd))) {
+                            needsSliceBounds = true;
+                            break;
+                        }
+                    }
+                }
+                Instant effectiveSliceStart = needsSliceBounds ? sliceStart : null;
+                Instant effectiveSliceEnd = needsSliceBounds ? sliceEnd : null;
+                boolean sliceIncludeNull = needsSliceBounds && isFirstSlice && filter.getPhenomenonTime() == null;
+                isFirstSlice = false;
+
+                if (sliceGens.isEmpty())
+                    continue;
+
+                List<ArchiveGeneration> effectiveCandidates =
+                        pruneAndBackfillLegacyResultTimeCandidates(sliceGens, minResultTime);
+                Set<Long> effectiveDataStreams = dataStreams;
+                if (!effectiveCandidates.isEmpty() && filter.getCQLFilter() != null) {
+                    effectiveCandidates = archiveCatalog.pruneOcrCandidates(
+                            effectiveCandidates, effectiveDataStreams, filter.getCQLFilter());
+                }
+                if (!effectiveCandidates.isEmpty()) {
+                    ArchiveCatalog.SpatialPruneResult spatial =
+                            pruneSpatialCandidatesAndStreams(effectiveCandidates, effectiveDataStreams, filter);
+                    effectiveCandidates = spatial.generations();
+                    effectiveDataStreams = spatial.matchedDataStreams();
+                }
+
+                if (effectiveCandidates.isEmpty()) {
+                    if (hasCatalogPruner && coldChunkSubsequentLimitOverride <= 0) {
+                        nextCatalogChunkSize = Math.min(
+                                COLD_CHUNK_PRUNED_MAX_LIMIT,
+                                Math.max(standardChunkSize, nextCatalogChunkSize * 2));
+                    } else {
+                        nextCatalogChunkSize = standardChunkSize;
+                    }
+                    continue;
+                }
+
+                nextCatalogChunkSize = standardChunkSize;
+
+                if (plainUnfilteredBounded && effectiveCandidates.size() > 1 && !needsSliceBounds) {
+                    long remainingReader = Math.max(1L, readerLimit - emitted);
+                    long remainingCaller = callerLimit == Long.MAX_VALUE
+                            ? remainingReader
+                            : Math.max(1L, callerLimit - emitted);
+                    JsonCqlEvaluator.SummaryCounterSpec rowCountSpec =
+                            JsonCqlEvaluator.summaryCounterSpec(null).orElseThrow();
+                    final Set<Long> streamsForPlan = effectiveDataStreams;
+                    ArchiveCatalog.CandidateSelectionPlan plan = archiveCatalog.selectSummaryMatchedCandidates(
+                            effectiveCandidates, filter.getPhenomenonTime(), filter.getResultTime(),
+                            streamsForPlan, descending, remainingCaller, remainingReader, hasMutations,
+                            rowCountSpec, null, null,
+                            hasMutations
+                                    ? (chunk, mutatedByGen) -> countMutatedSummaryBaseMatchesByGeneration(
+                                            chunk, mutatedByGen, filter, streamsForPlan, fois)
+                                    : null,
+                            0L, null);
+                    if (!plan.primaryCandidates().isEmpty()) {
+                        pendingSubBatches.add(new PendingColdSubBatch(
+                                plan.primaryCandidates(), effectiveDataStreams, null, null, false));
+                    }
+                    if (!plan.overflowCandidates().isEmpty()) {
+                        for (List<ArchiveGeneration> sub : splitIntoDisjointBatches(
+                                plan.overflowCandidates(), descending, standardChunkSize)) {
+                            pendingSubBatches.add(new PendingColdSubBatch(
+                                    sub, effectiveDataStreams, null, null, false));
+                        }
+                    }
+                } else if (!needsSliceBounds && effectiveCandidates.size() > standardChunkSize) {
+                    for (List<ArchiveGeneration> sub : splitIntoDisjointBatches(
+                            effectiveCandidates, descending, standardChunkSize)) {
+                        pendingSubBatches.add(new PendingColdSubBatch(
+                                sub, effectiveDataStreams, null, null, false));
+                    }
+                } else {
+                    pendingSubBatches.add(new PendingColdSubBatch(
+                            effectiveCandidates, effectiveDataStreams,
+                            effectiveSliceStart, effectiveSliceEnd, sliceIncludeNull));
+                }
+            }
+            return !pendingSubBatches.isEmpty();
+        }
+
+        private void closeCurrentChunkStream() {
+            currentChunkIterator = null;
+            if (currentChunkStream != null) {
+                Stream<Entry<BigId, IObsData>> toClose = currentChunkStream;
+                currentChunkStream = null;
+                toClose.close();
+            }
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+            hasPrefetched = false;
+            prefetched = null;
+            pendingSubBatches.clear();
+            closeCurrentChunkStream();
+        }
+    }
+
+    private static List<ArchiveGeneration> mergeUniqueGenerations(
+            List<ArchiveGeneration> existing, List<ArchiveGeneration> added) {
+        if (added.isEmpty())
+            return existing;
+        Map<UUID, ArchiveGeneration> byId = new LinkedHashMap<>((existing.size() + added.size()) * 2);
+        for (ArchiveGeneration gen : existing)
+            byId.put(gen.id(), gen);
+        for (ArchiveGeneration gen : added)
+            byId.putIfAbsent(gen.id(), gen);
+        return new ArrayList<>(byId.values());
+    }
+
+    private static List<List<ArchiveGeneration>> splitIntoDisjointBatches(
+            List<ArchiveGeneration> generations, boolean descending, int targetBatchSize) {
+        if (generations.size() <= targetBatchSize)
+            return List.of(generations);
+        List<ArchiveGeneration> ordered = generations.stream()
+                .sorted(Comparator.comparing(ArchiveGeneration::start)
+                        .thenComparing(ArchiveGeneration::end)
+                        .thenComparing(ArchiveGeneration::id))
+                .toList();
+        List<List<ArchiveGeneration>> clusters = new ArrayList<>();
+        Instant clusterEnd = null;
+        for (ArchiveGeneration generation : ordered) {
+            if (clusters.isEmpty() || !generation.start().isBefore(clusterEnd)) {
+                clusters.add(new ArrayList<>());
+                clusterEnd = generation.end();
+            } else if (generation.end().isAfter(clusterEnd)) {
+                clusterEnd = generation.end();
+            }
+            clusters.get(clusters.size() - 1).add(generation);
+        }
+        if (descending)
+            java.util.Collections.reverse(clusters);
+        List<List<ArchiveGeneration>> batches = new ArrayList<>();
+        List<ArchiveGeneration> current = new ArrayList<>();
+        for (List<ArchiveGeneration> cluster : clusters) {
+            if (!current.isEmpty() && current.size() + cluster.size() > targetBatchSize) {
+                batches.add(current);
+                current = new ArrayList<>();
+            }
+            current.addAll(cluster);
+        }
+        if (!current.isEmpty())
+            batches.add(current);
+        return batches;
     }
 
     private Stream<Entry<BigId, IObsData>> streamColdBasesFromCandidates(
             List<ArchiveGeneration> candidates, ObsFilter filter, long readerLimit,
+            Set<Long> dataStreams, Set<Long> fois, boolean hasMutations, int mutationBatchSize) {
+        return streamColdBasesFromCandidates(
+                candidates, filter, readerLimit, readerLimit, dataStreams, fois, hasMutations, mutationBatchSize);
+    }
+
+    private Stream<Entry<BigId, IObsData>> streamColdBasesFromCandidates(
+            List<ArchiveGeneration> candidates, ObsFilter filter, long callerLimit, long readerLimit,
             Set<Long> dataStreams, Set<Long> fois, boolean hasMutations, int mutationBatchSize) {
         List<ArchiveGeneration> effectiveCandidates = pruneAndBackfillLegacyResultTimeCandidates(
                 candidates, minResultTimeBound(filter));
@@ -2175,46 +2543,90 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
             effectiveCandidates = archiveCatalog.pruneOcrCandidates(
                     effectiveCandidates, dataStreams, filter.getCQLFilter());
         }
-        if (!effectiveCandidates.isEmpty() && filter.getPhenomenonLocation() != null) {
-            effectiveCandidates = pruneSpatialCandidates(
-                    effectiveCandidates, dataStreams, filter.getPhenomenonLocation());
+        Set<Long> effectiveDataStreams = dataStreams;
+        if (!effectiveCandidates.isEmpty()) {
+            ArchiveCatalog.SpatialPruneResult spatial =
+                    pruneSpatialCandidatesAndStreams(effectiveCandidates, effectiveDataStreams, filter);
+            effectiveCandidates = spatial.generations();
+            effectiveDataStreams = spatial.matchedDataStreams();
         }
         return streamColdBasesFromPreprunedCandidates(
-                effectiveCandidates, filter, readerLimit, dataStreams, fois, hasMutations, mutationBatchSize);
+                effectiveCandidates, filter, readerLimit, Math.min(callerLimit, readerLimit),
+                effectiveDataStreams, fois, hasMutations, mutationBatchSize,
+                null, null, false, null);
     }
 
-    private List<ArchiveGeneration> pruneSpatialCandidates(
+    private ArchiveCatalog.SpatialPruneResult pruneSpatialCandidatesAndStreams(
             List<ArchiveGeneration> candidates,
             Set<Long> dataStreams,
-            SpatialFilter spatial) {
-        if (candidates.isEmpty() || spatial == null)
-            return candidates;
-        SpatialFilter.SpatialOp op = spatial.getOperator();
-        if (op == SpatialFilter.SpatialOp.DISJOINT || op == SpatialFilter.SpatialOp.WITHIN_DISTANCE)
-            return candidates;
-        Geometry roi = spatial.getRoi();
-        if (roi == null || roi.isEmpty())
-            return candidates;
-        Envelope env = roi.getEnvelopeInternal();
-        if (env == null || env.isNull())
-            return candidates;
-        double minLon = env.getMinX();
-        double maxLon = env.getMaxX();
-        double minLat = env.getMinY();
-        double maxLat = env.getMaxY();
-        if (!Double.isFinite(minLat) || !Double.isFinite(maxLat)
-                || !Double.isFinite(minLon) || !Double.isFinite(maxLon)
-                || minLat < -90.0 || maxLat > 90.0 || minLat > maxLat
-                || minLon < -180.0 || maxLon > 180.0 || minLon > maxLon) {
-            return candidates;
+            ObsFilter filter) {
+        if (candidates == null || candidates.isEmpty() || filter == null)
+            return new ArchiveCatalog.SpatialPruneResult(candidates == null ? List.of() : candidates, dataStreams);
+        List<ArchiveGeneration> currentGens = candidates;
+        Set<Long> currentStreams = dataStreams;
+
+        SpatialFilter spatial = filter.getPhenomenonLocation();
+        if (spatial != null) {
+            SpatialFilter.SpatialOp op = spatial.getOperator();
+            Geometry roi = spatial.getRoi();
+            Envelope env = (roi != null && !roi.isEmpty()) ? roi.getEnvelopeInternal() : null;
+            if (op != SpatialFilter.SpatialOp.DISJOINT && op != SpatialFilter.SpatialOp.WITHIN_DISTANCE
+                    && env != null && !env.isNull()) {
+                double minLon = env.getMinX();
+                double maxLon = env.getMaxX();
+                double minLat = env.getMinY();
+                double maxLat = env.getMaxY();
+                if (Double.isFinite(minLat) && Double.isFinite(maxLat)
+                        && Double.isFinite(minLon) && Double.isFinite(maxLon)
+                        && minLat >= -90.0 && maxLat <= 90.0 && minLat <= maxLat
+                        && minLon >= -180.0 && maxLon <= 180.0 && minLon <= maxLon) {
+                    ArchiveCatalog.SpatialPruneResult pruned =
+                            archiveCatalog.pruneDisjointSpatialGenerationsAndStreams(
+                                    currentGens, currentStreams, minLat, maxLat, minLon, maxLon, true);
+                    currentGens = pruned.generations();
+                    currentStreams = pruned.matchedDataStreams();
+                    if (currentGens.isEmpty())
+                        return new ArchiveCatalog.SpatialPruneResult(List.of(), Set.of());
+                }
+            }
         }
-        return archiveCatalog.pruneDisjointSpatialGenerations(
-                candidates, dataStreams, minLat, maxLat, minLon, maxLon);
+
+        if (filter.getCQLFilter() != null) {
+            JsonCqlEvaluator.CqlSpatialBounds cqlBounds =
+                    JsonCqlEvaluator.extractSpatialBounds(filter.getCQLFilter()).orElse(null);
+            if (cqlBounds != null) {
+                if (cqlBounds.isUnsatisfiable())
+                    return new ArchiveCatalog.SpatialPruneResult(List.of(), Set.of());
+                if (!cqlBounds.includesNullIsland()) {
+                    ArchiveCatalog.SpatialPruneResult pruned =
+                            archiveCatalog.pruneDisjointSpatialGenerationsAndStreams(
+                                    currentGens, currentStreams,
+                                    cqlBounds.minLat(), cqlBounds.maxLat(),
+                                    cqlBounds.minLon(), cqlBounds.maxLon(), false);
+                    currentGens = pruned.generations();
+                    currentStreams = pruned.matchedDataStreams();
+                    if (currentGens.isEmpty())
+                        return new ArchiveCatalog.SpatialPruneResult(List.of(), Set.of());
+                }
+            }
+        }
+
+        return new ArchiveCatalog.SpatialPruneResult(currentGens, currentStreams);
     }
 
     private Stream<Entry<BigId, IObsData>> streamColdBasesFromPreprunedCandidates(
             List<ArchiveGeneration> effectiveCandidates, ObsFilter filter, long readerLimit,
             Set<Long> dataStreams, Set<Long> fois, boolean hasMutations, int mutationBatchSize) {
+        return streamColdBasesFromPreprunedCandidates(
+                effectiveCandidates, filter, readerLimit, Math.min(readerLimit, filter.getLimit()),
+                dataStreams, fois, hasMutations, mutationBatchSize, null, null, false, null);
+    }
+
+    private Stream<Entry<BigId, IObsData>> streamColdBasesFromPreprunedCandidates(
+            List<ArchiveGeneration> effectiveCandidates, ObsFilter filter, long readerLimit, long callerHintLimit,
+            Set<Long> dataStreams, Set<Long> fois, boolean hasMutations, int mutationBatchSize,
+            Instant sliceStartInclusive, Instant sliceEndExclusive, boolean includeNullPhenomenon,
+            String operationNameOverride) {
         if (effectiveCandidates.isEmpty())
             return Stream.empty();
         preloadGenerationSchemas(effectiveCandidates, dataStreams);
@@ -2223,9 +2635,13 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                 ? archiveReader.stream(
                         effectiveCandidates, filter, dataStreams, fois, readerLimit,
                         clusterGenIds -> archiveCatalog.mutatedObservationIdsInGenerations(
-                                clusterGenIds, dataStreams))
+                                clusterGenIds, dataStreams),
+                        callerHintLimit, sliceStartInclusive, sliceEndExclusive,
+                        includeNullPhenomenon, operationNameOverride)
                 : archiveReader.stream(
-                        effectiveCandidates, filter, dataStreams, fois, readerLimit);
+                        effectiveCandidates, filter, dataStreams, fois, readerLimit,
+                        null, callerHintLimit, sliceStartInclusive, sliceEndExclusive,
+                        includeNullPhenomenon, operationNameOverride);
         if (hasMutations && !pushDownMutatedIdsForLatest)
             rows = excludeMutated(rows, row -> row.observation().id(), mutationBatchSize);
         return rows
@@ -2564,9 +2980,21 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
             builder.withPhenomenonTime(observation.getPhenomenonTime());
         if (fields.contains(ObsField.RESULT_TIME) && observation.getResultTime() != null)
             builder.withResultTime(observation.getResultTime());
+        if (fields.contains(ObsField.PHENOMENON_LOCATION) && observation.getPhenomenonLocation() != null)
+            builder.withPhenomenonLocation(observation.getPhenomenonLocation());
         builder.withResult(fields.contains(ObsField.RESULT)
                 ? observation.getResult() : new DataBlockByte());
         return builder.build();
+    }
+
+    private static Geometry extractArchivedPhenomenonLocation(String resultJson) {
+        SpatialEnvelopeExtractor.SpatialPoint point = SpatialEnvelopeExtractor.extractPoint(resultJson);
+        if (point == null)
+            return null;
+        Coordinate coord = point.alt() != null
+                ? new Coordinate(point.lon(), point.lat(), point.alt())
+                : new Coordinate(point.lon(), point.lat());
+        return WGS84_GEOMETRY_FACTORY.createPoint(coord);
     }
 
     private IObsData toLazyObservation(UUID generationId, String overlaySchemaJson,
@@ -2590,6 +3018,9 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
             builder.withPhenomenonTime(archived.phenomenonTime());
         if (archived.resultTime() != null)
             builder.withResultTime(archived.resultTime());
+        Geometry phenomenonLocation = extractArchivedPhenomenonLocation(archived.resultJson());
+        if (phenomenonLocation != null)
+            builder.withPhenomenonLocation(phenomenonLocation);
         return builder.build();
     }
 
@@ -2651,6 +3082,7 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
         private final String overlaySchemaJson;
         private final ArchivedObservation archived;
         private volatile DataBlock decodedResult;
+        private volatile boolean phenomenonLocationResolved;
 
         LazyArchivedObsData(UUID generationId, String overlaySchemaJson, ArchivedObservation archived) {
             this.generationId = generationId;
@@ -2662,6 +3094,21 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                     : IObsData.NO_FOI;
             this.phenomenonTime = archived.phenomenonTime();
             this.resultTime = archived.resultTime();
+        }
+
+        @Override
+        public Geometry getPhenomenonLocation() {
+            if (!phenomenonLocationResolved) {
+                synchronized (this) {
+                    if (!phenomenonLocationResolved) {
+                        if (this.phenomenonLocation == null) {
+                            this.phenomenonLocation = extractArchivedPhenomenonLocation(archived.resultJson());
+                        }
+                        this.phenomenonLocationResolved = true;
+                    }
+                }
+            }
+            return this.phenomenonLocation;
         }
 
         @Override
@@ -5330,6 +5777,13 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                     } else {
                         parquetCandidates = archiveCatalog.pruneOcrCandidates(
                                 parquetCandidates, dataStreams, resolvedFilter.getCQLFilter());
+                        Set<Long> countStreams = dataStreams;
+                        if (!parquetCandidates.isEmpty()) {
+                            ArchiveCatalog.SpatialPruneResult spatial =
+                                    pruneSpatialCandidatesAndStreams(parquetCandidates, countStreams, resolvedFilter);
+                            parquetCandidates = spatial.generations();
+                            countStreams = spatial.matchedDataStreams();
+                        }
                         if (!parquetCandidates.isEmpty()) {
                             Set<Long> parquetMutatedIds = mutatedByGen.isEmpty()
                                     ? Set.of()
@@ -5339,9 +5793,9 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                             Map<UUID, ParquetArchiveReader.GenerationSummary> summariesByGen =
                                     archiveCatalog.generationSummaries(
                                             parquetCandidates.stream().map(ArchiveGeneration::id).toList(),
-                                            dataStreams);
+                                            countStreams);
                             scannedColdCount = archiveReader.countCql(
-                                    parquetCandidates, resolvedFilter, dataStreams, fois,
+                                    parquetCandidates, resolvedFilter, countStreams, fois,
                                     parquetMutatedIds, mutatedByGen, summariesByGen);
                         }
                     }

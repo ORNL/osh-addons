@@ -29,7 +29,6 @@ public class SelectCommandStatusFilterQuery extends BaseCommandStatusFilterQuery
 
     public SelectFilterQueryGenerator build(CommandStatusFilter filter) {
         filterQueryGenerator = super.build(filter);
-        this.handleLatest();
         return filterQueryGenerator;
     }
 

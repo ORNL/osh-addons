@@ -1769,6 +1769,59 @@ public class TestParquetArchiveReader {
                 rows.length, minimum, maximum, "SEALED", true);
     }
 
+    @Test
+    public void nonSelectiveNumericCqlAndSpatialQueriesBatchMultipleDisjointFiles() throws Exception {
+        Path root = temporary.newFolder("batched-cql-spatial").toPath();
+        Instant base = Instant.parse("2026-09-01T00:00:00Z");
+        List<ArchiveGeneration> gens = new java.util.ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+            Instant start = base.plusSeconds(i * 1800L);
+            Instant end = start.plusSeconds(1800L);
+            String ts = start.plusSeconds(60L).toString();
+            // Put matching high gamma value only in the 10th generation so lead probe (2) passes into batched scan.
+            int gamma = (i == 9) ? 950 : 50;
+            String json = "{\"gammaRate\":" + gamma + ",\"latitude\":35.91,\"longitude\":-84.31}";
+            gens.add(writeV2Generation(
+                    root,
+                    "datasets/observations/date=2026-09-01/profile=RAW_TELEMETRY/gen-" + i + ".parquet",
+                    TieredArchiveConfig.PROFILE_RAW_TELEMETRY,
+                    start, end, false, 8_192,
+                    new TestRow[]{new TestRow(5_000L + i, 11L, ts, json)}));
+        }
+
+        ParquetArchiveReader reader = new ParquetArchiveReader(root);
+
+        // Non-selective numeric CQL over 12 disjoint clusters must batch (>1 and <=16 files per DuckDB query).
+        reader.resetMaxBatchFileCountSeenForTesting();
+        ObsFilter numericCql = new ObsFilter.Builder()
+                .withCQLFilter("gammaRate > 500")
+                .withLimit(20L)
+                .build();
+        try (Stream<ParquetArchiveReader.ArchivedRow> s = reader.stream(gens, numericCql, null, null, Long.MAX_VALUE)) {
+            List<Long> matched = s.map(r -> r.observation().id()).toList();
+            assertEquals(List.of(5_009L), matched);
+        }
+        assertTrue("Non-selective numeric CQL must batch disjoint generations (saw max batch "
+                        + reader.maxBatchFileCountSeenForTesting() + ")",
+                reader.maxBatchFileCountSeenForTesting() > 1 && reader.maxBatchFileCountSeenForTesting() <= 16);
+
+        // Spatial filter over 12 disjoint clusters without stream filter must also batch (>1 and <=16 files).
+        reader.resetMaxBatchFileCountSeenForTesting();
+        org.vast.util.Bbox oakRidge = new org.vast.util.Bbox(-84.35, 35.85, -84.25, 35.95);
+        ObsFilter spatialFilter = new ObsFilter.Builder()
+                .withPhenomenonLocation(new org.sensorhub.api.datastore.SpatialFilter.Builder().withBbox(oakRidge).build())
+                .withLimit(20L)
+                .build();
+        try (Stream<ParquetArchiveReader.ArchivedRow> s = reader.stream(
+                gens, spatialFilter, null, null, Long.MAX_VALUE, null, 20L, null, null, false, null)) {
+            assertEquals(12L, s.count());
+        }
+        assertTrue("Spatial filter query must batch disjoint generations (saw max batch "
+                        + reader.maxBatchFileCountSeenForTesting() + ")",
+                reader.maxBatchFileCountSeenForTesting() > 1 && reader.maxBatchFileCountSeenForTesting() <= 16);
+        assertEquals(0, reader.getOpenCursorCount());
+    }
+
     private record TestRow(long id, long dataStreamId, String time, String resultJson) {
         private TestRow(long id, long dataStreamId, String time) {
             this(id, dataStreamId, time, "{\"value\":" + id + "}");

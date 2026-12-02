@@ -2885,4 +2885,531 @@ public class TestMultiTierParquetCompactionIntegration {
             }
         }
     }
+
+    @Test
+    public void keysetCursorBackfillsPaginateAcrossTiedWindowEndsAdvancePastBrokenFixturesAndResetAtTail()
+            throws Exception {
+        String table = uniqueTableName("bfcursor");
+        Path archiveRoot = temporary.newFolder("archive-bfcursor").toPath();
+        Path duckTmp = archiveRoot.resolveSibling("ducktmp-bfcursor");
+        TieredArchiveConfig cfg = parquetPrimaryConfig(archiveRoot, duckTmp,
+                List.of("occupancy", "gammaCounts", "neutronCounts"));
+        OscarTieredObsStore store = openStore(table, cfg);
+
+        BigId occStream = addEventOccupancyStream(store, 701L, "occupancy");
+        BigId gammaStream = addAlarmStateStream(store, 701L, "gammaCounts",
+                new String[]{"Background", "Alarm", "Fault - Gamma High"});
+        BigId neutronStream = addAlarmStateStream(store, 701L, "neutronCounts",
+                new String[]{"Background", "Alarm", "Fault - Neutron High"});
+
+        // Export 5 windows x 2 profiles = 10 generations (each pair shares the EXACT same window_end,
+        // exercising mixed (window_end DESC, id ASC) keyset cursor ordering!).
+        Instant base = Instant.parse("2026-09-10T00:00:00Z");
+        List<ArchiveGeneration> eventGens = new ArrayList<>();
+        List<ArchiveGeneration> telGens = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            Instant ws = base.plusSeconds(i * 1800L);
+            Instant we = ws.plusSeconds(1800L);
+            Instant ts = ws.plusSeconds(60L);
+            store.add(eventOccupancyObs(occStream, ts, ts, "occ-cur-" + i, true, false, 180, 3, 0, 0));
+            store.add(alarmStateObs(gammaStream, ts, "Background"));
+            store.add(alarmStateObs(neutronStream, ts, i == 0 ? "Fault - Neutron High" : "Background"));
+            commitStore(store);
+            eventGens.add(store.archiveWindow(ws, we, TieredArchiveConfig.PROFILE_RAW_EVENTS).orElseThrow());
+            telGens.add(store.archiveWindow(ws, we, TieredArchiveConfig.PROFILE_RAW_TELEMETRY).orElseThrow());
+        }
+
+        // Downgrade all 10 generations to pre-upgrade legacy state with summary_backfill_flags = 0.
+        try (Connection c = openPg()) {
+            try (PreparedStatement insertLegacy = c.prepareStatement(
+                    "INSERT INTO oscar_archive_schema(generation_id, datastream_id, schema_sha256, summary_populated, summary_version, row_count) " +
+                            "SELECT g.id, u.ds_id, u.schema_sha, true, NULL, 1 " +
+                            "FROM oscar_archive_generation g " +
+                            "JOIN oscar_archive_stream_set ss ON ss.id = g.telemetry_stream_set_id " +
+                            "CROSS JOIN LATERAL unnest(ss.datastream_ids, ss.schema_sha256s) AS u(ds_id, schema_sha) " +
+                            "WHERE g.store_key = ? " +
+                            "ON CONFLICT (generation_id, datastream_id) DO NOTHING")) {
+                insertLegacy.setString(1, table);
+                insertLegacy.executeUpdate();
+            }
+            try (PreparedStatement resetGen = c.prepareStatement(
+                    "UPDATE oscar_archive_generation SET telemetry_stream_set_id = NULL, " +
+                            "telemetry_summary_complete = false, summary_backfill_flags = 0 WHERE store_key = ?")) {
+                resetGen.setString(1, table);
+                resetGen.executeUpdate();
+            }
+            try (PreparedStatement resetSchema = c.prepareStatement(
+                    "UPDATE oscar_archive_schema SET summary_version = NULL, " +
+                            "unadjudicated_gamma_alarm_count = NULL, unadjudicated_neutron_alarm_count = NULL, " +
+                            "unadjudicated_gamma_neutron_alarm_count = NULL, adjudicated_gamma_alarm_count = NULL, " +
+                            "adjudicated_neutron_alarm_count = NULL, adjudicated_gamma_neutron_alarm_count = NULL, " +
+                            "neutron_high_fault_count = NULL, alarm_category_gamma_count = NULL, " +
+                            "alarm_category_neutron_count = NULL " +
+                            "WHERE generation_id IN (SELECT id FROM oscar_archive_generation WHERE store_key = ?)")) {
+                resetSchema.setString(1, table);
+                resetSchema.executeUpdate();
+            }
+        }
+
+        ArchiveCatalog catalog = store.getArchiveCatalog();
+        // Force small scan slice size (3) so 10 rows span 4 keyset-paginated slices across tied window_ends!
+        catalog.setBackfillScanBatchSizeForTesting(3);
+        catalog.resetBackfillCursors();
+
+        // 1. SQL upgrade backfill paginates in bounded batches of 2 across all 10 generations and resets cursor at tail.
+        int sqlTotal = 0;
+        int sqlCalls = 0;
+        boolean sawActiveSqlCursor = false;
+        while (sqlCalls++ < 12) {
+            int n = catalog.backfillPendingSchemaUpgradeColumnsBatch(2);
+            if (catalog.hasActiveBackfillCursorForTesting(ArchiveCatalog.BACKFILL_FLAG_SQL_UPGRADE)) {
+                sawActiveSqlCursor = true;
+            }
+            if (n == 0)
+                break;
+            assertTrue("SQL backfill batch must not exceed maxGenerations=2", n <= 2);
+            sqlTotal += n;
+        }
+        assertEquals("All 10 generations must be SQL-backfilled with zero skips or duplicates across tied window_ends",
+                10, sqlTotal);
+        assertTrue("Multi-page SQL backfill must maintain keyset cursor between batches", sawActiveSqlCursor);
+        assertFalse("SQL backfill cursor must reset to null after reaching tail",
+                catalog.hasActiveBackfillCursorForTesting(ArchiveCatalog.BACKFILL_FLAG_SQL_UPGRADE));
+
+        // 2. Delete the newest RAW_TELEMETRY parquet file to simulate a broken/missing fixture,
+        //    then verify backfillGenerationSummariesBatch AND backfillExtendedSummaryCountersBatch
+        //    advance past the broken row without stalling and still backfill all remaining valid generations!
+        ArchiveGeneration brokenTelGen = telGens.get(4);
+        Files.delete(archiveRoot.resolve(brokenTelGen.objectPath()));
+
+        // Force all 5 RAW_TELEMETRY generations to need summary_populated=false backfill.
+        try (Connection c = openPg();
+             PreparedStatement ps = c.prepareStatement(
+                     "UPDATE oscar_archive_schema SET summary_populated = false " +
+                             "WHERE generation_id = ANY (?::uuid[])")) {
+            java.sql.Array arr = c.createArrayOf("uuid", telGens.stream().map(ArchiveGeneration::id).toArray(UUID[]::new));
+            try {
+                ps.setArray(1, arr);
+                ps.executeUpdate();
+            } finally {
+                arr.free();
+            }
+        }
+        try (Connection c = openPg();
+             PreparedStatement ps = c.prepareStatement(
+                     "UPDATE oscar_archive_generation SET summary_backfill_flags = summary_backfill_flags & ~? " +
+                             "WHERE store_key = ?")) {
+            ps.setShort(1, (short) (ArchiveCatalog.BACKFILL_FLAG_GEN_SUMMARY | ArchiveCatalog.BACKFILL_FLAG_EXTENDED_SUMMARY));
+            ps.setString(2, table);
+            ps.executeUpdate();
+        }
+        // Delete oscar_obs_latest so fast-path doesn't skip Parquet summary backfill.
+        try (Connection c = openPg();
+             PreparedStatement ps = c.prepareStatement("DELETE FROM oscar_obs_latest WHERE store_key = ?")) {
+            ps.setString(1, table);
+            ps.executeUpdate();
+        }
+
+        int genSummaryTotal = 0;
+        int genSummaryCalls = 0;
+        while (genSummaryCalls++ < 10) {
+            int n = catalog.backfillGenerationSummariesBatch(archiveRoot, 2);
+            if (n == 0)
+                break;
+            genSummaryTotal += n;
+        }
+        assertEquals("4 readable RAW_TELEMETRY generations behind the broken newest one must all be backfilled",
+                4, genSummaryTotal);
+        assertFalse("Generation summary cursor must reset to null after tail",
+                catalog.hasActiveBackfillCursorForTesting(ArchiveCatalog.BACKFILL_FLAG_GEN_SUMMARY));
+
+        // 3. Extended summary backfill must skip the broken newest generation and still backfill all 4 readable ones,
+        //    recovering the Fault - Neutron High count on the oldest generation (index 0).
+        try (Connection c = openPg();
+             PreparedStatement ps = c.prepareStatement(
+                     "UPDATE oscar_archive_schema SET summary_version = NULL, neutron_high_fault_count = NULL " +
+                             "WHERE datastream_id = ? AND generation_id = ANY (?::uuid[])")) {
+            java.sql.Array arr = c.createArrayOf("uuid", telGens.stream().map(ArchiveGeneration::id).toArray(UUID[]::new));
+            try {
+                ps.setLong(1, neutronStream.getIdAsLong());
+                ps.setArray(2, arr);
+                ps.executeUpdate();
+            } finally {
+                arr.free();
+            }
+        }
+        try (Connection c = openPg();
+             PreparedStatement ps = c.prepareStatement(
+                     "UPDATE oscar_archive_generation SET summary_backfill_flags = summary_backfill_flags & ~? " +
+                             "WHERE store_key = ?")) {
+            ps.setShort(1, ArchiveCatalog.BACKFILL_FLAG_EXTENDED_SUMMARY);
+            ps.setString(2, table);
+            ps.executeUpdate();
+        }
+
+        int extTotal = 0;
+        int extCalls = 0;
+        while (extCalls++ < 10) {
+            int n = catalog.backfillExtendedSummaryCountersBatch(archiveRoot, 2);
+            if (n == 0)
+                break;
+            extTotal += n;
+        }
+        assertEquals("4 readable RAW_TELEMETRY generations behind the broken file must complete extended backfill",
+                4, extTotal);
+        assertFalse("Extended summary cursor must reset to null after tail",
+                catalog.hasActiveBackfillCursorForTesting(ArchiveCatalog.BACKFILL_FLAG_EXTENDED_SUMMARY));
+
+        try (Connection c = openPg();
+             PreparedStatement ps = c.prepareStatement(
+                     "SELECT neutron_high_fault_count FROM oscar_archive_schema " +
+                             "WHERE generation_id = ? AND datastream_id = ?")) {
+            ps.setObject(1, telGens.get(0).id());
+            ps.setLong(2, neutronStream.getIdAsLong());
+            try (ResultSet rs = ps.executeQuery()) {
+                assertTrue(rs.next());
+                assertEquals(1L, rs.getLong(1));
+            }
+        }
+    }
+
+    @Test
+    public void progressiveChunkedRawTelemetryReadsStopLazilyAndEscalateToWideTierBeyond96Generations()
+            throws Exception {
+        String table = uniqueTableName("chunkwide");
+        Path archiveRoot = temporary.newFolder("archive-chunkwide").toPath();
+        Path duckTmp = archiveRoot.resolveSibling("ducktmp-chunkwide");
+        TieredArchiveConfig cfg = parquetPrimaryConfig(archiveRoot, duckTmp,
+                List.of("occupancy", "gammaCounts"));
+        OscarTieredObsStore store = openStore(table, cfg);
+
+        BigId occStream = addEventOccupancyStream(store, 711L, "occupancy");
+        BigId gammaStream = addAlarmStateStream(store, 711L, "gammaCounts",
+                new String[]{"Background", "Alarm"});
+
+        // Export 100 half-hour RAW_TELEMETRY generations plus 1 overlapping DAILY/RAW_EVENTS day span
+        // so we can test: (a) keyset candidatesNextChunk ASC+DESC, (b) limit=20 stopping on chunk 1 under cold-query,
+        // (c) empty/non-selective scan across > 96 RAW_TELEMETRY gens escalating to cold-telemetry-wide-query,
+        // and (d) carry-over time slicing with spanning generations (zero duplicates, exact global order).
+        Instant base = Instant.parse("2026-07-01T00:00:00Z");
+        for (int i = 0; i < 100; i++) {
+            Instant ws = base.plusSeconds(i * 1800L);
+            Instant we = ws.plusSeconds(1800L);
+            store.add(alarmStateObs(gammaStream, ws.plusSeconds(10L), "Background"));
+            store.add(alarmStateObs(gammaStream, ws.plusSeconds(20L), "Background"));
+            if (i == 0 || i == 99) {
+                store.add(eventOccupancyObs(occStream, ws.plusSeconds(15L), ws.plusSeconds(15L),
+                        "evt-span-" + i, false, false, 100, 1, 0, 0));
+            }
+            commitStore(store);
+            store.archiveWindow(ws, we, TieredArchiveConfig.PROFILE_RAW_TELEMETRY).orElseThrow();
+            if (i == 0 || i == 99) {
+                store.archiveWindow(ws, we, TieredArchiveConfig.PROFILE_RAW_EVENTS).orElseThrow();
+            }
+        }
+
+        // 1. Bounded ?limit=20 DESC query over 100 RAW_TELEMETRY generations must fetch only 1 chunk (<= 32 gens)
+        //    and stay on interactive "cold-query" (0 wide-telemetry opens).
+        store.resetColdCandidateChunksFetchedForTesting();
+        store.getArchiveReader().resetWideTelemetrySessionOpensForTesting();
+        ObsFilter boundedDesc = new ObsFilter.Builder()
+                .withDataStreams(gammaStream)
+                .withPhenomenonTime(new TemporalFilter.Builder().withAllTimes().descendingOrder(true).build())
+                .withLimit(20L)
+                .build();
+        List<Instant> desc20;
+        try (var stream = store.selectEntries(boundedDesc)) {
+            desc20 = stream.map(e -> e.getValue().getPhenomenonTime()).toList();
+        }
+        assertEquals(20, desc20.size());
+        assertEquals("limit=20 DESC must stop after fetching 1 candidate chunk instead of loading all 100 generations",
+                1L, store.getColdCandidateChunksFetchedForTesting());
+        assertEquals("limit=20 satisfied within first chunk must stay on interactive cold-query tier",
+                0L, store.getArchiveReader().wideTelemetrySessionOpensForTesting());
+        for (int i = 1; i < desc20.size(); i++) {
+            assertFalse("DESC results must be strictly non-increasing", desc20.get(i).isAfter(desc20.get(i - 1)));
+        }
+
+        // 2. Multi-chunk scan with non-matching non-selective CQL across all 100 RAW_TELEMETRY generations
+        //    must paginate across chunks AND escalate to cold-telemetry-wide-query once > 96 RAW_TELEMETRY gens are scanned.
+        store.resetColdCandidateChunksFetchedForTesting();
+        store.getArchiveReader().resetWideTelemetrySessionOpensForTesting();
+        ObsFilter wideEmptyScan = new ObsFilter.Builder()
+                .withDataStreams(gammaStream)
+                .withCQLFilter("alarmState = 'NeverMatchesAnything'")
+                .withLimit(20L)
+                .build();
+        try (var stream = store.selectEntries(wideEmptyScan)) {
+            assertEquals(0L, stream.count());
+        }
+        assertTrue("Scanning 100 generations in chunks of 32/64 must fetch multiple chunks",
+                store.getColdCandidateChunksFetchedForTesting() >= 2L);
+        assertTrue("Scanning > 96 RAW_TELEMETRY generations must escalate to cold-telemetry-wide-query",
+                store.getArchiveReader().wideTelemetrySessionOpensForTesting() > 0L);
+
+        // 3. Test carry-over time slicing with small chunk limits (initial=3, subsequent=3) across mixed profiles
+        //    in BOTH ASC and DESC order -> exact count (202 rows), zero duplicates, exact order!
+        store.setColdChunkLimitsForTesting(3, 3);
+        try {
+            ObsFilter allAsc = new ObsFilter.Builder()
+                    .withPhenomenonTime(new TemporalFilter.Builder().withAllTimes().descendingOrder(false).build())
+                    .build();
+            List<BigId> ascIds;
+            List<Instant> ascTimes;
+            try (var s = store.selectEntries(allAsc)) {
+                var entries = s.toList();
+                ascIds = entries.stream().map(Map.Entry::getKey).toList();
+                ascTimes = entries.stream().map(e -> e.getValue().getPhenomenonTime()).toList();
+            }
+            assertEquals(202, ascIds.size());
+            assertEquals("Zero duplicates across chunked ASC slices", 202, new HashSet<>(ascIds).size());
+            for (int i = 1; i < ascTimes.size(); i++) {
+                assertFalse("ASC results must be monotonically non-decreasing", ascTimes.get(i).isBefore(ascTimes.get(i - 1)));
+            }
+
+            ObsFilter allDesc = new ObsFilter.Builder()
+                    .withPhenomenonTime(new TemporalFilter.Builder().withAllTimes().descendingOrder(true).build())
+                    .build();
+            List<BigId> descIds;
+            List<Instant> descTimes;
+            try (var s = store.selectEntries(allDesc)) {
+                var entries = s.toList();
+                descIds = entries.stream().map(Map.Entry::getKey).toList();
+                descTimes = entries.stream().map(e -> e.getValue().getPhenomenonTime()).toList();
+            }
+            assertEquals(202, descIds.size());
+            assertEquals("Zero duplicates across chunked DESC slices", 202, new HashSet<>(descIds).size());
+            for (int i = 1; i < descTimes.size(); i++) {
+                assertFalse("DESC results must be monotonically non-increasing", descTimes.get(i).isAfter(descTimes.get(i - 1)));
+            }
+        } finally {
+            store.setColdChunkLimitsForTesting(-1, -1);
+        }
+    }
+
+    @Test
+    public void spatialBboxAndCqlLatLonPruneFixedPortalsNarrowMobileStreamsAndPopulateArchivedPhenomenonLocation()
+            throws Exception {
+        String table = uniqueTableName("spprune");
+        Path archiveRoot = temporary.newFolder("archive-spprune").toPath();
+        Path duckTmp = archiveRoot.resolveSibling("ducktmp-spprune");
+        TieredArchiveConfig cfg = parquetPrimaryConfig(archiveRoot, duckTmp,
+                List.of("occupancy", "gammaCounts", "mobileLocation"));
+        OscarTieredObsStore store = openStore(table, cfg);
+
+        BigId fixedOccStream = addEventOccupancyStream(store, 721L, "occupancy");
+        BigId fixedGammaStream = addAlarmStateStream(store, 721L, "gammaCounts",
+                new String[]{"Background", "Alarm"});
+        BigId mobileOakStream = addMobileLocationStream(store, 722L, "mobileLocation");
+        BigId mobileEuropeStream = addMobileLocationStream(store, 723L, "mobileLocation");
+
+        Instant base = Instant.parse("2026-08-20T00:00:00Z");
+        List<ArchiveGeneration> allRawGens = new ArrayList<>();
+
+        // Windows 0..5: Fixed RPM portals ONLY (non-spatial V2 RAW_EVENTS + sparse omitted RAW_TELEMETRY).
+        for (int i = 0; i < 6; i++) {
+            Instant ws = base.plusSeconds(i * 1800L);
+            Instant we = ws.plusSeconds(1800L);
+            store.add(eventOccupancyObs(fixedOccStream, ws.plusSeconds(10L), ws.plusSeconds(10L),
+                    "fixed-occ-" + i, true, false, 200, 2, 0, 0));
+            store.add(alarmStateObs(fixedGammaStream, ws.plusSeconds(20L), "Background"));
+            commitStore(store);
+            allRawGens.add(store.archiveWindow(ws, we, TieredArchiveConfig.PROFILE_RAW_EVENTS).orElseThrow());
+            allRawGens.add(store.archiveWindow(ws, we, TieredArchiveConfig.PROFILE_RAW_TELEMETRY).orElseThrow());
+        }
+
+        // Window 6: Mobile detector in Europe (Paris 48.85, 2.35) + fixed portal.
+        Instant w6s = base.plusSeconds(6 * 1800L);
+        Instant w6e = w6s.plusSeconds(1800L);
+        store.add(mobileLocationObs(mobileEuropeStream, w6s.plusSeconds(10L), 48.8566, 2.3522, 35.0, false, false));
+        store.add(alarmStateObs(fixedGammaStream, w6s.plusSeconds(20L), "Background"));
+        commitStore(store);
+        ArchiveGeneration europeTelGen = store.archiveWindow(w6s, w6e, TieredArchiveConfig.PROFILE_RAW_TELEMETRY).orElseThrow();
+        allRawGens.add(europeTelGen);
+
+        // Windows 7..10: Mobile detector in Oak Ridge (35.91, -84.31) + fixed portal!
+        List<ArchiveGeneration> oakGens = new ArrayList<>();
+        for (int i = 7; i <= 10; i++) {
+            Instant ws = base.plusSeconds(i * 1800L);
+            Instant we = ws.plusSeconds(1800L);
+            store.add(mobileLocationObs(mobileOakStream, ws.plusSeconds(10L), 35.9100 + (i - 7) * 0.001, -84.3100, 260.0, false, false));
+            store.add(mobileLocationObs(mobileOakStream, ws.plusSeconds(20L), 35.9150 + (i - 7) * 0.001, -84.3050, 265.0, false, false));
+            store.add(alarmStateObs(fixedGammaStream, ws.plusSeconds(30L), "Background"));
+            commitStore(store);
+            ArchiveGeneration g = store.archiveWindow(ws, we, TieredArchiveConfig.PROFILE_RAW_TELEMETRY).orElseThrow();
+            oakGens.add(g);
+            allRawGens.add(g);
+        }
+
+        // Retire verified stage partitions so all observations are served from pure archived Parquet files!
+        store.maintainArchiveLifecycle();
+
+        // 1. pruneDisjointSpatialGenerationsAndStreams must prune ALL 12 fixed-portal V2 generations AND Europe,
+        //    keeping ONLY the 4 Oak Ridge generations and narrowing matchedDataStreams to {mobileOakStream}!
+        ArchiveCatalog.SpatialPruneResult oakPruned = store.getArchiveCatalog()
+                .pruneDisjointSpatialGenerationsAndStreams(
+                        allRawGens, null, 35.85, 35.95, -84.35, -84.20, true);
+        assertEquals("Only the 4 Oak Ridge mobile generations should survive V2 spatial pruning",
+                4, oakPruned.generations().size());
+        assertEquals("Matched streams must narrow from 4 streams down to ONLY mobileOakStream",
+                Set.of(mobileOakStream.getIdAsLong()), oakPruned.matchedDataStreams());
+
+        // 2. End-to-end ?bbox=...&limit=3 DESC query (NO dataStream filter!) must:
+        //    - return 3 archived mobile observations with non-null JTS Point(lon, lat) getPhenomenonLocation()
+        //    - stop lazily after chunk 1 without scanning older chunks!
+        store.setColdChunkLimitsForTesting(3, 3);
+        try {
+            store.resetColdCandidateChunksFetchedForTesting();
+            org.vast.util.Bbox oakBbox = new org.vast.util.Bbox(-84.35, 35.85, -84.20, 35.95);
+            ObsFilter bboxLimit3 = new ObsFilter.Builder()
+                    .withPhenomenonLocation(new org.sensorhub.api.datastore.SpatialFilter.Builder()
+                            .withBbox(oakBbox)
+                            .build())
+                    .withPhenomenonTime(new TemporalFilter.Builder().withAllTimes().descendingOrder(true).build())
+                    .withLimit(3L)
+                    .build();
+            List<IObsData> bboxResults;
+            try (var stream = store.selectEntries(bboxLimit3)) {
+                bboxResults = stream.map(Map.Entry::getValue).toList();
+            }
+            assertEquals(3, bboxResults.size());
+            assertEquals("?bbox=...&limit=3 DESC must stop lazily on chunk 1 instead of scanning all 17 generations",
+                    1L, store.getColdCandidateChunksFetchedForTesting());
+            for (IObsData obs : bboxResults) {
+                assertEquals(mobileOakStream, obs.getDataStreamID());
+                org.locationtech.jts.geom.Geometry loc = obs.getPhenomenonLocation();
+                assertNotNull("Archived spatial observation MUST populate phenomenonLocation", loc);
+                assertEquals(-84.3075, loc.getCoordinate().x, 0.01);
+                assertEquals(35.915, loc.getCoordinate().y, 0.01);
+            }
+
+            // 3. Verify non-spatial archived observation caches null getPhenomenonLocation without JSON parsing!
+            ObsFilter fixedOnly = new ObsFilter.Builder()
+                    .withDataStreams(fixedGammaStream)
+                    .withLimit(1L)
+                    .build();
+            try (var stream = store.selectEntries(fixedOnly)) {
+                IObsData fixedObs = stream.map(Map.Entry::getValue).findFirst().orElseThrow();
+                assertNull(fixedObs.getPhenomenonLocation());
+                assertNull(fixedObs.getPhenomenonLocation());
+            }
+
+            // 4. End-to-end CQL lat/lon query (full box AND partial latitude-only) without dataStream filter
+            //    must prune fixed portals & Europe and return exact Oak Ridge mobile observations!
+            ObsFilter cqlBox = new ObsFilter.Builder()
+                    .withCQLFilter("latitude >= 35.85 AND latitude <= 35.95 AND longitude >= -84.35 AND longitude <= -84.20")
+                    .build();
+            try (var stream = store.selectEntries(cqlBox)) {
+                var rows = stream.map(Map.Entry::getValue).toList();
+                assertEquals(8, rows.size());
+                assertTrue(rows.stream().allMatch(o -> mobileOakStream.equals(o.getDataStreamID())));
+            }
+            assertEquals(8L, store.countMatchingEntries(cqlBox));
+
+            ObsFilter cqlPartialLon = new ObsFilter.Builder()
+                    .withCQLFilter("longitude >= 1.0 AND longitude <= 5.0")
+                    .build();
+            try (var stream = store.selectEntries(cqlPartialLon)) {
+                var rows = stream.map(Map.Entry::getValue).toList();
+                assertEquals(1, rows.size());
+                assertEquals(mobileEuropeStream, rows.get(0).getDataStreamID());
+            }
+        } finally {
+            store.setColdChunkLimitsForTesting(-1, -1);
+        }
+
+        // 5. Legacy pre-V2 row with summary_version = NULL and min_lat = NULL is still conservatively preserved!
+        ArchiveGeneration legacyFixedGen = allRawGens.get(0);
+        try (Connection c = openPg();
+             PreparedStatement ps = c.prepareStatement(
+                     "UPDATE oscar_archive_schema SET summary_version = NULL WHERE generation_id = ?")) {
+            ps.setObject(1, legacyFixedGen.id());
+            ps.executeUpdate();
+        }
+        ArchiveCatalog.SpatialPruneResult withLegacy = store.getArchiveCatalog()
+                .pruneDisjointSpatialGenerationsAndStreams(
+                        List.of(legacyFixedGen, europeTelGen), null, 35.85, 35.95, -84.35, -84.20, true);
+        assertEquals("Legacy pre-V2 NULL-bounds row must be preserved while V2 disjoint Europe row is pruned",
+                1, withLegacy.generations().size());
+        assertEquals(legacyFixedGen.id(), withLegacy.generations().get(0).id());
+    }
+
+    @Test
+    public void drainDeletingGenerationsThrottlesFullPartialTreeSweepToSixHoursWhileSweepingRecentAndTouchedDirs()
+            throws Exception {
+        String table = uniqueTableName("thrsweep");
+        Path archiveRoot = temporary.newFolder("archive-thrsweep").toPath();
+        Path duckTmp = archiveRoot.resolveSibling("ducktmp-thrsweep");
+        TieredArchiveConfig cfg = parquetPrimaryConfig(archiveRoot, duckTmp, List.of("occupancy"));
+        OscarTieredObsStore store = openStore(table, cfg);
+        ArchiveCompactionManager compaction = store.getArchiveCompactionManager();
+        assertNotNull(compaction);
+
+        // Ensure datasets/observations exists before first throttled sweep.
+        Instant t0 = Instant.parse("2026-09-20T12:00:00Z");
+        Path oldDir1 = archiveRoot.resolve("datasets/observations/date=2026-01-10/profile=RAW_EVENTS");
+        Files.createDirectories(oldDir1);
+        Path oldPartial1 = oldDir1.resolve("generation-" + UUID.randomUUID() + ".parquet.partial");
+        Files.writeString(oldPartial1, "stale-old-1");
+        Files.setLastModifiedTime(oldPartial1, FileTime.from(t0.minus(4, ChronoUnit.HOURS)));
+
+        // First drain at t0 runs a full-tree sweep (sweeps 2026-01-10).
+        compaction.drainDeletingGenerations(t0);
+        assertFalse("Initial full sweep must remove stale partial in old date dir", Files.exists(oldPartial1));
+        assertEquals(t0, compaction.getLastFullPartialSweepAt());
+        long fullCountAfterT0 = compaction.getFullPartialSweepCountForTesting();
+        long targetedCountAfterT0 = compaction.getTargetedPartialSweepCountForTesting();
+
+        // Create stale partials in: (a) unrelated old date 2026-02-15, (b) yesterday 2026-09-19, (c) today 2026-09-20.
+        Instant t1 = t0.plus(1, ChronoUnit.HOURS); // Within 6-hour throttle window!
+        Path oldDir2 = archiveRoot.resolve("datasets/observations/date=2026-02-15/profile=RAW_EVENTS");
+        Path yestDir = archiveRoot.resolve("datasets/observations/date=2026-09-19/profile=RAW_EVENTS");
+        Path todayDir = archiveRoot.resolve("datasets/observations/date=2026-09-20/profile=RAW_EVENTS");
+        Files.createDirectories(oldDir2);
+        Files.createDirectories(yestDir);
+        Files.createDirectories(todayDir);
+
+        Path oldPartial2 = oldDir2.resolve("generation-" + UUID.randomUUID() + ".parquet.partial");
+        Path yestPartial = yestDir.resolve("generation-" + UUID.randomUUID() + ".parquet.partial");
+        Path todayPartial = todayDir.resolve("generation-" + UUID.randomUUID() + ".parquet.partial");
+        FileTime staleAtT1 = FileTime.from(t1.minus(3, ChronoUnit.HOURS));
+        Files.writeString(oldPartial2, "stale-old-2");
+        Files.writeString(yestPartial, "stale-yest");
+        Files.writeString(todayPartial, "stale-today");
+        Files.setLastModifiedTime(oldPartial2, staleAtT1);
+        Files.setLastModifiedTime(yestPartial, staleAtT1);
+        Files.setLastModifiedTime(todayPartial, staleAtT1);
+
+        // Routine tick at t0 + 1h MUST run targeted sweep only: sweeps today + yesterday, skips unrelated oldDir2!
+        compaction.drainDeletingGenerations(t1);
+        assertEquals("Routine tick within 6h must NOT increment full sweep count",
+                fullCountAfterT0, compaction.getFullPartialSweepCountForTesting());
+        assertEquals("Routine tick within 6h must increment targeted sweep count",
+                targetedCountAfterT0 + 1L, compaction.getTargetedPartialSweepCountForTesting());
+        assertFalse("Routine tick must sweep stale partial in today's UTC dir", Files.exists(todayPartial));
+        assertFalse("Routine tick must sweep stale partial in yesterday's UTC dir", Files.exists(yestPartial));
+        assertTrue("Routine tick must NOT walk unrelated historical date dirs before 6h interval",
+                Files.exists(oldPartial2));
+
+        // Targeted tick ALSO sweeps an explicit touched parentDir passed via touchedProfileDirs!
+        Path touchedOldDir = archiveRoot.resolve("datasets/observations/date=2026-03-20/profile=RAW_EVENTS");
+        Files.createDirectories(touchedOldDir);
+        Path touchedOldPartial = touchedOldDir.resolve("generation-" + UUID.randomUUID() + ".parquet.partial");
+        Files.writeString(touchedOldPartial, "stale-touched-old");
+        Files.setLastModifiedTime(touchedOldPartial, staleAtT1);
+        Set<Path> touchedSet = new java.util.LinkedHashSet<>(List.of(touchedOldDir));
+        compaction.sweepStaleUnregisteredPartials(t1.plus(5, ChronoUnit.MINUTES), touchedSet, false);
+        assertFalse("Targeted tick must sweep stale partial inside touched parent directory",
+                Files.exists(touchedOldPartial));
+        assertTrue("Unrelated old dir still untouched before 6h", Files.exists(oldPartial2));
+
+        // Tick at t0 + 6h triggers the next full-tree sweep and cleans up oldPartial2!
+        Instant t6h = t0.plus(6, ChronoUnit.HOURS);
+        compaction.drainDeletingGenerations(t6h);
+        assertEquals("Tick at >= 6h must run full-tree sweep",
+                fullCountAfterT0 + 1L, compaction.getFullPartialSweepCountForTesting());
+        assertEquals(t6h, compaction.getLastFullPartialSweepAt());
+        assertFalse("Full-tree sweep at 6h must remove stale partial in historical dir",
+                Files.exists(oldPartial2));
+    }
 }
