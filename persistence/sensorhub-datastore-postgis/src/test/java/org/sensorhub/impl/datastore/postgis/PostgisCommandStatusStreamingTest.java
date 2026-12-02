@@ -1,0 +1,827 @@
+/***************************** BEGIN LICENSE BLOCK ***************************
+
+ The contents of this file are subject to the Mozilla Public License, v. 2.0.
+ If a copy of the MPL was not distributed with this file, You can obtain one
+ at http://mozilla.org/MPL/2.0/.
+
+ Software distributed under the License is distributed on an "AS IS" basis,
+ WITHOUT WARRANTY OF ANY KIND, either express or implied. See the License
+ for the specific language governing rights and limitations under the License.
+
+ ******************************* END LICENSE BLOCK ***************************/
+
+package org.sensorhub.impl.datastore.postgis;
+
+import org.junit.Test;
+import org.sensorhub.api.command.CommandResult;
+import org.sensorhub.api.command.CommandStreamInfo;
+import org.sensorhub.api.command.ICommandResult;
+import org.sensorhub.api.command.ICommandStatus;
+import org.sensorhub.api.command.ICommandStreamInfo;
+import org.sensorhub.api.common.BigId;
+import org.sensorhub.api.datastore.TemporalFilter;
+import org.sensorhub.api.datastore.command.CommandFilter;
+import org.sensorhub.api.datastore.command.CommandStatusFilter;
+import org.sensorhub.api.datastore.command.ICommandStatusStore;
+import org.sensorhub.api.datastore.command.ICommandStore;
+import org.sensorhub.api.datastore.command.ICommandStreamStore;
+import org.sensorhub.api.feature.FeatureId;
+import org.sensorhub.impl.datastore.postgis.builder.ParameterizedQuery;
+import org.sensorhub.impl.datastore.postgis.builder.QueryBuilderCommandStatusStore;
+import org.sensorhub.impl.datastore.postgis.builder.QueryBuilderCommandStore;
+import org.sensorhub.impl.datastore.postgis.builder.query.command.SelectEntriesCommandStatusQuery;
+import org.sensorhub.impl.datastore.postgis.store.PostgisStore;
+import org.sensorhub.impl.datastore.postgis.store.command.PostgisCommandStatusStore;
+import org.sensorhub.impl.datastore.postgis.utils.SerializerUtils;
+import org.vast.data.TextEncodingImpl;
+import org.vast.swe.SWEHelper;
+
+import java.lang.reflect.Proxy;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
+import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+import static org.sensorhub.api.datastore.command.ICommandStatusStore.CommandStatusField.COMMAND_ID;
+
+public class PostgisCommandStatusStreamingTest {
+
+    private static final int ID_SCOPE = 1;
+    private static final long STREAM_ID = 42L;
+
+    private static ICommandStreamStore stubCommandStreamStore(String tableName) {
+        return (ICommandStreamStore) Proxy.newProxyInstance(
+                ICommandStreamStore.class.getClassLoader(),
+                new Class<?>[]{ICommandStreamStore.class},
+                (proxy, method, args) -> {
+                    if ("getDatastoreName".equals(method.getName())) {
+                        return tableName;
+                    }
+                    throw new UnsupportedOperationException(method.getName());
+                });
+    }
+
+    private static ICommandStore stubCommandStore(String tableName) {
+        return (ICommandStore) Proxy.newProxyInstance(
+                ICommandStore.class.getClassLoader(),
+                new Class<?>[]{ICommandStore.class},
+                (proxy, method, args) -> {
+                    if ("getDatastoreName".equals(method.getName())) {
+                        return tableName;
+                    }
+                    throw new UnsupportedOperationException(method.getName());
+                });
+    }
+
+    private static ICommandStatusStore stubCommandStatusStore(String tableName) {
+        return (ICommandStatusStore) Proxy.newProxyInstance(
+                ICommandStatusStore.class.getClassLoader(),
+                new Class<?>[]{ICommandStatusStore.class},
+                (proxy, method, args) -> {
+                    if ("getDatastoreName".equals(method.getName())) {
+                        return tableName;
+                    }
+                    throw new UnsupportedOperationException(method.getName());
+                });
+    }
+
+    private static QueryBuilderCommandStatusStore createLinkedStatusBuilder() {
+        QueryBuilderCommandStatusStore builder = new QueryBuilderCommandStatusStore("cmdstatus") {};
+        builder.linkTo(stubCommandStreamStore("cmdstreams"));
+        builder.linkTo(stubCommandStore("cmd"));
+        return builder;
+    }
+
+    private static int countOccurrences(String haystack, String needle) {
+        int count = 0;
+        int idx = 0;
+        while ((idx = haystack.indexOf(needle, idx)) >= 0) {
+            count++;
+            idx += needle.length();
+        }
+        return count;
+    }
+
+    @Test
+    public void testSqlProjectsCommandStreamIdWithLeftJoinWhenNoCommandFilterAndResultSelected() {
+        QueryBuilderCommandStatusStore builder = createLinkedStatusBuilder();
+
+        // 1. fields == null, no CommandFilter -> LEFT JOIN + projection
+        ParameterizedQuery allFields = builder.createParameterizedSelectEntriesQuery(
+                new CommandStatusFilter.Builder().build(), null);
+        String allSql = allFields.sql();
+        assertTrue("Expected projected commandStreamID alias: " + allSql,
+                allSql.contains("cmd.commandStreamID AS _oscar_cmd_stream_id"));
+        assertTrue("Expected LEFT JOIN to command table: " + allSql,
+                allSql.contains("LEFT JOIN cmd ON (cmdstatus.commandID)::bigint = cmd.id"));
+        assertFalse("Must not add INNER JOIN when no CommandFilter is present: " + allSql,
+                allSql.toUpperCase(Locale.ROOT).contains("INNER JOIN"));
+
+        // 2. fields explicitly includes result, no CommandFilter -> LEFT JOIN + projection
+        Set<ICommandStatusStore.CommandStatusField> resultFields = Set.of(
+                COMMAND_ID,
+                new ICommandStatusStore.CommandStatusField("result"));
+        ParameterizedQuery explicitResult = builder.createParameterizedSelectEntriesQuery(
+                new CommandStatusFilter.Builder().build(), resultFields);
+        String explicitResultSql = explicitResult.sql();
+        assertTrue("Expected projected commandStreamID alias when result field requested: " + explicitResultSql,
+                explicitResultSql.contains("cmd.commandStreamID AS _oscar_cmd_stream_id"));
+        assertTrue("Expected LEFT JOIN when result field requested without CommandFilter: " + explicitResultSql,
+                explicitResultSql.contains("LEFT JOIN cmd ON (cmdstatus.commandID)::bigint = cmd.id"));
+
+        // 3. fields omits result, no CommandFilter -> NO LEFT JOIN, NO projection
+        ParameterizedQuery noResult = builder.createParameterizedSelectEntriesQuery(
+                new CommandStatusFilter.Builder().build(), Set.of(COMMAND_ID));
+        String noResultSql = noResult.sql();
+        assertFalse("Must not project _oscar_cmd_stream_id when result not selected and cmd not joined: " + noResultSql,
+                noResultSql.contains("_oscar_cmd_stream_id"));
+        assertFalse("Must not add LEFT JOIN when result not selected: " + noResultSql,
+                noResultSql.toUpperCase(Locale.ROOT).contains("LEFT JOIN"));
+
+        // 4. latestReport() DISTINCT ON without CommandFilter -> valid DISTINCT ON + LEFT JOIN + projection
+        ParameterizedQuery latestNoCmd = builder.createParameterizedSelectEntriesQuery(
+                new CommandStatusFilter.Builder().latestReport().build(), null);
+        String latestSql = latestNoCmd.sql();
+        assertTrue("Expected DISTINCT ON preserved: " + latestSql,
+                latestSql.toUpperCase(Locale.ROOT).contains("DISTINCT ON (CMDSTATUS.COMMANDID,CMDSTATUS.REPORTTIME)"));
+        assertTrue("Expected projected commandStreamID alias with DISTINCT ON: " + latestSql,
+                latestSql.contains("cmd.commandStreamID AS _oscar_cmd_stream_id"));
+        assertTrue("Expected LEFT JOIN with DISTINCT ON: " + latestSql,
+                latestSql.contains("LEFT JOIN cmd ON (cmdstatus.commandID)::bigint = cmd.id"));
+        assertTrue("Expected ORDER BY preserved with DISTINCT ON: " + latestSql,
+                latestSql.contains("ORDER BY cmdstatus.commandID, cmdstatus.reportTime DESC"));
+    }
+
+    @Test
+    public void testSqlProjectsCommandStreamIdReusingInnerJoinWhenCommandFilterPresent() {
+        QueryBuilderCommandStatusStore builder = createLinkedStatusBuilder();
+
+        CommandStatusFilter withCommandFilter = new CommandStatusFilter.Builder()
+                .withCommands(new CommandFilter.Builder()
+                        .withInternalIDs(BigId.fromLong(ID_SCOPE, 100L))
+                        .build())
+                .build();
+
+        // 1. fields == null + CommandFilter -> reuses INNER JOIN cmd, zero LEFT JOIN, single join to cmd
+        ParameterizedQuery qAll = builder.createParameterizedSelectEntriesQuery(withCommandFilter, null);
+        String sqlAll = qAll.sql();
+        assertTrue("Expected projected commandStreamID alias: " + sqlAll,
+                sqlAll.contains("cmd.commandStreamID AS _oscar_cmd_stream_id"));
+        assertTrue("Expected INNER JOIN cmd: " + sqlAll,
+                sqlAll.contains("INNER JOIN cmd ON (cmdstatus.commandID)::bigint = cmd.id"));
+        assertFalse("Must not emit duplicate LEFT JOIN when INNER JOIN cmd exists: " + sqlAll,
+                sqlAll.toUpperCase(Locale.ROOT).contains("LEFT JOIN"));
+        assertEquals("Command table must be joined exactly once: " + sqlAll,
+                1, countOccurrences(sqlAll, "JOIN cmd ON"));
+
+        // 2. fields = Set.of(COMMAND_ID) + CommandFilter -> projects _oscar_cmd_stream_id reusing existing INNER JOIN
+        ParameterizedQuery qCmdId = builder.createParameterizedSelectEntriesQuery(
+                withCommandFilter, Set.of(COMMAND_ID));
+        String sqlCmdId = qCmdId.sql();
+        assertTrue("Expected projected alias when CommandFilter already joined cmd: " + sqlCmdId,
+                sqlCmdId.contains("cmd.commandStreamID AS _oscar_cmd_stream_id"));
+        assertFalse("Must not emit LEFT JOIN when INNER JOIN cmd exists: " + sqlCmdId,
+                sqlCmdId.toUpperCase(Locale.ROOT).contains("LEFT JOIN"));
+
+        // 3. latestReport() DISTINCT ON + CommandFilter
+        CommandStatusFilter latestWithCmd = new CommandStatusFilter.Builder()
+                .withReportTime(new TemporalFilter.Builder().withLatestTime().build())
+                .withCommands(new CommandFilter.Builder()
+                        .withInternalIDs(BigId.fromLong(ID_SCOPE, 100L))
+                        .build())
+                .build();
+        ParameterizedQuery qLatest = builder.createParameterizedSelectEntriesQuery(latestWithCmd, null);
+        String sqlLatest = qLatest.sql();
+        assertTrue("Expected DISTINCT ON preserved: " + sqlLatest,
+                sqlLatest.toUpperCase(Locale.ROOT).contains("DISTINCT ON"));
+        assertTrue("Expected projected alias with DISTINCT ON + CommandFilter: " + sqlLatest,
+                sqlLatest.contains("cmd.commandStreamID AS _oscar_cmd_stream_id"));
+        assertFalse("Must not emit LEFT JOIN when CommandFilter joined cmd: " + sqlLatest,
+                sqlLatest.toUpperCase(Locale.ROOT).contains("LEFT JOIN"));
+        assertEquals(1, countOccurrences(sqlLatest, "JOIN cmd ON"));
+    }
+
+    @Test
+    public void testSqlOmitsProjectionOnCountKeyOnlyAndReverseCommandJoinQueries() {
+        QueryBuilderCommandStatusStore builder = createLinkedStatusBuilder();
+        ICommandStreamStore csStore = stubCommandStreamStore("cmdstreams");
+        ICommandStore cmdStore = stubCommandStore("cmd");
+
+        CommandStatusFilter noCmdFilter = new CommandStatusFilter.Builder()
+                .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                .build();
+        CommandStatusFilter withCmdFilter = new CommandStatusFilter.Builder()
+                .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                .withCommands(new CommandFilter.Builder()
+                        .withInternalIDs(BigId.fromLong(ID_SCOPE, 77L))
+                        .build())
+                .build();
+
+        // 1. COUNT(*) without CommandFilter -> no projection, no LEFT JOIN
+        ParameterizedQuery countNoCmd = builder.createParameterizedSelectEntriesCountQuery(noCmdFilter);
+        String countNoCmdSql = countNoCmd.sql();
+        assertTrue(countNoCmdSql.startsWith("SELECT COUNT(*) FROM cmdstatus"));
+        assertFalse("COUNT(*) must never project _oscar_cmd_stream_id: " + countNoCmdSql,
+                countNoCmdSql.contains("_oscar_cmd_stream_id"));
+        assertFalse("COUNT(*) without CommandFilter must not add LEFT JOIN: " + countNoCmdSql,
+                countNoCmdSql.toUpperCase(Locale.ROOT).contains("LEFT JOIN"));
+
+        // 2. COUNT(*) with CommandFilter -> keeps INNER JOIN, no projection, no LEFT JOIN
+        ParameterizedQuery countWithCmd = builder.createParameterizedSelectEntriesCountQuery(withCmdFilter);
+        String countWithCmdSql = countWithCmd.sql();
+        assertTrue(countWithCmdSql.startsWith("SELECT COUNT(*) FROM cmdstatus INNER JOIN cmd ON"));
+        assertFalse(countWithCmdSql.contains("_oscar_cmd_stream_id"));
+        assertFalse(countWithCmdSql.toUpperCase(Locale.ROOT).contains("LEFT JOIN"));
+
+        // 3. Key-only (SELECT id) without CommandFilter -> no projection, no LEFT JOIN
+        ParameterizedQuery keysNoCmd = builder.createParameterizedSelectKeysQuery(noCmdFilter);
+        String keysNoCmdSql = keysNoCmd.sql();
+        assertTrue("Key-only query must select only id: " + keysNoCmdSql,
+                keysNoCmdSql.startsWith("SELECT cmdstatus.id FROM cmdstatus"));
+        assertFalse(keysNoCmdSql.contains("_oscar_cmd_stream_id"));
+        assertFalse(keysNoCmdSql.toUpperCase(Locale.ROOT).contains("LEFT JOIN"));
+
+        // 4. Key-only (SELECT id) WITH CommandFilter -> keeps INNER JOIN, no projection
+        ParameterizedQuery keysWithCmd = builder.createParameterizedSelectKeysQuery(withCmdFilter);
+        String keysWithCmdSql = keysWithCmd.sql();
+        assertTrue("Key-only query with CommandFilter must select only id: " + keysWithCmdSql,
+                keysWithCmdSql.startsWith("SELECT cmdstatus.id FROM cmdstatus INNER JOIN cmd ON"));
+        assertFalse("Key-only query must never project _oscar_cmd_stream_id: " + keysWithCmdSql,
+                keysWithCmdSql.contains("_oscar_cmd_stream_id"));
+        assertFalse(keysWithCmdSql.toUpperCase(Locale.ROOT).contains("LEFT JOIN"));
+
+        // 5. Key-only via SelectEntriesCommandStatusQuery.Builder with withStatusFilter called BEFORE withOnlyId
+        String reversedOnlyIdSql = new SelectEntriesCommandStatusQuery.Builder()
+                .tableName("cmdstatus")
+                .linkTo(csStore)
+                .linkTo(cmdStore)
+                .withStatusFilter(withCmdFilter)
+                .withOnlyId()
+                .build()
+                .toQuery();
+        assertTrue(reversedOnlyIdSql.startsWith("SELECT cmdstatus.id FROM cmdstatus INNER JOIN cmd ON"));
+        assertFalse(reversedOnlyIdSql.contains("_oscar_cmd_stream_id"));
+
+        // 6. Reverse join: CommandFilter querying command table with nested CommandStatusFilter
+        QueryBuilderCommandStore cmdBuilder = new QueryBuilderCommandStore("cmd");
+        cmdBuilder.linkTo(csStore);
+        cmdBuilder.linkTo(stubCommandStatusStore("cmdstatus"));
+        CommandFilter reverseFilter = new CommandFilter.Builder()
+                .withStatus(new CommandStatusFilter.Builder()
+                        .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                        .build())
+                .build();
+        String reverseSql = cmdBuilder.createParameterizedSelectEntriesQuery(reverseFilter, null).sql();
+        assertFalse("Command query joining commandstatus must not inject _oscar_cmd_stream_id: " + reverseSql,
+                reverseSql.contains("_oscar_cmd_stream_id"));
+        assertFalse("Command query joining commandstatus must not inject LEFT JOIN: " + reverseSql,
+                reverseSql.toUpperCase(Locale.ROOT).contains("LEFT JOIN"));
+
+        // 7. LIMIT pushdown: pushed when valuePredicate == null, omitted when valuePredicate != null
+        String boundedNoPredSql = builder.createParameterizedSelectEntriesQuery(
+                new CommandStatusFilter.Builder().withLimit(25L).build(), null).sql();
+        assertTrue("Expected SQL LIMIT 25 when no Java valuePredicate: " + boundedNoPredSql,
+                boundedNoPredSql.endsWith("LIMIT 25"));
+
+        String boundedWithPredSql = builder.createParameterizedSelectEntriesQuery(
+                new CommandStatusFilter.Builder()
+                        .withLimit(25L)
+                        .withValuePredicate(status -> true)
+                        .build(),
+                null).sql();
+        assertFalse("SQL must omit LIMIT when Java valuePredicate is present: " + boundedWithPredSql,
+                boundedWithPredSql.toUpperCase(Locale.ROOT).contains("LIMIT"));
+    }
+
+    @Test
+    public void testCursorStreamingOver2500RowsWithFetchSize1000AndZeroNPlusOneLookups() throws Exception {
+        int totalRows = 2_600;
+        ICommandStreamInfo streamInfo = createTestCommandStreamInfo();
+        List<FakeStatusRow> rows = createStatusRows(totalRows, streamInfo, true, -1);
+
+        RecordingJdbcHarness harness = new RecordingJdbcHarness(rows, true, true);
+        TestableCommandStatusStore store = new TestableCommandStatusStore(harness, streamInfo);
+
+        Stream<Map.Entry<BigId, ICommandStatus>> stream =
+                store.selectEntries(new CommandStatusFilter.Builder().build(), (Set<ICommandStatusStore.CommandStatusField>) null);
+        // Lazy open: connection is not borrowed until iteration begins
+        assertEquals(0, harness.connectionsOpened.get());
+
+        Iterator<Map.Entry<BigId, ICommandStatus>> it = stream.iterator();
+        List<Map.Entry<BigId, ICommandStatus>> consumed = new ArrayList<>(totalRows);
+        for (int i = 0; i < 50; i++) {
+            assertTrue(it.hasNext());
+            consumed.add(it.next());
+        }
+        // Incremental streaming proof: only 50 rows pulled so far, NOT all 2,600 buffered upfront
+        assertEquals(50, harness.rsNextCalls.get());
+        assertEquals(1, harness.connectionsOpened.get());
+        assertEquals(ResultSet.TYPE_FORWARD_ONLY, harness.preparedResultSetType.get());
+        assertEquals(ResultSet.CONCUR_READ_ONLY, harness.preparedResultSetConcurrency.get());
+        assertEquals(PostgisStore.STREAM_FETCH_SIZE, harness.fetchSizeSet.get());
+        assertTrue("autoCommit=false must be set before executeQuery", harness.autoCommitFalseBeforeExecute.get());
+        assertTrue("fetchSize must be set before executeQuery", harness.fetchSizeBeforeExecute.get());
+
+        // Drain remaining rows without explicitly closing stream (tests exhaustion auto-close)
+        while (it.hasNext()) {
+            consumed.add(it.next());
+        }
+
+        assertEquals(totalRows, consumed.size());
+        assertEquals(totalRows + 1, harness.rsNextCalls.get());
+        assertEquals("ResultSetMetaData must be inspected once per cursor, not per row",
+                1, harness.metaDataCalls.get());
+        assertEquals("Zero N+1 getCommandStreamId lookups when _oscar_cmd_stream_id is projected",
+                0, store.fallbackStreamIdLookups.get());
+
+        // Verify inline result DataBlock deserialized properly on first, middle, and last row
+        assertInlineFeedback(consumed.get(0).getValue(), "feedback-1");
+        assertInlineFeedback(consumed.get(1_299).getValue(), "feedback-1300");
+        assertInlineFeedback(consumed.get(totalRows - 1).getValue(), "feedback-" + totalRows);
+
+        // Verify exact reverse-order resource cleanup and autoCommit restoration
+        assertEquals(
+                List.of("rs.close", "stmt.close", "conn.rollback", "conn.setAutoCommit(true)", "conn.close"),
+                harness.closeEvents);
+
+        // Verify explicit stream.close() afterwards is strictly idempotent
+        stream.close();
+        stream.close();
+        assertEquals(
+                List.of("rs.close", "stmt.close", "conn.rollback", "conn.setAutoCommit(true)", "conn.close"),
+                harness.closeEvents);
+    }
+
+    @Test
+    public void testEarlyTerminationLimitAndFindFirstCloseCursorCleanly() throws Exception {
+        ICommandStreamInfo streamInfo = createTestCommandStreamInfo();
+        List<FakeStatusRow> rows = createStatusRows(2_600, streamInfo, true, -1);
+
+        // 1. Stream.limit(5) with try-with-resources closes connection after reading only 5 rows
+        RecordingJdbcHarness limitHarness = new RecordingJdbcHarness(rows, true, true);
+        TestableCommandStatusStore limitStore = new TestableCommandStatusStore(limitHarness, streamInfo);
+        List<Map.Entry<BigId, ICommandStatus>> firstFive;
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     limitStore.selectEntries(new CommandStatusFilter.Builder().build(), (Set<ICommandStatusStore.CommandStatusField>) null)) {
+            firstFive = s.limit(5).toList();
+        }
+        assertEquals(5, firstFive.size());
+        assertEquals(5, limitHarness.rsNextCalls.get());
+        assertEquals(0, limitStore.fallbackStreamIdLookups.get());
+        assertEquals(
+                List.of("rs.close", "stmt.close", "conn.rollback", "conn.setAutoCommit(true)", "conn.close"),
+                limitHarness.closeEvents);
+
+        // 2. Stream.findFirst() with try-with-resources reads only 1 row and closes cleanly
+        RecordingJdbcHarness firstHarness = new RecordingJdbcHarness(rows, true, true);
+        TestableCommandStatusStore firstStore = new TestableCommandStatusStore(firstHarness, streamInfo);
+        Optional<Map.Entry<BigId, ICommandStatus>> first;
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     firstStore.selectEntries(new CommandStatusFilter.Builder().build(), (Set<ICommandStatusStore.CommandStatusField>) null)) {
+            first = s.findFirst();
+        }
+        assertTrue(first.isPresent());
+        assertEquals(1L, first.get().getKey().getIdAsLong());
+        assertEquals(1, firstHarness.rsNextCalls.get());
+        assertEquals(
+                List.of("rs.close", "stmt.close", "conn.rollback", "conn.setAutoCommit(true)", "conn.close"),
+                firstHarness.closeEvents);
+
+        // 3. filter.withLimit(5) combined with Java valuePredicate (accepting every 3rd row)
+        //    streams until 5 matching entries are emitted and auto-closes even without try-with-resources
+        RecordingJdbcHarness predHarness = new RecordingJdbcHarness(rows, true, true);
+        TestableCommandStatusStore predStore = new TestableCommandStatusStore(predHarness, streamInfo);
+        CommandStatusFilter predFilter = new CommandStatusFilter.Builder()
+                .withLimit(5L)
+                .withValuePredicate(status -> status.getCommandID().getIdAsLong() % 3L == 0L)
+                .build();
+        List<Map.Entry<BigId, ICommandStatus>> predMatched = predStore.selectEntries(predFilter, (Set<ICommandStatusStore.CommandStatusField>) null).toList();
+        assertEquals(5, predMatched.size());
+        assertEquals(List.of(3L, 6L, 9L, 12L, 15L),
+                predMatched.stream().map(e -> e.getValue().getCommandID().getIdAsLong()).toList());
+        assertEquals(15, predHarness.rsNextCalls.get());
+        assertEquals(
+                List.of("rs.close", "stmt.close", "conn.rollback", "conn.setAutoCommit(true)", "conn.close"),
+                predHarness.closeEvents);
+
+        // 4. filter.withLimit(0) short-circuits without borrowing a connection
+        RecordingJdbcHarness zeroHarness = new RecordingJdbcHarness(rows, true, true);
+        TestableCommandStatusStore zeroStore = new TestableCommandStatusStore(zeroHarness, streamInfo);
+        List<Map.Entry<BigId, ICommandStatus>> empty = zeroStore.selectEntries(
+                new CommandStatusFilter.Builder().withLimit(0L).build(), (Set<ICommandStatusStore.CommandStatusField>) null).toList();
+        assertTrue(empty.isEmpty());
+        assertEquals(0, zeroHarness.connectionsOpened.get());
+    }
+
+    @Test
+    public void testFallbackCommandStreamLookupOnlyWhenProjectedColumnAbsentOrNull() throws Exception {
+        ICommandStreamInfo streamInfo = createTestCommandStreamInfo();
+
+        // Subcase A: _oscar_cmd_stream_id column absent from ResultSetMetaData -> falls back per row
+        List<FakeStatusRow> rowsNoCol = createStatusRows(3, streamInfo, false, -1);
+        RecordingJdbcHarness harnessNoCol = new RecordingJdbcHarness(rowsNoCol, false, true);
+        TestableCommandStatusStore storeNoCol = new TestableCommandStatusStore(harnessNoCol, streamInfo);
+        List<Map.Entry<BigId, ICommandStatus>> resultsNoCol =
+                storeNoCol.selectEntries(new CommandStatusFilter.Builder().build(), (Set<ICommandStatusStore.CommandStatusField>) null).toList();
+        assertEquals(3, resultsNoCol.size());
+        assertEquals(3, storeNoCol.fallbackStreamIdLookups.get());
+        assertInlineFeedback(resultsNoCol.get(1).getValue(), "feedback-2");
+
+        // Subcase B: _oscar_cmd_stream_id column present, NULL only on row index 1 (second row)
+        List<FakeStatusRow> rowsOneNull = createStatusRows(3, streamInfo, true, 1);
+        RecordingJdbcHarness harnessOneNull = new RecordingJdbcHarness(rowsOneNull, true, true);
+        TestableCommandStatusStore storeOneNull = new TestableCommandStatusStore(harnessOneNull, streamInfo);
+        List<Map.Entry<BigId, ICommandStatus>> resultsOneNull =
+                storeOneNull.selectEntries(new CommandStatusFilter.Builder().build(), (Set<ICommandStatusStore.CommandStatusField>) null).toList();
+        assertEquals(3, resultsOneNull.size());
+        assertEquals("Fallback lookup must fire ONLY for the single row with NULL _oscar_cmd_stream_id",
+                1, storeOneNull.fallbackStreamIdLookups.get());
+        assertInlineFeedback(resultsOneNull.get(0).getValue(), "feedback-1");
+        assertInlineFeedback(resultsOneNull.get(1).getValue(), "feedback-2");
+        assertInlineFeedback(resultsOneNull.get(2).getValue(), "feedback-3");
+    }
+
+    @Test
+    public void testExceptionDuringSetupOrIterationClosesResourcesAndRestoresAutoCommit() throws Exception {
+        ICommandStreamInfo streamInfo = createTestCommandStreamInfo();
+        List<FakeStatusRow> rows = createStatusRows(10, streamInfo, true, -1);
+
+        // Subcase A: SQLException on executeQuery -> statement closed, rollback, autoCommit restored, conn closed
+        RecordingJdbcHarness execFailHarness = new RecordingJdbcHarness(rows, true, true);
+        execFailHarness.failOnExecuteQuery = new SQLException("simulated executeQuery failure");
+        TestableCommandStatusStore execFailStore = new TestableCommandStatusStore(execFailHarness, streamInfo);
+        assertThrows(RuntimeException.class, () ->
+                execFailStore.selectEntries(new CommandStatusFilter.Builder().build(), (Set<ICommandStatusStore.CommandStatusField>) null).toList());
+        assertEquals(
+                List.of("stmt.close", "conn.rollback", "conn.setAutoCommit(true)", "conn.close"),
+                execFailHarness.closeEvents);
+
+        // Subcase B: SQLException mid-iteration on rs.next() -> full reverse-order cleanup
+        RecordingJdbcHarness nextFailHarness = new RecordingJdbcHarness(rows, true, true);
+        nextFailHarness.failOnRsNextAtCall = 3;
+        TestableCommandStatusStore nextFailStore = new TestableCommandStatusStore(nextFailHarness, streamInfo);
+        assertThrows(RuntimeException.class, () ->
+                nextFailStore.selectEntries(new CommandStatusFilter.Builder().build(), (Set<ICommandStatusStore.CommandStatusField>) null).toList());
+        assertEquals(
+                List.of("rs.close", "stmt.close", "conn.rollback", "conn.setAutoCommit(true)", "conn.close"),
+                nextFailHarness.closeEvents);
+
+        // Subcase C: RuntimeException thrown by valuePredicate -> full reverse-order cleanup
+        RecordingJdbcHarness predFailHarness = new RecordingJdbcHarness(rows, true, true);
+        TestableCommandStatusStore predFailStore = new TestableCommandStatusStore(predFailHarness, streamInfo);
+        CommandStatusFilter throwingPredFilter = new CommandStatusFilter.Builder()
+                .withValuePredicate(status -> {
+                    if (status.getCommandID().getIdAsLong() == 2L) {
+                        throw new IllegalStateException("predicate boom");
+                    }
+                    return true;
+                })
+                .build();
+        assertThrows(IllegalStateException.class, () ->
+                predFailStore.selectEntries(throwingPredFilter, (Set<ICommandStatusStore.CommandStatusField>) null).toList());
+        assertEquals(
+                List.of("rs.close", "stmt.close", "conn.rollback", "conn.setAutoCommit(true)", "conn.close"),
+                predFailHarness.closeEvents);
+
+        // Subcase D: Connection starting with autoCommit=false restores autoCommit=false on close
+        RecordingJdbcHarness nonAutoHarness = new RecordingJdbcHarness(rows.subList(0, 2), true, false);
+        TestableCommandStatusStore nonAutoStore = new TestableCommandStatusStore(nonAutoHarness, streamInfo);
+        List<Map.Entry<BigId, ICommandStatus>> two =
+                nonAutoStore.selectEntries(new CommandStatusFilter.Builder().build(), (Set<ICommandStatusStore.CommandStatusField>) null).toList();
+        assertEquals(2, two.size());
+        assertEquals(
+                List.of("rs.close", "stmt.close", "conn.rollback", "conn.setAutoCommit(false)", "conn.close"),
+                nonAutoHarness.closeEvents);
+    }
+
+    private static ICommandStreamInfo createTestCommandStreamInfo() {
+        SWEHelper fac = new SWEHelper();
+        var paramDesc = fac.createRecord()
+                .name("adjudicationControl")
+                .addField("feedback", fac.createText())
+                .build();
+        var resDesc = fac.createRecord()
+                .name("result")
+                .addField("username", fac.createText())
+                .addField("feedback", fac.createText())
+                .build();
+        return new CommandStreamInfo.Builder()
+                .withName("adjudicationControl")
+                .withRecordDescription(paramDesc)
+                .withRecordEncoding(new TextEncodingImpl())
+                .withResultDescription(resDesc)
+                .withResultEncoding(new TextEncodingImpl())
+                .withSystem(new FeatureId(BigId.fromLong(ID_SCOPE, 2L), "urn:osh:system:lane:test-stream"))
+                .build();
+    }
+
+    private static List<FakeStatusRow> createStatusRows(
+            int count,
+            ICommandStreamInfo streamInfo,
+            boolean includeProjectedStreamId,
+            int nullProjectedStreamIdIndex) throws Exception {
+        List<FakeStatusRow> rows = new ArrayList<>(count);
+        Instant base = Instant.parse("2026-06-01T00:00:00Z");
+        for (int i = 0; i < count; i++) {
+            long rowId = i + 1L;
+            var block = streamInfo.getResultStructure().createDataBlock();
+            block.setStringValue(0, "operator1");
+            block.setStringValue(1, "feedback-" + rowId);
+            String json = SerializerUtils.writeICommandResultJson(CommandResult.withData(block), streamInfo);
+            Long projectedStreamId = (!includeProjectedStreamId || i == nullProjectedStreamIdIndex)
+                    ? null
+                    : STREAM_ID;
+            rows.add(new FakeStatusRow(
+                    rowId,
+                    rowId,
+                    100,
+                    Timestamp.from(base.plusSeconds(rowId)),
+                    ICommandStatus.CommandStatusCode.COMPLETED.name(),
+                    "msg-" + rowId,
+                    json,
+                    projectedStreamId));
+        }
+        return rows;
+    }
+
+    private static void assertInlineFeedback(ICommandStatus status, String expectedFeedback) {
+        ICommandResult result = status.getResult();
+        assertNotNull("Expected deserialized command result", result);
+        assertNotNull("Expected inline records", result.getInlineRecords());
+        assertFalse("Expected non-empty inline records", result.getInlineRecords().isEmpty());
+        assertEquals(expectedFeedback, result.getInlineRecords().iterator().next().getStringValue(1));
+    }
+
+    private record FakeStatusRow(
+            long id,
+            long commandId,
+            int progress,
+            Timestamp reportTime,
+            String statusCode,
+            String message,
+            String resultJson,
+            Long projectedCommandStreamId) {}
+
+    private static final class TestableCommandStatusStore extends PostgisCommandStatusStore {
+        private final RecordingJdbcHarness harness;
+        private final ICommandStreamInfo streamInfo;
+        final AtomicInteger fallbackStreamIdLookups = new AtomicInteger();
+
+        TestableCommandStatusStore(RecordingJdbcHarness harness, ICommandStreamInfo streamInfo) {
+            super(null, ID_SCOPE, IdProviderType.SEQUENTIAL, createLinkedStatusBuilder(), false);
+            this.harness = harness;
+            this.streamInfo = streamInfo;
+        }
+
+        @Override
+        protected Connection openCursorConnection() {
+            return harness.openConnection();
+        }
+
+        @Override
+        protected BigId resolveCommandStreamIdFallback(BigId commandId) {
+            fallbackStreamIdLookups.incrementAndGet();
+            return BigId.fromLong(ID_SCOPE, STREAM_ID);
+        }
+
+        @Override
+        protected ICommandStreamInfo resolveCommandStreamInfo(BigId commandStreamId) {
+            if (commandStreamId != null && commandStreamId.getIdAsLong() == STREAM_ID) {
+                return streamInfo;
+            }
+            return null;
+        }
+
+        @Override
+        protected int commandStreamIdScope() {
+            return ID_SCOPE;
+        }
+    }
+
+    private static final class RecordingJdbcHarness {
+        private final List<FakeStatusRow> rows;
+        private final boolean includeProjectedCol;
+        private final boolean initialAutoCommit;
+
+        SQLException failOnExecuteQuery;
+        int failOnRsNextAtCall = -1;
+
+        final AtomicInteger connectionsOpened = new AtomicInteger();
+        final AtomicInteger preparedResultSetType = new AtomicInteger(-1);
+        final AtomicInteger preparedResultSetConcurrency = new AtomicInteger(-1);
+        final AtomicInteger fetchSizeSet = new AtomicInteger(-1);
+        final AtomicBoolean autoCommitFalseBeforeExecute = new AtomicBoolean();
+        final AtomicBoolean fetchSizeBeforeExecute = new AtomicBoolean();
+        final AtomicInteger metaDataCalls = new AtomicInteger();
+        final AtomicInteger rsNextCalls = new AtomicInteger();
+        final AtomicReference<String> lastSql = new AtomicReference<>();
+        final List<String> closeEvents = new ArrayList<>();
+
+        RecordingJdbcHarness(List<FakeStatusRow> rows, boolean includeProjectedCol, boolean initialAutoCommit) {
+            this.rows = rows;
+            this.includeProjectedCol = includeProjectedCol;
+            this.initialAutoCommit = initialAutoCommit;
+        }
+
+        Connection openConnection() {
+            connectionsOpened.incrementAndGet();
+            AtomicBoolean autoCommit = new AtomicBoolean(initialAutoCommit);
+            AtomicBoolean executeCalled = new AtomicBoolean(false);
+            AtomicBoolean connClosed = new AtomicBoolean(false);
+
+            List<String> columnLabels = includeProjectedCol
+                    ? List.of("id", "commandid", "progress", "reporttime", "statuscode", "executiontime", "message", "result", "_oscar_cmd_stream_id")
+                    : List.of("id", "commandid", "progress", "reporttime", "statuscode", "executiontime", "message", "result");
+
+            ResultSetMetaData metaData = (ResultSetMetaData) Proxy.newProxyInstance(
+                    ResultSetMetaData.class.getClassLoader(),
+                    new Class<?>[]{ResultSetMetaData.class},
+                    (proxy, method, args) -> switch (method.getName()) {
+                        case "getColumnCount" -> columnLabels.size();
+                        case "getColumnLabel", "getColumnName" -> columnLabels.get((Integer) args[0] - 1);
+                        default -> throw new UnsupportedOperationException(method.getName());
+                    });
+
+            return (Connection) Proxy.newProxyInstance(
+                    Connection.class.getClassLoader(),
+                    new Class<?>[]{Connection.class},
+                    (connProxy, method, args) -> switch (method.getName()) {
+                        case "getAutoCommit" -> autoCommit.get();
+                        case "setAutoCommit" -> {
+                            boolean value = (Boolean) args[0];
+                            autoCommit.set(value);
+                            if (executeCalled.get() || connClosed.get() || closeEvents.contains("stmt.close")) {
+                                closeEvents.add("conn.setAutoCommit(" + value + ")");
+                            }
+                            yield null;
+                        }
+                        case "prepareStatement" -> {
+                            lastSql.set((String) args[0]);
+                            if (args.length >= 3) {
+                                preparedResultSetType.set((Integer) args[1]);
+                                preparedResultSetConcurrency.set((Integer) args[2]);
+                            }
+                            yield createPreparedStatement(metaData, autoCommit, executeCalled);
+                        }
+                        case "rollback" -> {
+                            closeEvents.add("conn.rollback");
+                            yield null;
+                        }
+                        case "close" -> {
+                            connClosed.set(true);
+                            closeEvents.add("conn.close");
+                            yield null;
+                        }
+                        case "isClosed" -> connClosed.get();
+                        default -> throw new UnsupportedOperationException(method.getName());
+                    });
+        }
+
+        private PreparedStatement createPreparedStatement(
+                ResultSetMetaData metaData,
+                AtomicBoolean autoCommit,
+                AtomicBoolean executeCalled) {
+            AtomicBoolean stmtClosed = new AtomicBoolean(false);
+            return (PreparedStatement) Proxy.newProxyInstance(
+                    PreparedStatement.class.getClassLoader(),
+                    new Class<?>[]{PreparedStatement.class},
+                    (stmtProxy, method, args) -> switch (method.getName()) {
+                        case "setFetchSize" -> {
+                            fetchSizeSet.set((Integer) args[0]);
+                            yield null;
+                        }
+                        case "setObject" -> null;
+                        case "executeQuery" -> {
+                            executeCalled.set(true);
+                            autoCommitFalseBeforeExecute.set(!autoCommit.get());
+                            fetchSizeBeforeExecute.set(fetchSizeSet.get() == PostgisStore.STREAM_FETCH_SIZE);
+                            if (failOnExecuteQuery != null) {
+                                throw failOnExecuteQuery;
+                            }
+                            yield createResultSet(metaData);
+                        }
+                        case "close" -> {
+                            stmtClosed.set(true);
+                            closeEvents.add("stmt.close");
+                            yield null;
+                        }
+                        case "isClosed" -> stmtClosed.get();
+                        default -> throw new UnsupportedOperationException(method.getName());
+                    });
+        }
+
+        private ResultSet createResultSet(ResultSetMetaData metaData) {
+            AtomicInteger cursorIndex = new AtomicInteger(-1);
+            AtomicBoolean wasNull = new AtomicBoolean(false);
+            AtomicBoolean rsClosed = new AtomicBoolean(false);
+
+            return (ResultSet) Proxy.newProxyInstance(
+                    ResultSet.class.getClassLoader(),
+                    new Class<?>[]{ResultSet.class},
+                    (rsProxy, method, args) -> {
+                        switch (method.getName()) {
+                            case "getMetaData":
+                                metaDataCalls.incrementAndGet();
+                                return metaData;
+                            case "next": {
+                                int call = rsNextCalls.incrementAndGet();
+                                if (failOnRsNextAtCall > 0 && call == failOnRsNextAtCall) {
+                                    throw new SQLException("simulated rs.next failure at call " + call);
+                                }
+                                int nextIdx = cursorIndex.incrementAndGet();
+                                return nextIdx < rows.size();
+                            }
+                            case "wasNull":
+                                return wasNull.get();
+                            case "close":
+                                rsClosed.set(true);
+                                closeEvents.add("rs.close");
+                                return null;
+                            case "isClosed":
+                                return rsClosed.get();
+                            case "getLong": {
+                                FakeStatusRow row = rows.get(cursorIndex.get());
+                                int col = (Integer) args[0];
+                                if (col == 1) {
+                                    wasNull.set(false);
+                                    return row.id();
+                                } else if (col == 2) {
+                                    wasNull.set(false);
+                                    return row.commandId();
+                                } else if (col == 9 && includeProjectedCol) {
+                                    if (row.projectedCommandStreamId() == null) {
+                                        wasNull.set(true);
+                                        return 0L;
+                                    }
+                                    wasNull.set(false);
+                                    return row.projectedCommandStreamId();
+                                }
+                                throw new SQLException("Unexpected getLong column index: " + col);
+                            }
+                            case "getInt": {
+                                FakeStatusRow row = rows.get(cursorIndex.get());
+                                int col = (Integer) args[0];
+                                if (col == 3) {
+                                    wasNull.set(false);
+                                    return row.progress();
+                                }
+                                throw new SQLException("Unexpected getInt column index: " + col);
+                            }
+                            case "getTimestamp": {
+                                FakeStatusRow row = rows.get(cursorIndex.get());
+                                int col = (Integer) args[0];
+                                if (col == 4) {
+                                    wasNull.set(row.reportTime() == null);
+                                    return row.reportTime();
+                                }
+                                throw new SQLException("Unexpected getTimestamp column index: " + col);
+                            }
+                            case "getString": {
+                                FakeStatusRow row = rows.get(cursorIndex.get());
+                                int col = (Integer) args[0];
+                                if (col == 5) {
+                                    wasNull.set(row.statusCode() == null);
+                                    return row.statusCode();
+                                } else if (col == 7) {
+                                    wasNull.set(row.message() == null);
+                                    return row.message();
+                                } else if (col == 8) {
+                                    wasNull.set(row.resultJson() == null);
+                                    return row.resultJson();
+                                }
+                                throw new SQLException("Unexpected getString column index: " + col);
+                            }
+                            case "getObject": {
+                                int col = (Integer) args[0];
+                                if (col == 6) {
+                                    wasNull.set(true);
+                                    return null;
+                                }
+                                throw new SQLException("Unexpected getObject column index: " + col);
+                            }
+                            default:
+                                throw new UnsupportedOperationException(method.getName());
+                        }
+                    });
+        }
+    }
+}

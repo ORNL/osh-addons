@@ -16,6 +16,7 @@ package org.sensorhub.impl.datastore.postgis.builder;
 
 import org.sensorhub.api.datastore.command.CommandStatusFilter;
 import org.sensorhub.api.datastore.command.ICommandStatusStore;
+import org.sensorhub.impl.datastore.postgis.builder.filter.command.SelectCommandStatusFilterQuery;
 import org.sensorhub.impl.datastore.postgis.builder.query.command.SelectEntriesCommandStatusQuery;
 
 import java.util.Set;
@@ -24,6 +25,7 @@ import static org.sensorhub.api.datastore.command.ICommandStatusStore.CommandSta
 
 public class QueryBuilderCommandStatusStore extends QueryBuilder {
     public final static String COMMAND_TABLE_NAME = "commandstatus";
+    public static final String PROJECTED_COMMAND_STREAM_ID_COLUMN = SelectCommandStatusFilterQuery.COMMAND_STREAM_ID_ALIAS;
 
     protected static final String PROGRESS = "progress";
     protected static final String MESSAGE = "message";
@@ -80,14 +82,44 @@ public class QueryBuilderCommandStatusStore extends QueryBuilder {
     }
 
     public ParameterizedQuery createParameterizedSelectEntriesQuery(CommandStatusFilter filter, Set<ICommandStatusStore.CommandStatusField> fields) {
-        SelectEntriesCommandStatusQuery selectEntriesCommandStatusQuery = new SelectEntriesCommandStatusQuery.Builder()
+        SelectEntriesCommandStatusQuery.Builder builder = new SelectEntriesCommandStatusQuery.Builder()
                 .tableName(this.getStoreTableName())
                 .linkTo(this.systemStore)
                 .linkTo(this.commandStreamStore)
                 .linkTo(this.commandStore)
-                .withStatusFilter(filter)
                 .withFields(fields)
-                .build();
-        return selectEntriesCommandStatusQuery.toParameterizedQuery();
+                .withStatusFilter(filter);
+        if (filter != null && filter.getValuePredicate() == null && filter.getLimit() >= 0) {
+            builder.withLimit(filter.getLimit());
+        }
+        return builder.build().toParameterizedQuery();
+    }
+
+    public ParameterizedQuery createParameterizedSelectKeysQuery(CommandStatusFilter filter) {
+        SelectEntriesCommandStatusQuery.Builder builder = new SelectEntriesCommandStatusQuery.Builder()
+                .tableName(this.getStoreTableName())
+                .linkTo(this.systemStore)
+                .linkTo(this.commandStreamStore)
+                .linkTo(this.commandStore)
+                .withOnlyId()
+                .withStatusFilter(filter);
+        if (filter != null && filter.getValuePredicate() == null && filter.getLimit() >= 0) {
+            builder.withLimit(filter.getLimit());
+        }
+        return builder.build().toParameterizedQuery();
+    }
+
+    public ParameterizedQuery createParameterizedSelectEntriesCountQuery(CommandStatusFilter filter) {
+        SelectEntriesCommandStatusQuery.Builder builder = new SelectEntriesCommandStatusQuery.Builder()
+                .tableName(this.getStoreTableName())
+                .linkTo(this.systemStore)
+                .linkTo(this.commandStreamStore)
+                .linkTo(this.commandStore)
+                .withFields(null)
+                .withStatusFilter(filter);
+        if (filter != null && filter.getValuePredicate() == null && filter.getLimit() >= 0) {
+            builder.withLimit(filter.getLimit());
+        }
+        return builder.build().toParameterizedCountQuery();
     }
 }

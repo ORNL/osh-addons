@@ -17,11 +17,15 @@ package org.sensorhub.impl.datastore.postgis.builder.filter.command;
 import org.sensorhub.api.datastore.TemporalFilter;
 import org.sensorhub.api.datastore.command.CommandFilter;
 import org.sensorhub.api.datastore.command.CommandStatusFilter;
+import org.sensorhub.api.datastore.command.ICommandStore;
 import org.sensorhub.impl.datastore.postgis.builder.generator.SelectFilterQueryGenerator;
 import org.sensorhub.impl.datastore.postgis.utils.PostgisUtils;
 import org.vast.util.Asserts;
 
+import java.util.List;
+
 public class SelectCommandStatusFilterQuery extends BaseCommandStatusFilterQuery<SelectFilterQueryGenerator> {
+    public static final String COMMAND_STREAM_ID_ALIAS = "_oscar_cmd_stream_id";
 
     public SelectCommandStatusFilterQuery(String tableName, SelectFilterQueryGenerator filterQueryGenerator) {
         super(tableName, filterQueryGenerator);
@@ -29,7 +33,49 @@ public class SelectCommandStatusFilterQuery extends BaseCommandStatusFilterQuery
 
     public SelectFilterQueryGenerator build(CommandStatusFilter filter) {
         filterQueryGenerator = super.build(filter);
+        projectCommandStreamIdIfApplicable();
         return filterQueryGenerator;
+    }
+
+    /**
+     * Projects {@code <commandTable>.commandStreamID AS _oscar_cmd_stream_id} onto
+     * root {@code commandstatus} entry queries so status result deserialization
+     * avoids per-row N+1 lookups against the command store. Reuses an existing
+     * {@code INNER JOIN} when a {@link CommandFilter} joined the command table,
+     * adds a projection-only {@code LEFT JOIN} only when {@code result} is in the
+     * selected columns, and omits the projection on key-only ({@code SELECT id})
+     * and non-root joined queries.
+     */
+    public void projectCommandStreamIdIfApplicable() {
+        if (this.commandTableName == null || this.commandTableName.isBlank()) {
+            return;
+        }
+        if (this.tableName == null || !this.tableName.equals(this.filterQueryGenerator.getTableName())) {
+            return;
+        }
+        List<String> selectFields = this.filterQueryGenerator.getSelectFields();
+        if (isKeyOnlySelect(selectFields)) {
+            return;
+        }
+        boolean commandTableAlreadyJoined = this.filterQueryGenerator.hasInnerJoinOnTable(this.commandTableName);
+        boolean includesResult = selectFields != null && (selectFields.isEmpty()
+                || selectFields.contains("*")
+                || selectFields.stream().anyMatch(f -> "result".equalsIgnoreCase(f)));
+        if (!commandTableAlreadyJoined && !includesResult) {
+            return;
+        }
+        if (!commandTableAlreadyJoined) {
+            this.filterQueryGenerator.addProjectionLeftJoin(
+                    this.commandTableName + " ON (" + this.tableName + ".commandID)::bigint = " + this.commandTableName + ".id");
+        }
+        this.filterQueryGenerator.addSelectExpression(
+                this.commandTableName + "." + ICommandStore.CommandField.COMMANDSTREAM_ID + " AS " + COMMAND_STREAM_ID_ALIAS);
+    }
+
+    private static boolean isKeyOnlySelect(List<String> selectFields) {
+        return selectFields != null
+                && selectFields.size() == 1
+                && "id".equalsIgnoreCase(selectFields.get(0));
     }
 
     protected void handleReportTimeFilter(TemporalFilter temporalFilter) {

@@ -26,7 +26,17 @@ public class SelectFilterQueryGenerator extends FilterQueryGenerator {
     protected List<String> distinct;
     protected List<String> innerJoin;
     protected List<String> prioritizedInnerJoins;
+    protected List<String> extraSelectExpressions;
+    protected List<String> projectionLeftJoins;
     protected boolean parentTableOnly;
+
+    public String getTableName() {
+        return this.tableName;
+    }
+
+    public List<String> getSelectFields() {
+        return this.selectFields;
+    }
 
     public void setParentTableOnly(boolean parentTableOnly) {
         this.parentTableOnly = parentTableOnly;
@@ -51,6 +61,9 @@ public class SelectFilterQueryGenerator extends FilterQueryGenerator {
             } else {
                 sb.append(" ").append(this.tableName).append(".* ");
             }
+            if (this.extraSelectExpressions != null && !this.extraSelectExpressions.isEmpty()) {
+                sb.append(", ").append(String.join(", ", this.extraSelectExpressions));
+            }
 
             sb.append(fromClause());
         }
@@ -66,6 +79,10 @@ public class SelectFilterQueryGenerator extends FilterQueryGenerator {
             // add Inner join and its corresponding conditions
             sb.append(" INNER JOIN ");
             sb.append(this.innerJoin.stream().collect(Collectors.joining(" INNER JOIN ")));
+        }
+        if (this.selectFields != null && this.projectionLeftJoins != null && !this.projectionLeftJoins.isEmpty()) {
+            sb.append(" LEFT JOIN ");
+            sb.append(String.join(" LEFT JOIN ", this.projectionLeftJoins));
         }
         // check WHERE clause
         if (this.addConditions != null && !this.addConditions.isEmpty()) {
@@ -194,6 +211,84 @@ public class SelectFilterQueryGenerator extends FilterQueryGenerator {
             this.prioritizedInnerJoins = new ArrayList<>();
         }
         this.prioritizedInnerJoins.add(innerJoin);
+    }
+
+    /**
+     * Appends a raw projection expression to {@link #toQuery()} (never emitted
+     * by {@link #toCountQuery()}). Duplicate expressions are ignored.
+     */
+    public void addSelectExpression(String expression) {
+        if (expression == null || expression.isBlank()) {
+            return;
+        }
+        if (this.extraSelectExpressions == null) {
+            this.extraSelectExpressions = new ArrayList<>();
+        }
+        if (!this.extraSelectExpressions.contains(expression)) {
+            this.extraSelectExpressions.add(expression);
+        }
+    }
+
+    /**
+     * Appends a projection-only {@code LEFT JOIN} clause to {@link #toQuery()}
+     * (omitted from {@link #toCountQuery()} so count queries avoid unnecessary
+     * lookup joins). Duplicate clauses are ignored.
+     */
+    public void addProjectionLeftJoin(String leftJoin) {
+        if (leftJoin == null || leftJoin.isBlank()) {
+            return;
+        }
+        if (this.projectionLeftJoins == null) {
+            this.projectionLeftJoins = new ArrayList<>();
+        }
+        if (!this.projectionLeftJoins.contains(leftJoin)) {
+            this.projectionLeftJoins.add(leftJoin);
+        }
+    }
+
+    /**
+     * Clears any projection-only select expressions and {@code LEFT JOIN}s
+     * (used for key-only {@code SELECT id} queries or before recomputing
+     * projections once selected fields are finalized).
+     */
+    public void clearProjections() {
+        this.extraSelectExpressions = null;
+        this.projectionLeftJoins = null;
+    }
+
+    /**
+     * Returns whether an existing {@code JOIN} or {@code INNER JOIN} clause
+     * already references {@code table} as its leading table token.
+     */
+    public boolean hasInnerJoinOnTable(String table) {
+        if (table == null || table.isBlank()) {
+            return false;
+        }
+        return containsTableJoin(this.prioritizedInnerJoins, table)
+                || containsTableJoin(this.joins, table)
+                || containsTableJoin(this.innerJoin, table);
+    }
+
+    private static boolean containsTableJoin(List<String> joinClauses, String table) {
+        if (joinClauses == null || joinClauses.isEmpty()) {
+            return false;
+        }
+        int tableLen = table.length();
+        for (String clause : joinClauses) {
+            if (clause == null) {
+                continue;
+            }
+            String trimmed = clause.trim();
+            if (trimmed.equalsIgnoreCase(table)) {
+                return true;
+            }
+            if (trimmed.length() > tableLen
+                    && trimmed.regionMatches(true, 0, table, 0, tableLen)
+                    && Character.isWhitespace(trimmed.charAt(tableLen))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     protected void checkInnerJoin() {
