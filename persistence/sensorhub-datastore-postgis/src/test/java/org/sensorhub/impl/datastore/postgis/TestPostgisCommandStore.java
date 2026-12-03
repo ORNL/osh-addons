@@ -819,5 +819,135 @@ public class TestPostgisCommandStore extends AbstractTestCommandStore<PostgisCom
                      statusStore.selectEntriesMatchingResultText(latestScoped, "EGHU3972694", true, 10)) {
             assertEquals(expectedLatestCount, s.count());
         }
+
+        // 10. Live pgJDBC verification: selectEntriesMatchingResultText runs in non-cursor mode
+        //     (autoCommit stays true, setFetchSize is never called, JDBC Array is freed and Connection closed)
+        //     while standard selectEntries retains cursor mode (setAutoCommit(false) + STREAM_FETCH_SIZE).
+        var setAutoCommitCalls = new java.util.concurrent.atomic.AtomicInteger();
+        var setFetchSizeCalls = new java.util.concurrent.atomic.AtomicInteger();
+        var lastFetchSize = new java.util.concurrent.atomic.AtomicInteger(-1);
+        var autoCommitAtExecute = new java.util.concurrent.atomic.AtomicBoolean(false);
+        var arraysCreated = new java.util.concurrent.atomic.AtomicInteger();
+        var arraysFreed = new java.util.concurrent.atomic.AtomicInteger();
+        var rollbackCalls = new java.util.concurrent.atomic.AtomicInteger();
+        var connectionsClosed = new java.util.concurrent.atomic.AtomicInteger();
+        var arrayUnwrap = new java.util.IdentityHashMap<java.sql.Array, java.sql.Array>();
+
+        PostgisCommandStatusStore observingStore = new PostgisCommandStatusStore(
+                postgisCommandStore,
+                DATABASE_NUM,
+                IdProviderType.UID_HASH,
+                new org.sensorhub.impl.datastore.postgis.builder.QueryBuilderCommandStatusStore(),
+                false) {
+            @Override
+            protected java.sql.Connection openCursorConnection() {
+                try {
+                    java.sql.Connection realConn = java.sql.DriverManager.getConnection(
+                            "jdbc:postgresql://" + url + "/" + DB_NAME, login, password);
+                    return (java.sql.Connection) java.lang.reflect.Proxy.newProxyInstance(
+                            java.sql.Connection.class.getClassLoader(),
+                            new Class<?>[]{java.sql.Connection.class},
+                            (connProxy, method, args) -> {
+                                try {
+                                    switch (method.getName()) {
+                                        case "setAutoCommit" -> setAutoCommitCalls.incrementAndGet();
+                                        case "rollback" -> rollbackCalls.incrementAndGet();
+                                        case "close" -> connectionsClosed.incrementAndGet();
+                                        case "createArrayOf" -> {
+                                            java.sql.Array realArr = (java.sql.Array) method.invoke(realConn, args);
+                                            arraysCreated.incrementAndGet();
+                                            java.sql.Array arrProxy = (java.sql.Array) java.lang.reflect.Proxy.newProxyInstance(
+                                                    java.sql.Array.class.getClassLoader(),
+                                                    new Class<?>[]{java.sql.Array.class},
+                                                    (ap, am, aargs) -> {
+                                                        try {
+                                                            if ("free".equals(am.getName())) {
+                                                                arraysFreed.incrementAndGet();
+                                                            }
+                                                            return am.invoke(realArr, aargs);
+                                                        } catch (java.lang.reflect.InvocationTargetException ite) {
+                                                            throw ite.getTargetException();
+                                                        }
+                                                    });
+                                            synchronized (arrayUnwrap) {
+                                                arrayUnwrap.put(arrProxy, realArr);
+                                            }
+                                            return arrProxy;
+                                        }
+                                        case "prepareStatement" -> {
+                                            java.sql.PreparedStatement realStmt =
+                                                    (java.sql.PreparedStatement) method.invoke(realConn, args);
+                                            return java.lang.reflect.Proxy.newProxyInstance(
+                                                    java.sql.PreparedStatement.class.getClassLoader(),
+                                                    new Class<?>[]{java.sql.PreparedStatement.class},
+                                                    (sp, sm, sargs) -> {
+                                                        try {
+                                                            if ("setFetchSize".equals(sm.getName())) {
+                                                                setFetchSizeCalls.incrementAndGet();
+                                                                lastFetchSize.set((Integer) sargs[0]);
+                                                            } else if ("setArray".equals(sm.getName()) && sargs[1] instanceof java.sql.Array arrArg) {
+                                                                java.sql.Array raw;
+                                                                synchronized (arrayUnwrap) {
+                                                                    raw = arrayUnwrap.getOrDefault(arrArg, arrArg);
+                                                                }
+                                                                return sm.invoke(realStmt, new Object[]{sargs[0], raw});
+                                                            } else if ("executeQuery".equals(sm.getName())) {
+                                                                autoCommitAtExecute.set(realConn.getAutoCommit());
+                                                            }
+                                                            return sm.invoke(realStmt, sargs);
+                                                        } catch (java.lang.reflect.InvocationTargetException ite) {
+                                                            throw ite.getTargetException();
+                                                        }
+                                                    });
+                                        }
+                                        default -> {
+                                        }
+                                    }
+                                    return method.invoke(realConn, args);
+                                } catch (java.lang.reflect.InvocationTargetException ite) {
+                                    throw ite.getTargetException();
+                                }
+                            });
+                } catch (java.sql.SQLException e) {
+                    throw new RuntimeException(e);
+                }
+            }
+        };
+
+        // 10a. Full drain of selectEntriesMatchingResultText with stream1Filter (binds bigint[])
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     observingStore.selectEntriesMatchingResultText(stream1Filter, "EGHU3972694", true, 10)) {
+            assertEquals(java.util.List.of(stSpacedHyphen, stExact), s.map(Map.Entry::getKey).toList());
+        }
+        assertEquals("Non-cursor pushdown must never call setAutoCommit", 0, setAutoCommitCalls.get());
+        assertTrue("autoCommit must remain true during executeQuery for Parallel Seq Scan", autoCommitAtExecute.get());
+        assertEquals("Non-cursor pushdown must never call setFetchSize", 0, setFetchSizeCalls.get());
+        assertEquals(0, rollbackCalls.get());
+        assertEquals(1, arraysCreated.get());
+        assertEquals(1, arraysFreed.get());
+        assertEquals(1, connectionsClosed.get());
+
+        // 10b. Early close (findFirst) of selectEntriesMatchingResultText frees array and closes connection
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     observingStore.selectEntriesMatchingResultText(stream1Filter, "EGHU3972694", true, 10)) {
+            assertEquals(stSpacedHyphen, s.findFirst().orElseThrow().getKey());
+        }
+        assertEquals(0, setAutoCommitCalls.get());
+        assertEquals(0, setFetchSizeCalls.get());
+        assertEquals(0, rollbackCalls.get());
+        assertEquals(2, arraysCreated.get());
+        assertEquals(2, arraysFreed.get());
+        assertEquals(2, connectionsClosed.get());
+
+        // 10c. Standard selectEntries on the same live store retains cursor mode
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s = observingStore.selectEntries(stream1Filter)) {
+            assertTrue(s.count() >= 2L);
+        }
+        assertEquals("Cursor selectEntries must disable and restore autoCommit", 2, setAutoCommitCalls.get());
+        assertFalse("Cursor selectEntries must execute with autoCommit=false", autoCommitAtExecute.get());
+        assertEquals(1, setFetchSizeCalls.get());
+        assertEquals(org.sensorhub.impl.datastore.postgis.store.PostgisStore.STREAM_FETCH_SIZE, lastFetchSize.get());
+        assertEquals(1, rollbackCalls.get());
+        assertEquals(3, connectionsClosed.get());
     }
 }

@@ -1,7 +1,9 @@
 package org.sensorhub.impl.datastore.postgis.archive;
 
+import net.opengis.swe.v20.DataArray;
 import net.opengis.swe.v20.DataChoice;
 import net.opengis.swe.v20.DataRecord;
+import net.opengis.swe.v20.SimpleComponent;
 import org.geotools.api.filter.Filter;
 import org.geotools.filter.text.ecql.ECQL;
 import org.junit.Test;
@@ -207,7 +209,69 @@ public class TestYear10ScaleHardeningUnit {
         assertTrue(JsonCqlEvaluator.canMatchRecordSchema(alarmOr, choice));
         assertTrue(JsonCqlEvaluator.canMatchRecordSchema(alarmOr, null));
 
+        DataArray topArray = fac.createArray().name("samples").withFixedSize(4).withElement("v", fac.createCount()).build();
+        assertTrue(JsonCqlEvaluator.canMatchRecordSchema(alarmOr, topArray));
+
+        // DataChoice nested inside a DataRecord still fails open conservatively on subpaths
+        DataRecord recordWithChoice = fac.createRecord()
+                .name("mixedRecord")
+                .addField("payload", fac.createChoice().name("payload").build())
+                .build();
+        assertTrue(JsonCqlEvaluator.canMatchRecordSchema(
+                ObsFilter.parseCqlFilter("payload.gammaAlarm = true"), recordWithChoice));
+        assertFalse(JsonCqlEvaluator.canMatchRecordSchema(alarmOr, recordWithChoice));
+
         assertTrue(JsonCqlEvaluator.canMatchRecordSchema(Filter.INCLUDE, gammaCountsSchema));
         assertFalse(JsonCqlEvaluator.canMatchRecordSchema(Filter.EXCLUDE, occupancySchema));
+    }
+
+    @Test
+    public void canMatchRecordSchemaHandlesScalarSimpleComponentsConservatively() throws Exception {
+        SWEHelper fac = new SWEHelper();
+        Filter alarmOr = ObsFilter.parseCqlFilter("gammaAlarm = true OR neutronAlarm = true");
+        Filter rs350 = ObsFilter.parseCqlFilter("derivedData.alarmCategory LIKE '%Gamma%'");
+
+        // FileControlOutput / HLSControlOutput in live OSCAR use top-level SWE Text (SimpleComponent)
+        SimpleComponent fileControlOutput = fac.createText().name("filePath").build();
+        SimpleComponent hlsControlOutput = fac.createText().name("hlsUrl").build();
+        SimpleComponent unnamedText = fac.createText().build();
+        SimpleComponent blankNamedText = fac.createText().name("   ").build();
+        SimpleComponent scalarQuantity = fac.createQuantity().name("doseRate").build();
+        SimpleComponent scalarCount = fac.createCount().name("pulseCount").build();
+        SimpleComponent scalarBool = fac.createBoolean().name("gammaAlarm").build();
+        SimpleComponent scalarCategory = fac.createCategory().name("mode").build();
+        SimpleComponent scalarTime = fac.createTime().name("samplingTime").asSamplingTimeIsoUTC().build();
+
+        // Disjoint event CQL predicates cannot match non-matching scalar SimpleComponents
+        assertFalse(JsonCqlEvaluator.canMatchRecordSchema(alarmOr, fileControlOutput));
+        assertFalse(JsonCqlEvaluator.canMatchRecordSchema(alarmOr, hlsControlOutput));
+        assertFalse(JsonCqlEvaluator.canMatchRecordSchema(alarmOr, unnamedText));
+        assertFalse(JsonCqlEvaluator.canMatchRecordSchema(alarmOr, blankNamedText));
+        assertFalse(JsonCqlEvaluator.canMatchRecordSchema(alarmOr, scalarQuantity));
+        assertFalse(JsonCqlEvaluator.canMatchRecordSchema(alarmOr, scalarCount));
+        assertFalse(JsonCqlEvaluator.canMatchRecordSchema(alarmOr, scalarCategory));
+        assertFalse(JsonCqlEvaluator.canMatchRecordSchema(alarmOr, scalarTime));
+        assertFalse(JsonCqlEvaluator.canMatchRecordSchema(rs350, fileControlOutput));
+
+        // Exact single-segment match against the SimpleComponent's own non-blank name matches conservatively
+        assertTrue(JsonCqlEvaluator.canMatchRecordSchema(
+                ObsFilter.parseCqlFilter("filePath = '/archive/clip.mp4'"), fileControlOutput));
+        assertTrue(JsonCqlEvaluator.canMatchRecordSchema(
+                ObsFilter.parseCqlFilter("filePath LIKE '%clip%'"), fileControlOutput));
+        assertTrue(JsonCqlEvaluator.canMatchRecordSchema(
+                ObsFilter.parseCqlFilter("doseRate >= 10"), scalarQuantity));
+        assertTrue(JsonCqlEvaluator.canMatchRecordSchema(alarmOr, scalarBool));
+
+        // Multi-segment dot or slash paths cannot match a scalar SimpleComponent (no child properties)
+        assertFalse(JsonCqlEvaluator.canMatchRecordSchema(
+                ObsFilter.parseCqlFilter("filePath.nested = 'x'"), fileControlOutput));
+        assertFalse(JsonCqlEvaluator.canMatchRecordSchema(
+                ECQL.toFilter("\"filePath/nested\" = 'x'"), fileControlOutput));
+
+        // Negated / not-equal predicates still fail open conservatively even on SimpleComponent
+        assertTrue(JsonCqlEvaluator.canMatchRecordSchema(ECQL.toFilter("NOT (gammaAlarm = true)"), fileControlOutput));
+        assertTrue(JsonCqlEvaluator.canMatchRecordSchema(ECQL.toFilter("gammaAlarm <> true"), fileControlOutput));
+        assertTrue(JsonCqlEvaluator.canMatchRecordSchema(Filter.INCLUDE, fileControlOutput));
+        assertFalse(JsonCqlEvaluator.canMatchRecordSchema(Filter.EXCLUDE, fileControlOutput));
     }
 }
