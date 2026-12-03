@@ -32,6 +32,8 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -3417,6 +3419,188 @@ public class TestMultiTierParquetCompactionIntegration {
         assertEquals(t6h, compaction.getLastFullPartialSweepAt());
         assertFalse("Full-tree sweep at 6h must remove stale partial in historical dir",
                 Files.exists(oldPartial2));
+    }
+
+    @Test
+    public void startupTargetedDrainUnlinksDeletingGenerationsWithoutFullPartialTreeWalkAndDefersFullSweepToBackgroundTick()
+            throws Exception {
+        String table = uniqueTableName("startupsweep");
+        Path archiveRoot = temporary.newFolder("archive-startupsweep").toPath();
+        Path duckTmp = archiveRoot.resolveSibling("ducktmp-startupsweep");
+        TieredArchiveConfig cfg = parquetPrimaryConfig(archiveRoot, duckTmp, List.of("occupancy"));
+        cfg.compactionUnlinkGraceMinutes = 15;
+
+        OscarTieredObsStore store = openStore(table, cfg);
+        BigId occStream = addEventOccupancyStream(store, 771L, "occupancy");
+
+        // Archive two RAW_EVENTS windows on 2025-05-10 and compact them into DAILY_EVENTS so the
+        // two source RAW_EVENTS generations transition cleanly to DELETING within their grace window.
+        Instant oldDay = Instant.parse("2025-05-10T00:00:00Z");
+        Instant t0 = Instant.parse("2026-09-20T12:00:00Z");
+        store.add(eventOccupancyObs(occStream, oldDay.plusSeconds(30L), oldDay.plusSeconds(30L),
+                "evt-startup-deleting-1", false, false, 15.0, 1.0, -1, 0));
+        store.add(eventOccupancyObs(occStream, oldDay.plus(35, ChronoUnit.MINUTES), oldDay.plus(35, ChronoUnit.MINUTES),
+                "evt-startup-deleting-2", false, false, 16.0, 1.0, -1, 0));
+        commitStore(store);
+        ArchiveGeneration rawGen1 = store.archiveWindow(
+                oldDay, oldDay.plus(30, ChronoUnit.MINUTES), TieredArchiveConfig.PROFILE_RAW_EVENTS).orElseThrow();
+        ArchiveGeneration rawGen2 = store.archiveWindow(
+                oldDay.plus(30, ChronoUnit.MINUTES), oldDay.plus(60, ChronoUnit.MINUTES),
+                TieredArchiveConfig.PROFILE_RAW_EVENTS).orElseThrow();
+        store.maintainArchiveLifecycle();
+        try (Connection conn = openPg();
+             PreparedStatement backdateActivated = conn.prepareStatement(
+                     "UPDATE oscar_archive_generation SET activated_at = ? WHERE store_key = ?")) {
+            UtcJdbcTime.setInstant(backdateActivated, 1, t0.minus(3, ChronoUnit.HOURS));
+            backdateActivated.setString(2, table);
+            assertEquals(2, backdateActivated.executeUpdate());
+        }
+        ArchiveCompactionManager.CompactionCycleSummary compacted = store.runCompactionCycle(t0);
+        assertEquals(1, compacted.daysCompacted());
+        assertEquals("Grace window must keep DELETING sources retained until cutoff passes",
+                0, compacted.deletingGenerationsDrained());
+
+        try (Connection conn = openPg();
+             PreparedStatement ps = conn.prepareStatement(
+                     "UPDATE oscar_archive_generation SET sealed_at = ? WHERE store_key = ? AND state = 'DELETING'")) {
+            UtcJdbcTime.setInstant(ps, 1, t0.minus(16, ChronoUnit.MINUTES));
+            ps.setString(2, table);
+            assertEquals(2, ps.executeUpdate());
+        }
+
+        // Fresh compaction manager simulating cold process boot (lastFullPartialSweepAt == null).
+        ArchiveCompactionManager compaction = new ArchiveCompactionManager(
+                store.getArchiveCatalog(),
+                store.getArchiveReader(),
+                cfg,
+                ID_SCOPE,
+                table,
+                table + "_datastreams",
+                null);
+        assertNull(compaction.getLastFullPartialSweepAt());
+        assertEquals(0L, compaction.getFullPartialSweepCountForTesting());
+        assertEquals(0L, compaction.getTargetedPartialSweepCountForTesting());
+
+        // Plant stale (>= 2h) unregistered .partial files across:
+        // (a) today's UTC dir, (b) yesterday's UTC dir, (c) the touched DELETING parent dir,
+        // and (d) an unrelated older historical date partition.
+        Path todayDir = archiveRoot.resolve("datasets/observations/date=2026-09-20/profile=RAW_EVENTS");
+        Path yestDir = archiveRoot.resolve("datasets/observations/date=2026-09-19/profile=RAW_EVENTS");
+        Path touchedDeletingDir = archiveRoot.resolve(rawGen1.objectPath()).getParent();
+        Path historicalUntouchedDir = archiveRoot.resolve("datasets/observations/date=2024-03-15/profile=RAW_EVENTS");
+        Files.createDirectories(todayDir);
+        Files.createDirectories(yestDir);
+        Files.createDirectories(historicalUntouchedDir);
+
+        FileTime staleAtT0 = FileTime.from(t0.minus(4, ChronoUnit.HOURS));
+        Path todayPartial = todayDir.resolve("generation-" + UUID.randomUUID() + ".parquet.partial");
+        Path yestPartial = yestDir.resolve("generation-" + UUID.randomUUID() + ".parquet.partial");
+        Path touchedPartial = touchedDeletingDir.resolve("generation-" + UUID.randomUUID() + ".parquet.partial");
+        Path historicalPartial = historicalUntouchedDir.resolve("generation-" + UUID.randomUUID() + ".parquet.partial");
+        for (Path partial : List.of(todayPartial, yestPartial, touchedPartial, historicalPartial)) {
+            Files.writeString(partial, "stale-partial");
+            Files.setLastModifiedTime(partial, staleAtT0);
+        }
+
+        // 1. Startup call (allowFullPartialSweep = false): drains DELETING + sweeps today/yesterday/touched only.
+        assertEquals("Startup targeted drain must unlink eligible DELETING generations",
+                2, compaction.drainDeletingGenerations(t0, false));
+        assertFalse("DELETING generation 1 parquet file must be unlinked on startup",
+                Files.exists(archiveRoot.resolve(rawGen1.objectPath())));
+        assertFalse("DELETING generation 2 parquet file must be unlinked on startup",
+                Files.exists(archiveRoot.resolve(rawGen2.objectPath())));
+        assertEquals("Startup targeted drain must NOT run a full-tree walk",
+                0L, compaction.getFullPartialSweepCountForTesting());
+        assertEquals("Startup targeted drain must increment targeted sweep count",
+                1L, compaction.getTargetedPartialSweepCountForTesting());
+        assertNull("Startup targeted drain must leave lastFullPartialSweepAt null for background reconciliation",
+                compaction.getLastFullPartialSweepAt());
+        assertFalse("Startup targeted drain must sweep stale partial in today's UTC dir", Files.exists(todayPartial));
+        assertFalse("Startup targeted drain must sweep stale partial in yesterday's UTC dir", Files.exists(yestPartial));
+        assertFalse("Startup targeted drain must sweep stale partial in touched DELETING parent dir",
+                Files.exists(touchedPartial));
+        assertFalse("Empty touched RAW_EVENTS profile dir must be pruned after unlink + partial sweep",
+                Files.exists(touchedDeletingDir));
+        assertTrue("Startup targeted drain must NOT scan unrelated historical date partitions",
+                Files.exists(historicalPartial));
+
+        // 2. Subsequent background call (allowFullPartialSweep = true): runs the initial full-tree sweep!
+        assertEquals(0, compaction.drainDeletingGenerations(t0));
+        assertEquals("First background drain must execute the deferred full-tree sweep",
+                1L, compaction.getFullPartialSweepCountForTesting());
+        assertEquals("First background drain must not increment targeted sweep count",
+                1L, compaction.getTargetedPartialSweepCountForTesting());
+        assertEquals("First background drain must record lastFullPartialSweepAt",
+                t0, compaction.getLastFullPartialSweepAt());
+        assertFalse("Background full-tree sweep must clean stale partial in older historical partition",
+                Files.exists(historicalPartial));
+
+        // 3. Third call within 6 hours stays targeted and does not re-walk historical partitions.
+        Instant t1 = t0.plus(1, ChronoUnit.HOURS);
+        Path historicalDir2 = archiveRoot.resolve("datasets/observations/date=2024-04-01/profile=RAW_EVENTS");
+        Files.createDirectories(historicalDir2);
+        Path historicalPartial2 = historicalDir2.resolve("generation-" + UUID.randomUUID() + ".parquet.partial");
+        Files.writeString(historicalPartial2, "stale-historical-2");
+        Files.setLastModifiedTime(historicalPartial2, FileTime.from(t1.minus(3, ChronoUnit.HOURS)));
+
+        assertEquals(0, compaction.drainDeletingGenerations(t1));
+        assertEquals("Third call within 6h must remain throttled",
+                1L, compaction.getFullPartialSweepCountForTesting());
+        assertEquals("Third call within 6h must execute targeted sweep",
+                2L, compaction.getTargetedPartialSweepCountForTesting());
+        assertEquals(t0, compaction.getLastFullPartialSweepAt());
+        assertTrue("Historical dir must remain unscanned within 6h throttle window",
+                Files.exists(historicalPartial2));
+    }
+
+    @Test
+    public void reopeningOscarTieredObsStoreDefersFullPartialTreeWalkUntilFirstLifecycleTick()
+            throws Exception {
+        String table = uniqueTableName("reopensweep");
+        Path archiveRoot = temporary.newFolder("archive-reopensweep").toPath();
+        Path duckTmp = archiveRoot.resolveSibling("ducktmp-reopensweep");
+        TieredArchiveConfig cfg = parquetPrimaryConfig(archiveRoot, duckTmp, List.of("occupancy"));
+
+        // Pre-populate datasets/observations BEFORE constructing OscarTieredObsStore (simulating cold reboot
+        // on an existing multi-year archive tree).
+        Instant beforeOpen = Instant.now();
+        LocalDate utcToday = LocalDate.ofInstant(beforeOpen, ZoneOffset.UTC);
+        Path todayDir = archiveRoot.resolve("datasets/observations/date=" + utcToday + "/profile=RAW_EVENTS");
+        Path historicalDir = archiveRoot.resolve("datasets/observations/date=2018-04-12/profile=RAW_EVENTS");
+        Files.createDirectories(todayDir);
+        Files.createDirectories(historicalDir);
+
+        FileTime fourHoursAgo = FileTime.from(beforeOpen.minus(4, ChronoUnit.HOURS));
+        Path todayPartial = todayDir.resolve("generation-" + UUID.randomUUID() + ".parquet.partial");
+        Path historicalPartial = historicalDir.resolve("generation-" + UUID.randomUUID() + ".parquet.partial");
+        Files.writeString(todayPartial, "stale-today-reboot");
+        Files.writeString(historicalPartial, "stale-historical-reboot");
+        Files.setLastModifiedTime(todayPartial, fourHoursAgo);
+        Files.setLastModifiedTime(historicalPartial, fourHoursAgo);
+
+        // Constructor must use targeted partial sweep so startup stays bounded on multi-year trees.
+        OscarTieredObsStore store = openStore(table, cfg);
+        ArchiveCompactionManager compaction = store.getArchiveCompactionManager();
+        assertNotNull(compaction);
+        assertEquals("OscarTieredObsStore.<init> must NOT trigger a synchronous full-tree partial walk",
+                0L, compaction.getFullPartialSweepCountForTesting());
+        assertEquals("OscarTieredObsStore.<init> must run one targeted startup partial sweep",
+                1L, compaction.getTargetedPartialSweepCountForTesting());
+        assertNull("OscarTieredObsStore.<init> must leave lastFullPartialSweepAt null until background lifecycle runs",
+                compaction.getLastFullPartialSweepAt());
+        assertFalse("Startup targeted sweep must still remove stale partials in today's UTC partition",
+                Files.exists(todayPartial));
+        assertTrue("Startup targeted sweep must leave older historical partitions untouched during constructor",
+                Files.exists(historicalPartial));
+
+        // First background lifecycle tick performs the deferred full-tree reconciliation sweep asynchronously.
+        store.maintainArchiveLifecycle();
+        assertEquals("First maintainArchiveLifecycle() tick must run the initial full-tree sweep",
+                1L, compaction.getFullPartialSweepCountForTesting());
+        assertNotNull("First maintainArchiveLifecycle() tick must record lastFullPartialSweepAt",
+                compaction.getLastFullPartialSweepAt());
+        assertFalse("First maintainArchiveLifecycle() tick must sweep stale partials in historical partitions",
+                Files.exists(historicalPartial));
     }
 
     @Test
