@@ -3634,6 +3634,10 @@ public class TestMultiTierParquetCompactionIntegration {
         BigId tamperStream = addTamperStream(store, 301L);
         BigId gammaStream = addAlarmStateStream(store, 301L, "gammaCounts",
                 new String[]{"Background", "Alarm", "Fault - Gamma High"});
+        // Register scalar SimpleComponent (Text) non-event streams matching live OSCAR
+        // FileControlOutput and HLSControlOutput so pruning proves they do not force fail-open.
+        addScalarTextStream(store, 301L, "FileControlOutput", "fileControlOutput");
+        addScalarTextStream(store, 301L, "HLSControlOutput", "hlsControlOutput");
 
         Instant w1 = Instant.parse("2026-08-10T00:00:00Z");
         Instant w2 = Instant.parse("2026-08-10T00:30:00Z");
@@ -3674,6 +3678,12 @@ public class TestMultiTierParquetCompactionIntegration {
         ObsFilter unknownPropFilter = new ObsFilter.Builder()
                 .withCQLFilter("unknownNonExistentField = true")
                 .build();
+        ObsFilter scalarOwnNameFilter = new ObsFilter.Builder()
+                .withCQLFilter("fileControlOutput = '/archive/clip.mp4'")
+                .build();
+        ObsFilter scalarNestedPropFilter = new ObsFilter.Builder()
+                .withCQLFilter("fileControlOutput.nested = 'x'")
+                .build();
 
         assertEquals(TieredArchiveConfig.EVENT_QUERY_PROFILES,
                 store.resolveAllowedProfilesForQuery(null, unscopedAlarmFilter.getCQLFilter()));
@@ -3685,6 +3695,10 @@ public class TestMultiTierParquetCompactionIntegration {
                 store.resolveAllowedProfilesForQuery(null, negatedFilter.getCQLFilter()));
         assertNull("Unknown CQL property matching zero datastreams must fail open",
                 store.resolveAllowedProfilesForQuery(null, unknownPropFilter.getCQLFilter()));
+        assertNull("Scalar SimpleComponent non-event stream matching its own component name must fail open",
+                store.resolveAllowedProfilesForQuery(null, scalarOwnNameFilter.getCQLFilter()));
+        assertNull("Nested property under scalar SimpleComponent matches zero datastreams and fails open",
+                store.resolveAllowedProfilesForQuery(null, scalarNestedPropFilter.getCQLFilter()));
 
         // 2) Prove countMatchingEntries, selectEntries, and selectEntries(offset) completely skip RAW_TELEMETRY
         //    generations by marking RAW_TELEMETRY summary_populated=false and verifying 0 DuckDB reads on telemetry!
@@ -3773,5 +3787,17 @@ public class TestMultiTierParquetCompactionIntegration {
         addEventOccupancyStream(refreshed, 302L, "status");
         assertNull("Adding a non-event datastream declaring gammaAlarm must immediately invalidate cached schema snapshot",
                 refreshed.resolveAllowedProfilesForQuery(null, unscopedAlarmFilter.getCQLFilter()));
+    }
+
+    private static BigId addScalarTextStream(
+            OscarTieredObsStore store, long sysNum, String outputName, String componentName) throws Exception {
+        SWEHelper swe = new SWEHelper();
+        DataStreamInfo info = new DataStreamInfo.Builder()
+                .withName(outputName)
+                .withSystem(new FeatureId(BigId.fromLong(ID_SCOPE, sysNum), "urn:oscar:test:sys:" + sysNum))
+                .withRecordDescription(swe.createText().name(componentName).build())
+                .withRecordEncoding(new TextEncodingImpl())
+                .build();
+        return store.getDataStreams().add(info).getInternalID();
     }
 }

@@ -593,7 +593,8 @@ public class PostgisCommandStatusStreamingTest {
                         .build())
                 .build();
 
-        // 1. Valid lowercase/padded token uses MATERIALIZED CTE, binds %E%G%H%U%1%, frees JDBC Array before rollback
+        // 1. Valid lowercase/padded token uses MATERIALIZED CTE in non-cursor parallel mode
+        //    (fetchSize=0, autoCommit untouched), binds %E%G%H%U%1%, and frees JDBC Array cleanly
         RecordingJdbcHarness okHarness = new RecordingJdbcHarness(rows, true, true);
         TestableCommandStatusStore okStore = new TestableCommandStatusStore(okHarness, streamInfo);
         List<Map.Entry<BigId, ICommandStatus>> matched;
@@ -604,23 +605,60 @@ public class PostgisCommandStatusStreamingTest {
         assertEquals(3, matched.size());
         assertTrue(okHarness.lastSql.get().startsWith("WITH matched_cs AS MATERIALIZED"));
         assertTrue(okHarness.boundParameters.contains("%E%G%H%U%1%"));
+        assertEquals("Non-cursor pushdown must not toggle autoCommit", 0, okHarness.setAutoCommitCalls.get());
+        assertFalse("autoCommit must remain true before executeQuery for Parallel Seq Scan",
+                okHarness.autoCommitFalseBeforeExecute.get());
+        assertEquals("Non-cursor pushdown must not set cursor fetchSize > 0", 0, okHarness.setFetchSizeCalls.get());
+        assertEquals(-1, okHarness.fetchSizeSet.get());
         assertEquals(1, okHarness.arraysCreated.get());
         assertEquals(
-                List.of("rs.close", "stmt.close", "array.free", "conn.rollback", "conn.setAutoCommit(true)", "conn.close"),
+                List.of("rs.close", "stmt.close", "array.free", "conn.close"),
                 okHarness.closeEvents);
 
-        // 2. Exception during executeQuery still frees allocated JDBC Array cleanly
+        // 1b. Early termination (findFirst + try-with-resources) in non-cursor mode frees array and closes connection
+        RecordingJdbcHarness earlyHarness = new RecordingJdbcHarness(rows, true, true);
+        TestableCommandStatusStore earlyStore = new TestableCommandStatusStore(earlyHarness, streamInfo);
+        Optional<Map.Entry<BigId, ICommandStatus>> firstMatch;
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     earlyStore.selectEntriesMatchingResultText(streamScoped, "EGHU1", true, 5)) {
+            firstMatch = s.findFirst();
+        }
+        assertTrue(firstMatch.isPresent());
+        assertEquals(1, earlyHarness.rsNextCalls.get());
+        assertEquals(0, earlyHarness.setAutoCommitCalls.get());
+        assertEquals(0, earlyHarness.setFetchSizeCalls.get());
+        assertEquals(1, earlyHarness.arraysCreated.get());
+        assertEquals(
+                List.of("rs.close", "stmt.close", "array.free", "conn.close"),
+                earlyHarness.closeEvents);
+
+        // 2. Exception during executeQuery still frees allocated JDBC Array and closes connection cleanly
         RecordingJdbcHarness errHarness = new RecordingJdbcHarness(rows, true, true);
         errHarness.failOnExecuteQuery = new SQLException("boom");
         TestableCommandStatusStore errStore = new TestableCommandStatusStore(errHarness, streamInfo);
         assertThrows(RuntimeException.class, () ->
                 errStore.selectEntriesMatchingResultText(streamScoped, "EGHU1", true, 5).toList());
+        assertEquals(0, errHarness.setAutoCommitCalls.get());
+        assertEquals(0, errHarness.setFetchSizeCalls.get());
         assertEquals(1, errHarness.arraysCreated.get());
         assertEquals(
-                List.of("stmt.close", "array.free", "conn.rollback", "conn.setAutoCommit(true)", "conn.close"),
+                List.of("stmt.close", "array.free", "conn.close"),
                 errHarness.closeEvents);
 
-        // 3. Invalid tokens (null, blank, non-alnum separator, >64 chars) fall back to standard selectEntries
+        // 2b. Exception mid-iteration on rs.next() in non-cursor mode still closes rs, stmt, array, and conn
+        RecordingJdbcHarness nextErrHarness = new RecordingJdbcHarness(rows, true, true);
+        nextErrHarness.failOnRsNextAtCall = 2;
+        TestableCommandStatusStore nextErrStore = new TestableCommandStatusStore(nextErrHarness, streamInfo);
+        assertThrows(RuntimeException.class, () ->
+                nextErrStore.selectEntriesMatchingResultText(streamScoped, "EGHU1", true, 5).toList());
+        assertEquals(0, nextErrHarness.setAutoCommitCalls.get());
+        assertEquals(0, nextErrHarness.setFetchSizeCalls.get());
+        assertEquals(1, nextErrHarness.arraysCreated.get());
+        assertEquals(
+                List.of("rs.close", "stmt.close", "array.free", "conn.close"),
+                nextErrHarness.closeEvents);
+
+        // 3. Invalid tokens (null, blank, non-alnum separator, >64 chars) fall back to standard cursor selectEntries
         for (String badToken : new String[]{null, "", "   ", "EGHU-3972", "EGHU 3972", "A".repeat(65)}) {
             RecordingJdbcHarness fbHarness = new RecordingJdbcHarness(rows, true, true);
             TestableCommandStatusStore fbStore = new TestableCommandStatusStore(fbHarness, streamInfo);
@@ -630,6 +668,13 @@ public class PostgisCommandStatusStreamingTest {
             assertFalse("Fallback must use standard selectEntries SQL, not MATERIALIZED CTE: " + fbHarness.lastSql.get(),
                     fbHarness.lastSql.get().contains("matched_cs"));
             assertEquals(0, fbHarness.arraysCreated.get());
+            assertTrue("Fallback selectEntries must retain cursor autoCommit=false",
+                    fbHarness.autoCommitFalseBeforeExecute.get());
+            assertEquals("Fallback selectEntries must retain cursor STREAM_FETCH_SIZE",
+                    PostgisStore.STREAM_FETCH_SIZE, fbHarness.fetchSizeSet.get());
+            assertEquals(
+                    List.of("rs.close", "stmt.close", "conn.rollback", "conn.setAutoCommit(true)", "conn.close"),
+                    fbHarness.closeEvents);
         }
     }
 
@@ -748,6 +793,8 @@ public class PostgisCommandStatusStreamingTest {
         final AtomicInteger connectionsOpened = new AtomicInteger();
         final AtomicInteger preparedResultSetType = new AtomicInteger(-1);
         final AtomicInteger preparedResultSetConcurrency = new AtomicInteger(-1);
+        final AtomicInteger setAutoCommitCalls = new AtomicInteger();
+        final AtomicInteger setFetchSizeCalls = new AtomicInteger();
         final AtomicInteger fetchSizeSet = new AtomicInteger(-1);
         final AtomicBoolean autoCommitFalseBeforeExecute = new AtomicBoolean();
         final AtomicBoolean fetchSizeBeforeExecute = new AtomicBoolean();
@@ -790,6 +837,7 @@ public class PostgisCommandStatusStreamingTest {
                         case "getAutoCommit" -> autoCommit.get();
                         case "setAutoCommit" -> {
                             boolean value = (Boolean) args[0];
+                            setAutoCommitCalls.incrementAndGet();
                             autoCommit.set(value);
                             if (executeCalled.get() || connClosed.get() || closeEvents.contains("stmt.close")) {
                                 closeEvents.add("conn.setAutoCommit(" + value + ")");
@@ -842,6 +890,7 @@ public class PostgisCommandStatusStreamingTest {
                     new Class<?>[]{PreparedStatement.class},
                     (stmtProxy, method, args) -> switch (method.getName()) {
                         case "setFetchSize" -> {
+                            setFetchSizeCalls.incrementAndGet();
                             fetchSizeSet.set((Integer) args[0]);
                             yield null;
                         }

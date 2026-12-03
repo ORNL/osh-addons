@@ -182,11 +182,14 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
         if (logger.isDebugEnabled()) {
             logger.debug(query.sql());
         }
+        // Use non-cursor mode (fetchSize = 0, keeping autoCommit = true) so
+        // PostgreSQL enables Parallel Seq Scan on the MATERIALIZED CTE instead
+        // of forcing a single-worker server-side portal cursor.
         CommandStatusCursorIterator iterator = new CommandStatusCursorIterator(
                 this::openCursorConnection,
                 query,
                 effectiveLimit,
-                STREAM_FETCH_SIZE,
+                0,
                 (resultSet, columns) -> resultSetToEntry(resultSet, null, columns),
                 effectiveFilter.getValuePredicate());
         return StreamSupport.stream(
@@ -405,11 +408,20 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
     }
 
     /**
-     * PostgreSQL server-side portal cursor iterator for command status rows.
-     * Streams rows in {@code fetchSize} batches with {@code autoCommit=false}
-     * instead of buffering the entire {@link ResultSet} into heap, and guarantees
-     * idempotent reverse-order JDBC cleanup on exhaustion, explicit stream close,
-     * limit completion, or any exception.
+     * JDBC iterator for command status rows supporting both cursor mode
+     * ({@code fetchSize > 0}) and non-cursor parallel-query mode
+     * ({@code fetchSize <= 0}).
+     *
+     * <p>When {@code fetchSize > 0}, switches the connection to
+     * {@code autoCommit=false} and configures a PostgreSQL server-side portal
+     * cursor so unbounded multi-year report scans stream in {@code O(1)} heap.
+     * When {@code fetchSize <= 0}, leaves {@code autoCommit} and statement
+     * {@code fetchSize} untouched so PostgreSQL can plan Parallel Seq Scans.
+     * In both modes, guarantees idempotent reverse-order JDBC cleanup (closing
+     * {@link ResultSet} and {@link PreparedStatement}, freeing any bound SQL
+     * {@link Array}s, rolling back/restoring {@code autoCommit} when cursor
+     * mode started a transaction, and closing {@link Connection}) on
+     * exhaustion, explicit stream close, limit completion, or any exception.</p>
      */
     static final class CommandStatusCursorIterator implements Iterator<Entry<BigId, ICommandStatus>>, AutoCloseable {
         private final Supplier<Connection> connectionSupplier;
@@ -466,15 +478,17 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
                     }
                     this.connection = conn;
                 }
-                boolean prevAutoCommit = conn.getAutoCommit();
-                conn.setAutoCommit(false);
-                synchronized (closeLock) {
-                    if (closed) {
-                        // close() already owns and closes this.connection
-                        return;
+                if (fetchSize > 0) {
+                    boolean prevAutoCommit = conn.getAutoCommit();
+                    conn.setAutoCommit(false);
+                    synchronized (closeLock) {
+                        if (closed) {
+                            // close() already owns and closes this.connection
+                            return;
+                        }
+                        this.previousAutoCommit = prevAutoCommit;
+                        this.transactionStarted = true;
                     }
-                    this.previousAutoCommit = prevAutoCommit;
-                    this.transactionStarted = true;
                 }
                 PreparedStatement stmt = conn.prepareStatement(
                         query.sql(),
@@ -487,7 +501,9 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
                     }
                     this.statement = stmt;
                 }
-                stmt.setFetchSize(fetchSize);
+                if (fetchSize > 0) {
+                    stmt.setFetchSize(fetchSize);
+                }
                 List<Array> arrays = query.bindWithArrays(conn, stmt);
                 if (!arrays.isEmpty()) {
                     synchronized (closeLock) {

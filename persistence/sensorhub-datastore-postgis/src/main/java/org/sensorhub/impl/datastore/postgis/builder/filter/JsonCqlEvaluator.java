@@ -3385,16 +3385,23 @@ public final class JsonCqlEvaluator {
      *
      * <p>Returns {@code false} only when every satisfiable branch of
      * {@code filter} requires a non-null property path that is guaranteed absent
-     * from {@code recordStructure}. Fails open ({@code true}) for {@link Not},
+     * from {@code recordStructure}. Scalar {@link SimpleComponent} schemas have
+     * no child properties and can match at most a single-segment path equal to
+     * their non-blank component name. Fails open ({@code true}) for {@link Not},
      * {@code = null}, {@link PropertyIsNotEqualTo}, unsupported AST nodes, or
-     * non-record/vector schemas such as {@code DataChoice}.</p>
+     * other complex/unknown schemas such as {@code DataChoice} or
+     * {@code DataArray}.</p>
      */
     public static boolean canMatchRecordSchema(Filter filter, DataComponent recordStructure) {
         if (filter == null || filter == Filter.INCLUDE)
             return true;
         if (filter == Filter.EXCLUDE)
             return false;
-        if (recordStructure == null || !(recordStructure instanceof DataRecord || recordStructure instanceof Vector))
+        if (recordStructure == null)
+            return true;
+        if (recordStructure instanceof SimpleComponent)
+            return canMatchPropertySchema(filter, path -> simpleComponentMayMatchPath(recordStructure, path));
+        if (!(recordStructure instanceof DataRecord || recordStructure instanceof Vector))
             return true;
         return canMatchPropertySchema(filter, path -> recordSchemaMayContainPath(recordStructure, path));
     }
@@ -3457,17 +3464,34 @@ public final class JsonCqlEvaluator {
         return true;
     }
 
-    private static boolean recordSchemaMayContainPath(DataComponent root, String path) {
+    private static String[] splitNormalizedPath(String path) {
         if (path == null || path.isEmpty())
-            return true;
+            return null;
         String normalized = path.replace('/', '.');
         String[] segments = normalized.split("\\.", -1);
         if (segments.length == 0)
-            return true;
+            return null;
         for (String seg : segments) {
             if (seg.isEmpty())
-                return true;
+                return null;
         }
+        return segments;
+    }
+
+    private static boolean simpleComponentMayMatchPath(DataComponent scalar, String path) {
+        String[] segments = splitNormalizedPath(path);
+        if (segments == null)
+            return true;
+        if (segments.length != 1)
+            return false;
+        String name = scalar.getName();
+        return name != null && !name.isBlank() && name.equals(segments[0]);
+    }
+
+    private static boolean recordSchemaMayContainPath(DataComponent root, String path) {
+        String[] segments = splitNormalizedPath(path);
+        if (segments == null)
+            return true;
         return componentMayContainSegments(root, segments, 0);
     }
 
