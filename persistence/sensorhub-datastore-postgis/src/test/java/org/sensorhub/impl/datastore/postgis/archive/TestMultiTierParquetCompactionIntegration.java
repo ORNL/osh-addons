@@ -1,5 +1,8 @@
 package org.sensorhub.impl.datastore.postgis.archive;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import net.opengis.swe.v20.DataBlock;
 import net.opengis.swe.v20.DataRecord;
 import org.junit.After;
@@ -18,6 +21,7 @@ import org.sensorhub.impl.datastore.postgis.store.obs.OscarTieredObsStore;
 import org.vast.data.TextEncodingImpl;
 import org.vast.swe.SWEHelper;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -38,12 +42,14 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
+import java.util.zip.GZIPInputStream;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 /**
  * End-to-end PostgreSQL + DuckDB + Parquet V2 integration verification for
@@ -3411,5 +3417,207 @@ public class TestMultiTierParquetCompactionIntegration {
         assertEquals(t6h, compaction.getLastFullPartialSweepAt());
         assertFalse("Full-tree sweep at 6h must remove stale partial in historical dir",
                 Files.exists(oldPartial2));
+    }
+
+    @Test
+    public void compactionFallsBackToObsDatastreamsWhenArchiveSchemaMissingAndFailsClosedWhenMissingFromBoth()
+            throws Exception {
+        Path archiveRoot = temporary.newFolder("schema-fallback-archive").toPath();
+        Path spillRoot = archiveRoot.resolveSibling("schema-fallback-spill");
+        String table = uniqueTableName("schema_fb");
+        String dsTable = table + "_datastreams";
+
+        TieredArchiveConfig config = parquetPrimaryConfig(archiveRoot, spillRoot,
+                List.of("occupancy", "vehicleOcr"));
+        config.compactionUnlinkGraceMinutes = 15;
+
+        OscarTieredObsStore store = openStore(table, config);
+        BigId occStream = addEventOccupancyStream(store, 801L, "occupancy");
+        BigId fallbackStream = addVehicleOcrStream(store, 802L, "vehicleOcr");
+        BigId orphanStream = addVehicleOcrStream(store, 803L, "vehicleOcr");
+
+        // Verify loadDataStreamSchemasByIds edge cases (empty/null/null-only/missing-table/PK lookup)
+        ArchiveCatalog catalog = store.getArchiveCatalog();
+        assertTrue(catalog.loadDataStreamSchemasByIds(List.of(), dsTable).isEmpty());
+        assertTrue(catalog.loadDataStreamSchemasByIds(null, dsTable).isEmpty());
+        assertTrue(catalog.loadDataStreamSchemasByIds(java.util.Collections.singletonList(null), dsTable).isEmpty());
+        assertTrue(catalog.loadDataStreamSchemasByIds(List.of(fallbackStream.getIdAsLong()), "nonexistent_ds_tbl_xyz").isEmpty());
+        Map<Long, ArchiveCatalog.SchemaSnapshot> directLookup = catalog.loadDataStreamSchemasByIds(
+                List.of(fallbackStream.getIdAsLong(), 999_999_999L), dsTable);
+        assertEquals(1, directLookup.size());
+        assertNotNull(directLookup.get(fallbackStream.getIdAsLong()));
+        assertTrue(directLookup.get(fallbackStream.getIdAsLong()).json().contains("vehicleOcr"));
+
+        // --- Part A: Source RAW_EVENTS generations contain fallbackStream rows, but oscar_archive_schema
+        //             rows for fallbackStream were omitted/deleted while obs_datastreams still has it. ---
+        Instant dayA = Instant.parse("2026-08-14T00:00:00Z");
+        Instant now = Instant.parse("2026-08-17T12:00:00Z");
+        List<UUID> dayASourceIds = new ArrayList<>();
+        for (int slot = 0; slot < 2; slot++) {
+            Instant ws = dayA.plus(slot * 30L, ChronoUnit.MINUTES);
+            for (int i = 0; i < 3; i++) {
+                Instant tOcc = ws.plusSeconds(30L + i * 120L);
+                store.add(eventOccupancyObs(occStream, tOcc, tOcc,
+                        "fb-occ-" + slot + "-" + i, i == 0, false, 150.0, 2.0, i == 0 ? 0 : -1, 0));
+                Instant tOcr = tOcc.plusSeconds(15L);
+                store.add(vehicleOcrObs(fallbackStream, tOcr, tOcr,
+                        "fb-occ-" + slot + "-" + i, "MSCU9000" + slot + i + "7"));
+            }
+            commitStore(store);
+            ArchiveGeneration evGen = store.archiveWindow(
+                    ws, ws.plus(30, ChronoUnit.MINUTES), TieredArchiveConfig.PROFILE_RAW_EVENTS)
+                    .orElseThrow();
+            dayASourceIds.add(evGen.id());
+        }
+
+        store.maintainArchiveLifecycle();
+        assertTrue(store.getImmutableStagePartitions().isEmpty());
+
+        try (Connection conn = openPg()) {
+            // Backdate generations > 2h so compaction picks up Day A.
+            try (PreparedStatement backdate = conn.prepareStatement(
+                    "UPDATE oscar_archive_generation SET activated_at = ? WHERE store_key = ?")) {
+                UtcJdbcTime.setInstant(backdate, 1, now.minus(3, ChronoUnit.HOURS));
+                backdate.setString(2, table);
+                assertEquals(2, backdate.executeUpdate());
+            }
+            // Delete oscar_archive_schema rows for fallbackStream across both RAW_EVENTS source generations!
+            try (PreparedStatement delSchema = conn.prepareStatement(
+                    "DELETE FROM oscar_archive_schema WHERE generation_id = ANY (?::uuid[]) AND datastream_id = ?")) {
+                java.sql.Array arr = conn.createArrayOf("uuid", dayASourceIds.toArray(UUID[]::new));
+                try {
+                    delSchema.setArray(1, arr);
+                    delSchema.setLong(2, fallbackStream.getIdAsLong());
+                    assertEquals("Expected 2 source oscar_archive_schema rows deleted", 2, delSchema.executeUpdate());
+                } finally {
+                    arr.free();
+                }
+            }
+        }
+
+        // Compaction MUST succeed via obs_datastreams primary-key fallback across all rolled-over DAILY_EVENTS parts!
+        config.maximumRowsPerGeneration = 4;
+        ArchiveCompactionManager.CompactionCycleSummary summaryA = store.runCompactionCycle(now);
+        assertEquals("Day A compaction must succeed using obs_datastreams fallback", 1, summaryA.daysCompacted());
+
+        try (Connection conn = openPg()) {
+            assertArchiveVerifyClean(conn, table, archiveRoot);
+
+            // Inspect every SEALED DAILY_EVENTS generation: verify valid oscar_archive_schema + blob + .schemas.json.gz!
+            List<UUID> dailyGenIds = new ArrayList<>();
+            int dailyPartsWithFallbackSchema = 0;
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT g.id, o.relative_path " +
+                            "FROM oscar_archive_generation g " +
+                            "JOIN oscar_archive_object o ON o.generation_id = g.id AND o.kind = 'DATASTREAM_SCHEMAS' " +
+                            "WHERE g.store_key = ? AND g.profile = 'DAILY_EVENTS' AND g.state = 'SEALED' " +
+                            "ORDER BY g.window_start ASC")) {
+                ps.setString(1, table);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        UUID genId = rs.getObject(1, UUID.class);
+                        Path schemaSidecar = archiveRoot.resolve(rs.getString(2));
+                        dailyGenIds.add(genId);
+
+                        // Read and parse .schemas.json.gz
+                        String schemaJsonText;
+                        try (GZIPInputStream gzip = new GZIPInputStream(Files.newInputStream(schemaSidecar))) {
+                            schemaJsonText = new String(gzip.readAllBytes(), StandardCharsets.UTF_8);
+                        }
+                        JsonObject rootObj = JsonParser.parseString(schemaJsonText).getAsJsonObject();
+                        assertEquals("oscar-datastream-schema-snapshot", rootObj.get("format").getAsString());
+                        boolean sidecarHasFallback = false;
+                        for (JsonElement elem : rootObj.getAsJsonArray("schemas")) {
+                            JsonObject entry = elem.getAsJsonObject();
+                            if (entry.get("dataStreamId").getAsLong() == fallbackStream.getIdAsLong()) {
+                                assertTrue(entry.get("json").getAsString().contains("vehicleOcr"));
+                                sidecarHasFallback = true;
+                            }
+                        }
+                        if (sidecarHasFallback) {
+                            dailyPartsWithFallbackSchema++;
+                            // Verify matching oscar_archive_schema + oscar_archive_schema_blob metadata in PostgreSQL
+                            try (PreparedStatement schemaCheck = conn.prepareStatement(
+                                    "SELECT s.row_count, b.schema_json::text " +
+                                            "FROM oscar_archive_schema s " +
+                                            "JOIN oscar_archive_schema_blob b ON b.schema_sha256 = s.schema_sha256 " +
+                                            "WHERE s.generation_id = ? AND s.datastream_id = ?")) {
+                                schemaCheck.setObject(1, genId);
+                                schemaCheck.setLong(2, fallbackStream.getIdAsLong());
+                                try (ResultSet srs = schemaCheck.executeQuery()) {
+                                    assertTrue("Compacted part must persist oscar_archive_schema + blob for fallback stream",
+                                            srs.next());
+                                    assertTrue(srs.getLong(1) > 0L);
+                                    assertTrue(srs.getString(2).contains("vehicleOcr"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assertTrue("Expected multi-part DAILY_EVENTS rollover (>= 2 parts)", dailyGenIds.size() >= 2);
+            assertTrue("Fallback stream schema must be written across multiple compacted DAILY_EVENTS parts",
+                    dailyPartsWithFallbackSchema >= 2);
+        }
+
+        // Verify all 12 Day A observations (6 occupancy + 6 fallback vehicleOcr) remain fully readable!
+        try (Stream<Map.Entry<BigId, IObsData>> allDayA = store.selectEntries(
+                new ObsFilter.Builder().withDataStreams(occStream, fallbackStream).build())) {
+            List<IObsData> rows = allDayA.map(Map.Entry::getValue).toList();
+            assertEquals(12, rows.size());
+            assertEquals(6L, rows.stream().filter(o -> fallbackStream.equals(o.getDataStreamID())).count());
+        }
+
+        // --- Part B: Fail closed when stream is missing from BOTH oscar_archive_schema AND obs_datastreams! ---
+        Instant dayB = Instant.parse("2026-08-15T00:00:00Z");
+        store.add(eventOccupancyObs(occStream, dayB.plusSeconds(30L), dayB.plusSeconds(30L),
+                "orphan-occ-1", false, false, 20.0, 1.0, -1, 0));
+        store.add(vehicleOcrObs(orphanStream, dayB.plusSeconds(45L), dayB.plusSeconds(45L),
+                "orphan-occ-1", "ORPHAN12345"));
+        commitStore(store);
+        ArchiveGeneration dayBGen = store.archiveWindow(
+                dayB, dayB.plus(30, ChronoUnit.MINUTES), TieredArchiveConfig.PROFILE_RAW_EVENTS)
+                .orElseThrow();
+        store.maintainArchiveLifecycle();
+
+        try (Connection conn = openPg()) {
+            try (PreparedStatement backdateB = conn.prepareStatement(
+                    "UPDATE oscar_archive_generation SET activated_at = ? WHERE id = ?")) {
+                UtcJdbcTime.setInstant(backdateB, 1, now.minus(3, ChronoUnit.HOURS));
+                backdateB.setObject(2, dayBGen.id());
+                assertEquals(1, backdateB.executeUpdate());
+            }
+            try (PreparedStatement delArch = conn.prepareStatement(
+                    "DELETE FROM oscar_archive_schema WHERE generation_id = ? AND datastream_id = ?")) {
+                delArch.setObject(1, dayBGen.id());
+                delArch.setLong(2, orphanStream.getIdAsLong());
+                assertEquals(1, delArch.executeUpdate());
+            }
+            try (PreparedStatement delDs = conn.prepareStatement(
+                    "DELETE FROM " + ArchiveExporter.safeIdentifier(dsTable) + " WHERE id = ?")) {
+                delDs.setLong(1, orphanStream.getIdAsLong());
+                assertEquals(1, delDs.executeUpdate());
+            }
+        }
+
+        try {
+            store.runCompactionCycle(now);
+            fail("Expected compaction to fail closed when datastream schema is missing from BOTH oscar_archive_schema and obs_datastreams");
+        } catch (IllegalStateException expected) {
+            assertTrue("Expected exact missing schema error for stream " + orphanStream.getIdAsLong() +
+                            " but got: " + expected.getMessage(),
+                    expected.getMessage() != null &&
+                            expected.getMessage().contains("Missing datastream schema for stream " + orphanStream.getIdAsLong()));
+        }
+
+        // Source generation must remain SEALED untouched and zero .partial files left behind after rollback!
+        try (Connection conn = openPg()) {
+            assertEquals("SEALED", queryGenerationState(conn, dayBGen.id()));
+            assertEquals(TieredArchiveConfig.PROFILE_RAW_EVENTS, queryGenerationProfile(conn, dayBGen.id()));
+        }
+        try (Stream<Path> walk = Files.walk(archiveRoot)) {
+            long partialCount = walk.filter(p -> p.getFileName().toString().endsWith(".partial")).count();
+            assertEquals("Failed compaction must clean up all .partial staging files", 0L, partialCount);
+        }
     }
 }
