@@ -172,6 +172,9 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
     private final Map<Long, PersistedStreamRange> persistedImmutableRanges = new ConcurrentHashMap<>();
     private final ThreadLocal<PendingWriteContext> activeWriteContext = new ThreadLocal<>();
     private final Map<Long, Boolean> eventOnlyProfileStreamCache = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicLong dataStreamCacheVersion =
+            new java.util.concurrent.atomic.AtomicLong();
+    private volatile List<DataStreamSchemaSnapshot> cachedDataStreamSchemas;
     private final ThreadLocal<Map<Long, IDataStreamInfo>> pinnedDataStreamSchemas =
             new ThreadLocal<>();
     private final java.util.concurrent.atomic.AtomicLong lastMutableReindexEpochMillis =
@@ -348,12 +351,16 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
         liveOnlyDataStreams.remove(dataStreamId);
         immutableDataStreamCache.remove(dataStreamId);
         eventOnlyProfileStreamCache.remove(dataStreamId);
+        dataStreamCacheVersion.incrementAndGet();
+        cachedDataStreamSchemas = null;
     }
 
     void clearDataStreamCaches() {
         liveOnlyDataStreams.clear();
         immutableDataStreamCache.clear();
         eventOnlyProfileStreamCache.clear();
+        dataStreamCacheVersion.incrementAndGet();
+        cachedDataStreamSchemas = null;
     }
 
     @Override
@@ -1450,7 +1457,7 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
             return new ColdOffsetStream(Stream.empty(), 0L);
         Instant minResultTime = minResultTimeBound(resolvedFilter);
         Instant maxResultTime = maxResultTimeBound(resolvedFilter);
-        Set<String> allowedProfiles = resolveAllowedProfilesForDataStreams(dataStreams);
+        Set<String> allowedProfiles = resolveAllowedProfilesForQuery(dataStreams, resolvedFilter.getCQLFilter());
         List<ArchiveGeneration> allCandidates = pruneAndBackfillLegacyResultTimeCandidates(
                 archiveCatalog.candidates(
                         bounds.start(), bounds.end(), null, null, null, dataStreams,
@@ -1974,7 +1981,7 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
             return Stream.empty();
         Instant minResultTime = minResultTimeBound(filter);
         Instant maxResultTime = maxResultTimeBound(filter);
-        Set<String> allowedProfiles = resolveAllowedProfilesForDataStreams(dataStreams);
+        Set<String> allowedProfiles = resolveAllowedProfilesForQuery(dataStreams, filter.getCQLFilter());
         Long oneId = filter.getInternalIDs() != null && filter.getInternalIDs().size() == 1
                 ? filter.getInternalIDs().first().getIdAsLong() : null;
         Long minId = filter.getInternalIDs() != null && filter.getInternalIDs().size() > 1
@@ -3242,6 +3249,95 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                 return null;
         }
         return TieredArchiveConfig.EVENT_QUERY_PROFILES;
+    }
+
+    private record DataStreamSchemaSnapshot(
+            long id,
+            String outputName,
+            net.opengis.swe.v20.DataComponent recordStructure) {}
+
+    private List<DataStreamSchemaSnapshot> loadDataStreamSchemas() {
+        if (dataStreamStore == null || pinnedDataStreamSchemas.get() != null)
+            return null;
+        boolean cacheable = dataStreamStore instanceof PostgisDataStreamStoreImpl;
+        long versionBefore = cacheable ? dataStreamCacheVersion.get() : 0L;
+        if (cacheable) {
+            List<DataStreamSchemaSnapshot> cached = cachedDataStreamSchemas;
+            if (cached != null)
+                return cached;
+        }
+        List<DataStreamSchemaSnapshot> loaded = new ArrayList<>();
+        try (Stream<Entry<DataStreamKey, IDataStreamInfo>> stream =
+                     dataStreamStore.selectEntries(new DataStreamFilter.Builder().build())) {
+            Iterator<Entry<DataStreamKey, IDataStreamInfo>> it = stream.iterator();
+            while (it.hasNext()) {
+                Entry<DataStreamKey, IDataStreamInfo> entry = it.next();
+                if (entry == null)
+                    return null;
+                DataStreamKey key = entry.getKey();
+                IDataStreamInfo info = entry.getValue();
+                if (key == null || key.getInternalID() == null || info == null)
+                    return null;
+                if (key.getInternalID().getScope() != idScope)
+                    continue;
+                loaded.add(new DataStreamSchemaSnapshot(
+                        key.getInternalID().getIdAsLong(),
+                        info.getOutputName(),
+                        info.getRecordStructure()));
+            }
+        }
+        List<DataStreamSchemaSnapshot> snapshot = List.copyOf(loaded);
+        if (cacheable && !snapshot.isEmpty() && dataStreamCacheVersion.get() == versionBefore) {
+            cachedDataStreamSchemas = snapshot;
+        }
+        return snapshot;
+    }
+
+    /**
+     * Resolves the allowed cold-archive profiles for a tiered query. When
+     * explicit {@code dataStreams} are provided, delegates directly to
+     * {@link #resolveAllowedProfilesForDataStreams(Set)}. When the query omits
+     * {@code dataStreams} but supplies a CQL filter (such as unscoped
+     * {@code gammaAlarm = true OR neutronAlarm = true} counts or searches),
+     * inspects registered datastream schemas to determine whether the predicate
+     * can only match {@link TieredArchiveConfig#EVENT_OUTPUT_NAMES} streams; if
+     * so, routes those inferred datastreams through
+     * {@link #resolveAllowedProfilesForDataStreams(Set)} so any stream with
+     * legacy {@code RAW_TELEMETRY}/{@code DAILY_TELEMETRY} generations fails
+     * open to {@code null} (all profiles).
+     */
+    public Set<String> resolveAllowedProfilesForQuery(
+            Set<Long> dataStreams, org.geotools.api.filter.Filter cqlFilter) {
+        if (!archiveConfig.enabled)
+            return null;
+        if (dataStreams != null && !dataStreams.isEmpty())
+            return resolveAllowedProfilesForDataStreams(dataStreams);
+        if (cqlFilter == null ||
+                cqlFilter == org.geotools.api.filter.Filter.INCLUDE ||
+                cqlFilter == org.geotools.api.filter.Filter.EXCLUDE)
+            return null;
+        if (dataStreamStore == null)
+            return null;
+        // Fail open immediately when the predicate can match a schemaless/empty
+        // JSON object (e.g. NOT(...), property = null, PropertyIsNotEqualTo).
+        if (JsonCqlEvaluator.canMatchPropertySchema(cqlFilter, path -> false))
+            return null;
+        List<DataStreamSchemaSnapshot> allStreams = loadDataStreamSchemas();
+        if (allStreams == null || allStreams.isEmpty())
+            return null;
+        Set<Long> inferredEventStreams = new HashSet<>();
+        for (DataStreamSchemaSnapshot stream : allStreams) {
+            if (stream.recordStructure() == null)
+                return null;
+            if (JsonCqlEvaluator.canMatchRecordSchema(cqlFilter, stream.recordStructure())) {
+                if (!TieredArchiveConfig.isEventOutputName(stream.outputName()))
+                    return null;
+                inferredEventStreams.add(stream.id());
+            }
+        }
+        if (inferredEventStreams.isEmpty())
+            return null;
+        return resolveAllowedProfilesForDataStreams(inferredEventStreams);
     }
 
     private static int adaptiveInitialPageSize(long callerLimit) {
@@ -5711,7 +5807,7 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                     ? resolvedFilter.getInternalIDs().first().getIdAsLong() : null;
             Long maxId = resolvedFilter.getInternalIDs() != null && resolvedFilter.getInternalIDs().size() > 1
                     ? resolvedFilter.getInternalIDs().last().getIdAsLong() : null;
-            Set<String> allowedProfiles = resolveAllowedProfilesForDataStreams(dataStreams);
+            Set<String> allowedProfiles = resolveAllowedProfilesForQuery(dataStreams, resolvedFilter.getCQLFilter());
             List<ArchiveGeneration> candidates = pruneAndBackfillLegacyResultTimeCandidates(
                     archiveCatalog.candidates(
                             bounds.start(), bounds.end(), oneId, minId, maxId,

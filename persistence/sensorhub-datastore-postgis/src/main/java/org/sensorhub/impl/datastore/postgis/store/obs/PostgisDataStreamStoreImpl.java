@@ -375,6 +375,8 @@ public class PostgisDataStreamStoreImpl extends PostgisStore<QueryBuilderDataStr
                         if (rs.next()) {
                             generatedKey = rs.getLong(1);
                         }
+                        if (obsStore instanceof OscarTieredObsStore tiered)
+                            tiered.evictDataStreamCaches(generatedKey);
                         return new DataStreamKey(BigId.fromLong(obsStore.idScope, generatedKey));
                     }
                 } else {

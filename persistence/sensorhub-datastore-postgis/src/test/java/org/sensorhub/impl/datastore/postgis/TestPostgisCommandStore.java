@@ -604,4 +604,220 @@ public class TestPostgisCommandStore extends AbstractTestCommandStore<PostgisCom
             assertEquals(5, s.toList().size());
         }
     }
+
+    @Test
+    public void testSelectEntriesMatchingResultTextZeroIndexPushdown() throws Exception {
+        SWEHelper fac = new SWEHelper();
+        var paramDesc = fac.createRecord()
+                .name("adjudicationControl")
+                .addField("feedback", fac.createText())
+                .build();
+        var resDesc = fac.createRecord()
+                .name("result")
+                .addField("vehicleId", fac.createText())
+                .addField("feedback", fac.createText())
+                .build();
+
+        var stream1Info = new CommandStreamInfo.Builder()
+                .withName("adjudicationControl")
+                .withRecordDescription(paramDesc)
+                .withRecordEncoding(new TextEncodingImpl())
+                .withResultDescription(resDesc)
+                .withResultEncoding(new TextEncodingImpl())
+                .withSystem(new FeatureId(bigId(11), "urn:osh:system:lane:pushdown-lane-1"))
+                .build();
+        var stream2Info = new CommandStreamInfo.Builder()
+                .withName("adjudicationControl")
+                .withRecordDescription(paramDesc)
+                .withRecordEncoding(new TextEncodingImpl())
+                .withResultDescription(resDesc)
+                .withResultEncoding(new TextEncodingImpl())
+                .withSystem(new FeatureId(bigId(12), "urn:osh:system:lane:pushdown-lane-2"))
+                .build();
+        BigId stream1 = cmdStore.getCommandStreams().add(stream1Info).getInternalID();
+        BigId stream2 = cmdStore.getCommandStreams().add(stream2Info).getInternalID();
+
+        // Spread timestamps across distinct days so reportTime/issueTime scoping tests are timezone-agnostic
+        Instant d1 = Instant.parse("2025-03-10T12:00:00Z");
+        Instant d2 = Instant.parse("2025-06-15T12:00:00Z");
+        Instant d3 = Instant.parse("2025-09-20T12:00:00Z");
+        Instant d4 = Instant.parse("2025-11-25T12:00:00Z");
+
+        var p1 = paramDesc.createDataBlock();
+        p1.setStringValue(0, "p1");
+        BigId cmdExact = cmdStore.add(new CommandData.Builder()
+                .withCommandStream(stream1).withSender("op1").withIssueTime(d1).withParams(p1).build());
+        BigId cmdSpacedHyphen = cmdStore.add(new CommandData.Builder()
+                .withCommandStream(stream1).withSender("op2").withIssueTime(d2).withParams(p1).build());
+        BigId cmdStream2Match = cmdStore.add(new CommandData.Builder()
+                .withCommandStream(stream2).withSender("op1").withIssueTime(d3).withParams(p1).build());
+        BigId cmdNonMatch = cmdStore.add(new CommandData.Builder()
+                .withCommandStream(stream1).withSender("op1").withIssueTime(d3).withParams(p1).build());
+        BigId cmdAccepted = cmdStore.add(new CommandData.Builder()
+                .withCommandStream(stream1).withSender("op1").withIssueTime(d4).withParams(p1).build());
+        BigId cmdNullResult = cmdStore.add(new CommandData.Builder()
+                .withCommandStream(stream1).withSender("op1").withIssueTime(d4).withParams(p1).build());
+
+        PostgisCommandStatusStore statusStore = (PostgisCommandStatusStore) cmdStore.getStatusReports();
+
+        var rExact = resDesc.createDataBlock();
+        rExact.setStringValue(0, "EGHU3972694");
+        rExact.setStringValue(1, "cleared exact");
+        BigId stExact = statusStore.add(new CommandStatus.Builder()
+                .withCommand(cmdExact).withReportTime(d1.plusSeconds(5))
+                .withStatusCode(ICommandStatus.CommandStatusCode.COMPLETED)
+                .withResult(CommandResult.withData(rExact)).build());
+
+        var rSpacedHyphen = resDesc.createDataBlock();
+        rSpacedHyphen.setStringValue(0, "eghu 397269-4");
+        rSpacedHyphen.setStringValue(1, "cleared hyphenated");
+        BigId stSpacedHyphen = statusStore.add(new CommandStatus.Builder()
+                .withCommand(cmdSpacedHyphen).withReportTime(d2.plusSeconds(5))
+                .withStatusCode(ICommandStatus.CommandStatusCode.COMPLETED)
+                .withResult(CommandResult.withData(rSpacedHyphen)).build());
+
+        var rStream2 = resDesc.createDataBlock();
+        rStream2.setStringValue(0, "EgHu-397 2694");
+        rStream2.setStringValue(1, "lane 2 match");
+        BigId stStream2 = statusStore.add(new CommandStatus.Builder()
+                .withCommand(cmdStream2Match).withReportTime(d3.plusSeconds(5))
+                .withStatusCode(ICommandStatus.CommandStatusCode.COMPLETED)
+                .withResult(CommandResult.withData(rStream2)).build());
+
+        var rOther = resDesc.createDataBlock();
+        rOther.setStringValue(0, "MSKU1234567");
+        rOther.setStringValue(1, "different vehicle");
+        statusStore.add(new CommandStatus.Builder()
+                .withCommand(cmdNonMatch).withReportTime(d3.plusSeconds(10))
+                .withStatusCode(ICommandStatus.CommandStatusCode.COMPLETED)
+                .withResult(CommandResult.withData(rOther)).build());
+
+        var rAccepted = resDesc.createDataBlock();
+        rAccepted.setStringValue(0, "EGHU 3972694");
+        rAccepted.setStringValue(1, "accepted status");
+        BigId stAccepted = statusStore.add(new CommandStatus.Builder()
+                .withCommand(cmdAccepted).withReportTime(d4.plusSeconds(5))
+                .withStatusCode(ICommandStatus.CommandStatusCode.ACCEPTED)
+                .withResult(CommandResult.withData(rAccepted)).build());
+
+        statusStore.add(new CommandStatus.Builder()
+                .withCommand(cmdNullResult).withReportTime(d4.plusSeconds(10))
+                .withStatusCode(ICommandStatus.CommandStatusCode.COMPLETED).build());
+
+        // 1. Exact, lowercase/spaced/hyphenated matches across all streams (ordered newest first)
+        CommandStatusFilter completedOnly = new CommandStatusFilter.Builder()
+                .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                .build();
+        java.util.List<Map.Entry<BigId, ICommandStatus>> allCompletedMatches;
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     statusStore.selectEntriesMatchingResultText(completedOnly, "  eghu3972694 ", true, 0)) {
+            allCompletedMatches = s.toList();
+        }
+        assertEquals(java.util.List.of(stStream2, stSpacedHyphen, stExact),
+                allCompletedMatches.stream().map(Map.Entry::getKey).toList());
+        // Verify inline DataBlock deserialization worked via projected _oscar_cmd_stream_id
+        assertEquals("eghu 397269-4",
+                allCompletedMatches.get(1).getValue().getResult().getInlineRecords().iterator().next().getStringValue(0));
+
+        // 2. Non-matching token returns 0 rows
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     statusStore.selectEntriesMatchingResultText(completedOnly, "ZZZZ9999999", true, 50)) {
+            assertEquals(0L, s.count());
+        }
+
+        // 3. Unfiltered statusCode includes ACCEPTED row newest first
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     statusStore.selectEntriesMatchingResultText(null, "EGHU3972694", true, 2)) {
+            java.util.List<BigId> top2 = s.map(Map.Entry::getKey).toList();
+            assertEquals(java.util.List.of(stAccepted, stStream2), top2);
+        }
+
+        // 4. commandStreamID scoping (stream1 only -> excludes stStream2) + maxRows cap
+        CommandStatusFilter stream1Filter = new CommandStatusFilter.Builder()
+                .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                .withCommands(new org.sensorhub.api.datastore.command.CommandFilter.Builder()
+                        .withCommandStreams(stream1)
+                        .build())
+                .build();
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     statusStore.selectEntriesMatchingResultText(stream1Filter, "EGHU3972694", true, 10)) {
+            assertEquals(java.util.List.of(stSpacedHyphen, stExact),
+                    s.map(Map.Entry::getKey).toList());
+        }
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     statusStore.selectEntriesMatchingResultText(stream1Filter, "EGHU3972694", true, 1)) {
+            assertEquals(java.util.List.of(stSpacedHyphen),
+                    s.map(Map.Entry::getKey).toList());
+        }
+
+        // 5. command internalID scoping
+        CommandStatusFilter singleCmdFilter = new CommandStatusFilter.Builder()
+                .withCommands(cmdExact)
+                .build();
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     statusStore.selectEntriesMatchingResultText(singleCmdFilter, "EGHU3972694", true, 10)) {
+            assertEquals(java.util.List.of(stExact), s.map(Map.Entry::getKey).toList());
+        }
+
+        // 6. reportTime range scoping (captures only d2)
+        CommandStatusFilter reportRangeFilter = new CommandStatusFilter.Builder()
+                .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                .withReportTimeDuring(d2.minus(2, ChronoUnit.DAYS), d2.plus(2, ChronoUnit.DAYS))
+                .build();
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     statusStore.selectEntriesMatchingResultText(reportRangeFilter, "EGHU3972694", true, 10)) {
+            assertEquals(java.util.List.of(stSpacedHyphen), s.map(Map.Entry::getKey).toList());
+        }
+
+        // 7. issueTime range scoping (captures d2 and d3, excludes d1 and d4)
+        CommandStatusFilter issueRangeFilter = new CommandStatusFilter.Builder()
+                .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                .withCommands(new org.sensorhub.api.datastore.command.CommandFilter.Builder()
+                        .withCommandStreams(stream1, stream2)
+                        .withIssueTimeDuring(d2.minus(2, ChronoUnit.DAYS), d3.plus(2, ChronoUnit.DAYS))
+                        .build())
+                .build();
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     statusStore.selectEntriesMatchingResultText(issueRangeFilter, "EGHU3972694", true, 10)) {
+            assertEquals(java.util.List.of(stStream2, stSpacedHyphen), s.map(Map.Entry::getKey).toList());
+        }
+
+        // 8. valuePredicate combined with maxRows preserves predicate evaluation before limit
+        CommandStatusFilter withValuePred = new CommandStatusFilter.Builder()
+                .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                .withValuePredicate(st -> st.getCommandID().equals(cmdExact))
+                .build();
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     statusStore.selectEntriesMatchingResultText(withValuePred, "EGHU3972694", true, 1)) {
+            assertEquals(java.util.List.of(stExact), s.map(Map.Entry::getKey).toList());
+        }
+
+        // 9. Fallback on blank/invalid tokens and complex CommandFilter (senderID) matches selectEntries
+        long expectedCompletedTotal;
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s = statusStore.selectEntries(completedOnly)) {
+            expectedCompletedTotal = s.count();
+        }
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     statusStore.selectEntriesMatchingResultText(completedOnly, "   ", true, 1)) {
+            assertEquals(expectedCompletedTotal, s.count());
+        }
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     statusStore.selectEntriesMatchingResultText(completedOnly, "EGHU-3972", true, 1)) {
+            assertEquals(expectedCompletedTotal, s.count());
+        }
+        CommandStatusFilter latestScoped = new CommandStatusFilter.Builder()
+                .latestReport()
+                .withCommands(new org.sensorhub.api.datastore.command.CommandFilter.Builder()
+                        .withCommandStreams(stream1)
+                        .build())
+                .build();
+        long expectedLatestCount;
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s = statusStore.selectEntries(latestScoped)) {
+            expectedLatestCount = s.count();
+        }
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     statusStore.selectEntriesMatchingResultText(latestScoped, "EGHU3972694", true, 10)) {
+            assertEquals(expectedLatestCount, s.count());
+        }
+    }
 }

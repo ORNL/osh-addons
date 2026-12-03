@@ -37,6 +37,7 @@ import org.vast.data.TextEncodingImpl;
 import org.vast.swe.SWEHelper;
 
 import java.lang.reflect.Proxy;
+import java.sql.Array;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -45,6 +46,7 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
@@ -59,6 +61,7 @@ import java.util.stream.Stream;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.sensorhub.api.datastore.command.ICommandStatusStore.CommandStatusField.COMMAND_ID;
@@ -513,6 +516,123 @@ public class PostgisCommandStatusStreamingTest {
                 nonAutoHarness.closeEvents);
     }
 
+    @Test
+    public void testResultTextPushdownSqlGenerationAndFallbackGuards() {
+        QueryBuilderCommandStatusStore builder = createLinkedStatusBuilder();
+        Instant t1 = Instant.parse("2025-01-01T00:00:00Z");
+        Instant t2 = Instant.parse("2026-01-01T00:00:00Z");
+
+        // 1. Full pushdown with statusCode, reportTime, commandStreamIDs, issueTime, ordering, limit
+        CommandStatusFilter fullFilter = new CommandStatusFilter.Builder()
+                .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                .withReportTimeDuring(t1, t2)
+                .withCommands(new CommandFilter.Builder()
+                        .withCommandStreams(BigId.fromLong(ID_SCOPE, 42L), BigId.fromLong(ID_SCOPE, 43L))
+                        .withIssueTimeDuring(t1, t2)
+                        .build())
+                .build();
+        ParameterizedQuery q = builder.createParameterizedSelectEntriesMatchingResultTextQuery(
+                fullFilter, "%E%G%H%U%3%9%7%2%6%9%4%", true, 250L);
+        assertNotNull(q);
+        String sql = q.sql();
+        assertTrue("Expected MATERIALIZED CTE: " + sql,
+                sql.startsWith("WITH matched_cs AS MATERIALIZED (SELECT cs.* FROM cmdstatus cs WHERE "));
+        assertTrue("Expected COLLATE \"C\" ILIKE pushdown: " + sql,
+                sql.contains("(cs.result::text COLLATE \"C\") ILIKE ?"));
+        assertTrue("Expected INNER JOIN on cmd_pkey: " + sql,
+                sql.contains("INNER JOIN cmd c ON c.id = cs.commandID"));
+        assertTrue("Expected projected commandStreamID alias: " + sql,
+                sql.contains("c.commandStreamID AS _oscar_cmd_stream_id"));
+        assertTrue("Expected commandStreamID ANY array filter: " + sql,
+                sql.contains("c.commandStreamID = ANY (?::bigint[])"));
+        assertTrue("Expected newest-first ordering: " + sql,
+                sql.contains("ORDER BY cs.reportTime DESC, cs.id DESC"));
+        assertTrue("Expected parameterized LIMIT: " + sql, sql.endsWith("LIMIT ?"));
+        assertTrue(q.parameters().contains("%E%G%H%U%3%9%7%2%6%9%4%"));
+        assertTrue(q.parameters().contains(new ParameterizedQuery.BigIntArray(new Long[]{42L, 43L})));
+        assertEquals(250L, q.parameters().get(q.parameters().size() - 1));
+
+        // 2. Without CommandFilter -> LEFT JOIN + projection, no WHERE on outer query
+        ParameterizedQuery noCmd = builder.createParameterizedSelectEntriesMatchingResultTextQuery(
+                new CommandStatusFilter.Builder().build(), "%A%B%", false, Long.MAX_VALUE);
+        assertNotNull(noCmd);
+        assertTrue(noCmd.sql().contains("LEFT JOIN cmd c ON c.id = cs.commandID"));
+        assertFalse(noCmd.sql().contains("ORDER BY"));
+        assertFalse(noCmd.sql().contains("LIMIT"));
+
+        // 3. Unsupported filters return null so caller falls back cleanly to selectEntries
+        assertNull(builder.createParameterizedSelectEntriesMatchingResultTextQuery(
+                new CommandStatusFilter.Builder().latestReport().build(), "%A%", true, 10L));
+        assertNull(builder.createParameterizedSelectEntriesMatchingResultTextQuery(
+                new CommandStatusFilter.Builder()
+                        .withCommands(new CommandFilter.Builder().withSenderIDs("op1").build())
+                        .build(), "%A%", true, 10L));
+        assertNull(builder.createParameterizedSelectEntriesMatchingResultTextQuery(
+                new CommandStatusFilter.Builder()
+                        .withCommands(new CommandFilter.Builder().withSystems(BigId.fromLong(ID_SCOPE, 9L)).build())
+                        .build(), "%A%", true, 10L));
+        assertNull(builder.createParameterizedSelectEntriesMatchingResultTextQuery(
+                new CommandStatusFilter.Builder()
+                        .withCommands(new CommandFilter.Builder().withValuePredicate(c -> true).build())
+                        .build(), "%A%", true, 10L));
+        assertNull(builder.createParameterizedSelectEntriesMatchingResultTextQuery(
+                new CommandStatusFilter.Builder()
+                        .withCommands(new CommandFilter.Builder().withCommandStreams(Collections.emptyList()).build())
+                        .build(), "%A%", true, 10L));
+    }
+
+    @Test
+    public void testResultTextPushdownFreesJdbcArraysAndFallsBackOnInvalidTokens() throws Exception {
+        ICommandStreamInfo streamInfo = createTestCommandStreamInfo();
+        List<FakeStatusRow> rows = createStatusRows(5, streamInfo, true, -1);
+
+        CommandStatusFilter streamScoped = new CommandStatusFilter.Builder()
+                .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                .withCommands(new CommandFilter.Builder()
+                        .withCommandStreams(BigId.fromLong(ID_SCOPE, STREAM_ID))
+                        .build())
+                .build();
+
+        // 1. Valid lowercase/padded token uses MATERIALIZED CTE, binds %E%G%H%U%1%, frees JDBC Array before rollback
+        RecordingJdbcHarness okHarness = new RecordingJdbcHarness(rows, true, true);
+        TestableCommandStatusStore okStore = new TestableCommandStatusStore(okHarness, streamInfo);
+        List<Map.Entry<BigId, ICommandStatus>> matched;
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     okStore.selectEntriesMatchingResultText(streamScoped, "  eghu1  ", true, 3)) {
+            matched = s.toList();
+        }
+        assertEquals(3, matched.size());
+        assertTrue(okHarness.lastSql.get().startsWith("WITH matched_cs AS MATERIALIZED"));
+        assertTrue(okHarness.boundParameters.contains("%E%G%H%U%1%"));
+        assertEquals(1, okHarness.arraysCreated.get());
+        assertEquals(
+                List.of("rs.close", "stmt.close", "array.free", "conn.rollback", "conn.setAutoCommit(true)", "conn.close"),
+                okHarness.closeEvents);
+
+        // 2. Exception during executeQuery still frees allocated JDBC Array cleanly
+        RecordingJdbcHarness errHarness = new RecordingJdbcHarness(rows, true, true);
+        errHarness.failOnExecuteQuery = new SQLException("boom");
+        TestableCommandStatusStore errStore = new TestableCommandStatusStore(errHarness, streamInfo);
+        assertThrows(RuntimeException.class, () ->
+                errStore.selectEntriesMatchingResultText(streamScoped, "EGHU1", true, 5).toList());
+        assertEquals(1, errHarness.arraysCreated.get());
+        assertEquals(
+                List.of("stmt.close", "array.free", "conn.rollback", "conn.setAutoCommit(true)", "conn.close"),
+                errHarness.closeEvents);
+
+        // 3. Invalid tokens (null, blank, non-alnum separator, >64 chars) fall back to standard selectEntries
+        for (String badToken : new String[]{null, "", "   ", "EGHU-3972", "EGHU 3972", "A".repeat(65)}) {
+            RecordingJdbcHarness fbHarness = new RecordingJdbcHarness(rows, true, true);
+            TestableCommandStatusStore fbStore = new TestableCommandStatusStore(fbHarness, streamInfo);
+            List<Map.Entry<BigId, ICommandStatus>> fbRows =
+                    fbStore.selectEntriesMatchingResultText(streamScoped, badToken, true, 2).toList();
+            assertEquals("Fallback must not truncate via maxRows before caller token check", 5, fbRows.size());
+            assertFalse("Fallback must use standard selectEntries SQL, not MATERIALIZED CTE: " + fbHarness.lastSql.get(),
+                    fbHarness.lastSql.get().contains("matched_cs"));
+            assertEquals(0, fbHarness.arraysCreated.get());
+        }
+    }
+
     private static ICommandStreamInfo createTestCommandStreamInfo() {
         SWEHelper fac = new SWEHelper();
         var paramDesc = fac.createRecord()
@@ -633,7 +753,9 @@ public class PostgisCommandStatusStreamingTest {
         final AtomicBoolean fetchSizeBeforeExecute = new AtomicBoolean();
         final AtomicInteger metaDataCalls = new AtomicInteger();
         final AtomicInteger rsNextCalls = new AtomicInteger();
+        final AtomicInteger arraysCreated = new AtomicInteger();
         final AtomicReference<String> lastSql = new AtomicReference<>();
+        final List<Object> boundParameters = new ArrayList<>();
         final List<String> closeEvents = new ArrayList<>();
 
         RecordingJdbcHarness(List<FakeStatusRow> rows, boolean includeProjectedCol, boolean initialAutoCommit) {
@@ -682,6 +804,20 @@ public class PostgisCommandStatusStreamingTest {
                             }
                             yield createPreparedStatement(metaData, autoCommit, executeCalled);
                         }
+                        case "createArrayOf" -> {
+                            arraysCreated.incrementAndGet();
+                            yield (Array) Proxy.newProxyInstance(
+                                    Array.class.getClassLoader(),
+                                    new Class<?>[]{Array.class},
+                                    (arrProxy, arrMethod, arrArgs) -> switch (arrMethod.getName()) {
+                                        case "free" -> {
+                                            closeEvents.add("array.free");
+                                            yield null;
+                                        }
+                                        case "getArray" -> args[1];
+                                        default -> throw new UnsupportedOperationException(arrMethod.getName());
+                                    });
+                        }
                         case "rollback" -> {
                             closeEvents.add("conn.rollback");
                             yield null;
@@ -709,7 +845,14 @@ public class PostgisCommandStatusStreamingTest {
                             fetchSizeSet.set((Integer) args[0]);
                             yield null;
                         }
-                        case "setObject" -> null;
+                        case "setObject" -> {
+                            boundParameters.add(args[1]);
+                            yield null;
+                        }
+                        case "setArray" -> {
+                            boundParameters.add(args[1]);
+                            yield null;
+                        }
                         case "executeQuery" -> {
                             executeCalled.set(true);
                             autoCommitFalseBeforeExecute.set(!autoCommit.get());
