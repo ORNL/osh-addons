@@ -1,10 +1,13 @@
 package org.sensorhub.impl.datastore.postgis.archive;
 
+import net.opengis.swe.v20.DataChoice;
+import net.opengis.swe.v20.DataRecord;
 import org.geotools.api.filter.Filter;
 import org.geotools.filter.text.ecql.ECQL;
 import org.junit.Test;
 import org.sensorhub.api.datastore.obs.ObsFilter;
 import org.sensorhub.impl.datastore.postgis.builder.filter.JsonCqlEvaluator;
+import org.vast.swe.SWEHelper;
 
 import java.nio.file.Path;
 import java.time.Instant;
@@ -143,5 +146,68 @@ public class TestYear10ScaleHardeningUnit {
             expectedEnd = step.sliceStartInclusive();
         }
         assertEquals(base, expectedEnd);
+    }
+
+    @Test
+    public void canMatchRecordSchemaPrunesDisjointTelemetryAndFailsOpenConservatively() throws Exception {
+        SWEHelper fac = new SWEHelper();
+        DataRecord occupancySchema = fac.createRecord()
+                .name("occupancy")
+                .addField("startTime", fac.createTime().asSamplingTimeIsoUTC())
+                .addField("endTime", fac.createTime().asSamplingTimeIsoUTC())
+                .addField("gammaAlarm", fac.createBoolean())
+                .addField("neutronAlarm", fac.createBoolean())
+                .addField("adjudicatedIds", fac.createArray()
+                        .withVariableSize("adjCount")
+                        .withElement("id", fac.createText()))
+                .addField("derivedData", fac.createRecord()
+                        .addField("alarmCategory", fac.createText()))
+                .build();
+
+        DataRecord gammaCountsSchema = fac.createRecord()
+                .name("gammaCounts")
+                .addField("samplingTime", fac.createTime().asSamplingTimeIsoUTC())
+                .addField("gammaCount", fac.createCount())
+                .addField("alarmState", fac.createText())
+                .build();
+
+        Filter alarmOr = ObsFilter.parseCqlFilter("gammaAlarm = true OR neutronAlarm = true");
+        assertTrue(JsonCqlEvaluator.canMatchRecordSchema(alarmOr, occupancySchema));
+        assertFalse(JsonCqlEvaluator.canMatchRecordSchema(alarmOr, gammaCountsSchema));
+
+        // Conjunction with shared timestamp field still rejects telemetry lacking gammaAlarm
+        Filter alarmAndTime = ObsFilter.parseCqlFilter("gammaAlarm = true AND samplingTime >= '2025-01-01T00:00:00Z'");
+        assertFalse(JsonCqlEvaluator.canMatchRecordSchema(alarmAndTime, gammaCountsSchema));
+
+        // Virtual adjudicatedIdsCount maps to adjudicatedIds on legacy occupancy schemas
+        Filter unadj = ObsFilter.parseCqlFilter("adjudicatedIdsCount = 0");
+        assertTrue(JsonCqlEvaluator.canMatchRecordSchema(unadj, occupancySchema));
+        assertFalse(JsonCqlEvaluator.canMatchRecordSchema(unadj, gammaCountsSchema));
+
+        // Nested RS-350 derivedData.alarmCategory
+        Filter rs350 = ObsFilter.parseCqlFilter("derivedData.alarmCategory LIKE '%Gamma%'");
+        assertTrue(JsonCqlEvaluator.canMatchRecordSchema(rs350, occupancySchema));
+        assertFalse(JsonCqlEvaluator.canMatchRecordSchema(rs350, gammaCountsSchema));
+
+        // Shared field alarmState matches telemetry schema -> caller fails open to all profiles
+        Filter fault = ObsFilter.parseCqlFilter("alarmState = 'Fault - Gamma High'");
+        assertTrue(JsonCqlEvaluator.canMatchRecordSchema(fault, gammaCountsSchema));
+        assertFalse(JsonCqlEvaluator.canMatchRecordSchema(fault, occupancySchema));
+
+        // Conservative fail-open cases: NOT, = null, <>, DataChoice, null schema
+        Filter negated = ECQL.toFilter("NOT (gammaAlarm = true)");
+        assertTrue(JsonCqlEvaluator.canMatchPropertySchema(negated, p -> false));
+        assertTrue(JsonCqlEvaluator.canMatchRecordSchema(negated, gammaCountsSchema));
+
+        Filter notEq = ECQL.toFilter("gammaAlarm <> true");
+        assertTrue(JsonCqlEvaluator.canMatchPropertySchema(notEq, p -> false));
+        assertTrue(JsonCqlEvaluator.canMatchRecordSchema(notEq, gammaCountsSchema));
+
+        DataChoice choice = fac.createChoice().name("choice").build();
+        assertTrue(JsonCqlEvaluator.canMatchRecordSchema(alarmOr, choice));
+        assertTrue(JsonCqlEvaluator.canMatchRecordSchema(alarmOr, null));
+
+        assertTrue(JsonCqlEvaluator.canMatchRecordSchema(Filter.INCLUDE, gammaCountsSchema));
+        assertFalse(JsonCqlEvaluator.canMatchRecordSchema(Filter.EXCLUDE, occupancySchema));
     }
 }

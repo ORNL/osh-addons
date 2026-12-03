@@ -48,6 +48,7 @@ import static org.sensorhub.api.datastore.command.ICommandStatusStore.CommandSta
 
 public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandStatusStore> implements ICommandStatusStore {
     private static final Logger logger = LoggerFactory.getLogger(PostgisCommandStoreImpl.class);
+    private static final int MAX_RESULT_TEXT_TOKEN_LENGTH = 64;
     PostgisCommandStoreImpl commandStore;
 
     public PostgisCommandStatusStore(PostgisCommandStoreImpl commandStore, String url, String dbName, String login, String password,
@@ -143,6 +144,83 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
                         Spliterators.spliteratorUnknownSize(iterator, Spliterator.ORDERED | Spliterator.NONNULL),
                         false)
                 .onClose(iterator::close);
+    }
+
+    /**
+     * Zero-index SQL pushdown for case- and separator-insensitive alphanumeric
+     * substring search against {@code commandstatus.result::text}. Evaluates the
+     * {@code commandstatus} predicates inside a {@code MATERIALIZED} CTE before
+     * joining {@code command} so PostgreSQL probes {@code cmd_pkey} only for
+     * surviving matches instead of hashing the full command table.
+     *
+     * <p>Falls back cleanly to {@link #selectEntries(CommandStatusFilter)} when
+     * {@code normalizedAlnumToken} is invalid or when {@code filter} contains
+     * clauses not handled by the materialized fast path.</p>
+     */
+    public Stream<Entry<BigId, ICommandStatus>> selectEntriesMatchingResultText(
+            CommandStatusFilter filter,
+            String normalizedAlnumToken,
+            boolean orderedNewestFirst,
+            int maxRows) {
+        CommandStatusFilter effectiveFilter = filter != null ? filter : selectAllFilter();
+        long filterLimit = effectiveFilter.getLimit();
+        if (filterLimit <= 0L) {
+            return Stream.empty();
+        }
+        String token = normalizeAlnumToken(normalizedAlnumToken);
+        if (token == null) {
+            return selectEntries(effectiveFilter);
+        }
+        long effectiveLimit = maxRows > 0 ? Math.min(filterLimit, (long) maxRows) : filterLimit;
+        long sqlLimit = effectiveFilter.getValuePredicate() == null ? effectiveLimit : Long.MAX_VALUE;
+        String likePattern = buildSeparatorTolerantLikePattern(token);
+        ParameterizedQuery query = queryBuilder.createParameterizedSelectEntriesMatchingResultTextQuery(
+                effectiveFilter, likePattern, orderedNewestFirst, sqlLimit);
+        if (query == null) {
+            return selectEntries(effectiveFilter);
+        }
+        if (logger.isDebugEnabled()) {
+            logger.debug(query.sql());
+        }
+        CommandStatusCursorIterator iterator = new CommandStatusCursorIterator(
+                this::openCursorConnection,
+                query,
+                effectiveLimit,
+                STREAM_FETCH_SIZE,
+                (resultSet, columns) -> resultSetToEntry(resultSet, null, columns),
+                effectiveFilter.getValuePredicate());
+        return StreamSupport.stream(
+                        Spliterators.spliteratorUnknownSize(iterator, Spliterator.ORDERED | Spliterator.NONNULL),
+                        false)
+                .onClose(iterator::close);
+    }
+
+    private static String normalizeAlnumToken(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty() || trimmed.length() > MAX_RESULT_TEXT_TOKEN_LENGTH) {
+            return null;
+        }
+        String upper = trimmed.toUpperCase(Locale.ROOT);
+        for (int i = 0; i < upper.length(); i++) {
+            char c = upper.charAt(i);
+            boolean valid = (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+            if (!valid) {
+                return null;
+            }
+        }
+        return upper;
+    }
+
+    private static String buildSeparatorTolerantLikePattern(String upperAlnumToken) {
+        StringBuilder pattern = new StringBuilder(upperAlnumToken.length() * 2 + 1);
+        pattern.append('%');
+        for (int i = 0; i < upperAlnumToken.length(); i++) {
+            pattern.append(upperAlnumToken.charAt(i)).append('%');
+        }
+        return pattern.toString();
     }
 
     private Entry<BigId, ICommandStatus> resultSetToEntry(
@@ -346,6 +424,7 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
         private boolean previousAutoCommit = true;
         private boolean transactionStarted = false;
         private PreparedStatement statement;
+        private List<Array> boundArrays;
         private ResultSet resultSet;
         private CommandStatusColumns columns;
 
@@ -409,7 +488,16 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
                     this.statement = stmt;
                 }
                 stmt.setFetchSize(fetchSize);
-                query.bind(stmt);
+                List<Array> arrays = query.bindWithArrays(conn, stmt);
+                if (!arrays.isEmpty()) {
+                    synchronized (closeLock) {
+                        if (closed) {
+                            freeDetachedArrays(arrays);
+                            return;
+                        }
+                        this.boundArrays = arrays;
+                    }
+                }
                 ResultSet rs = stmt.executeQuery();
                 synchronized (closeLock) {
                     if (closed) {
@@ -495,6 +583,7 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
         private void closeInternal(Throwable primaryError) {
             ResultSet rsToClose;
             PreparedStatement stmtToClose;
+            List<Array> arraysToFree;
             Connection connToClose;
             boolean rollbackAndRestore;
             boolean autoCommitToRestore;
@@ -506,11 +595,13 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
                 nextEntry = null;
                 rsToClose = this.resultSet;
                 stmtToClose = this.statement;
+                arraysToFree = this.boundArrays;
                 connToClose = this.connection;
                 rollbackAndRestore = this.transactionStarted;
                 autoCommitToRestore = this.previousAutoCommit;
                 this.resultSet = null;
                 this.statement = null;
+                this.boundArrays = null;
                 this.connection = null;
                 this.transactionStarted = false;
             }
@@ -527,6 +618,15 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
                     stmtToClose.close();
                 } catch (Throwable t) {
                     firstFailure = recordCloseFailure(primaryError, firstFailure, t);
+                }
+            }
+            if (arraysToFree != null) {
+                for (Array array : arraysToFree) {
+                    try {
+                        array.free();
+                    } catch (Throwable t) {
+                        firstFailure = recordCloseFailure(primaryError, firstFailure, t);
+                    }
                 }
             }
             if (connToClose != null) {
@@ -578,6 +678,16 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
                 stmt.close();
             } catch (Throwable t) {
                 logger.debug("Error closing detached command status statement", t);
+            }
+        }
+
+        private static void freeDetachedArrays(List<Array> arrays) {
+            for (Array array : arrays) {
+                try {
+                    array.free();
+                } catch (Throwable t) {
+                    logger.debug("Error freeing detached command status SQL array", t);
+                }
             }
         }
 

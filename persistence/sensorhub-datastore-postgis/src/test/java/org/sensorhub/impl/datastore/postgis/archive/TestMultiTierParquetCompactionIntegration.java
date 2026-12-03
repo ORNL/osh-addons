@@ -3620,4 +3620,158 @@ public class TestMultiTierParquetCompactionIntegration {
             assertEquals("Failed compaction must clean up all .partial staging files", 0L, partialCount);
         }
     }
+
+    @Test
+    public void testUnscopedCqlEventProfilePruningAndLegacyTelemetryFailOpen() throws Exception {
+        String table = uniqueTableName("cqlprune");
+        Path archiveRoot = temporary.newFolder("archive-cqlprune").toPath();
+        Path duckTmp = archiveRoot.resolveSibling("ducktmp-cqlprune");
+        TieredArchiveConfig cfg = parquetPrimaryConfig(archiveRoot, duckTmp,
+                List.of("occupancy", "tamper", "gammaCounts", "status"));
+        OscarTieredObsStore store = openStore(table, cfg);
+
+        BigId occStream = addEventOccupancyStream(store, 301L, "occupancy");
+        BigId tamperStream = addTamperStream(store, 301L);
+        BigId gammaStream = addAlarmStateStream(store, 301L, "gammaCounts",
+                new String[]{"Background", "Alarm", "Fault - Gamma High"});
+
+        Instant w1 = Instant.parse("2026-08-10T00:00:00Z");
+        Instant w2 = Instant.parse("2026-08-10T00:30:00Z");
+        Instant w3 = Instant.parse("2026-08-10T01:00:00Z");
+        for (int i = 0; i < 4; i++) {
+            Instant t1 = w1.plusSeconds(60L + i * 15L);
+            Instant t2 = w2.plusSeconds(60L + i * 15L);
+            // w1: 4 gammaAlarm=true; w2: 4 neutronAlarm=true + 2 non-alarm
+            store.add(eventOccupancyObs(occStream, t1, t1, "ev-g-" + i, true, false, 120, 10, 0, 0));
+            store.add(eventOccupancyObs(occStream, t2, t2, "ev-n-" + i, false, true, 10, 120, 0, 0));
+        }
+        store.add(eventOccupancyObs(occStream, w2.plusSeconds(300L), w2.plusSeconds(300L), "ev-ok-1", false, false, 10, 10, 0, 0));
+        store.add(tamperObs(tamperStream, w1.plusSeconds(200L), true));
+        store.add(alarmStateObs(gammaStream, w1.plusSeconds(30L), "Fault - Gamma High"));
+        store.add(alarmStateObs(gammaStream, w2.plusSeconds(30L), "Background"));
+        commitStore(store);
+
+        ArchiveGeneration evGen1 = store.archiveWindow(w1, w2, TieredArchiveConfig.PROFILE_RAW_EVENTS).orElseThrow();
+        ArchiveGeneration telGen1 = store.archiveWindow(w1, w2, TieredArchiveConfig.PROFILE_RAW_TELEMETRY).orElseThrow();
+        store.archiveWindow(w2, w3, TieredArchiveConfig.PROFILE_RAW_EVENTS).orElseThrow();
+        ArchiveGeneration telGen2 = store.archiveWindow(w2, w3, TieredArchiveConfig.PROFILE_RAW_TELEMETRY).orElseThrow();
+        store.maintainArchiveLifecycle();
+
+        // 1) Unscoped alarm/tamper CQL resolves to EVENT_QUERY_PROFILES; shared/negated/unknown CQL fails open to null.
+        ObsFilter unscopedAlarmFilter = new ObsFilter.Builder()
+                .withPhenomenonTime(new TemporalFilter.Builder().withRange(w1, w3).build())
+                .withCQLFilter("gammaAlarm = true OR neutronAlarm = true")
+                .build();
+        ObsFilter unscopedTamperFilter = new ObsFilter.Builder()
+                .withCQLFilter("tamperStatus = true")
+                .build();
+        ObsFilter unscopedFaultFilter = new ObsFilter.Builder()
+                .withCQLFilter("alarmState = 'Fault - Gamma High'")
+                .build();
+        ObsFilter negatedFilter = new ObsFilter.Builder()
+                .withCQLFilter("NOT (gammaAlarm = true)")
+                .build();
+        ObsFilter unknownPropFilter = new ObsFilter.Builder()
+                .withCQLFilter("unknownNonExistentField = true")
+                .build();
+
+        assertEquals(TieredArchiveConfig.EVENT_QUERY_PROFILES,
+                store.resolveAllowedProfilesForQuery(null, unscopedAlarmFilter.getCQLFilter()));
+        assertEquals(TieredArchiveConfig.EVENT_QUERY_PROFILES,
+                store.resolveAllowedProfilesForQuery(null, unscopedTamperFilter.getCQLFilter()));
+        assertNull("Shared alarmState field declared by gammaCounts telemetry stream must fail open",
+                store.resolveAllowedProfilesForQuery(null, unscopedFaultFilter.getCQLFilter()));
+        assertNull("Negated CQL must fail open",
+                store.resolveAllowedProfilesForQuery(null, negatedFilter.getCQLFilter()));
+        assertNull("Unknown CQL property matching zero datastreams must fail open",
+                store.resolveAllowedProfilesForQuery(null, unknownPropFilter.getCQLFilter()));
+
+        // 2) Prove countMatchingEntries, selectEntries, and selectEntries(offset) completely skip RAW_TELEMETRY
+        //    generations by marking RAW_TELEMETRY summary_populated=false and verifying 0 DuckDB reads on telemetry!
+        try (Connection c = openPg();
+             PreparedStatement ps = c.prepareStatement(
+                     "UPDATE oscar_archive_schema SET summary_populated = false WHERE generation_id IN (?, ?)")) {
+            ps.setObject(1, telGen1.id());
+            ps.setObject(2, telGen2.id());
+            ps.executeUpdate();
+        }
+        store.getArchiveReader().resetMaxBatchFileCountSeenForTesting();
+        assertEquals(8L, store.countMatchingEntries(unscopedAlarmFilter));
+        assertEquals("Unscoped alarm count must skip RAW_TELEMETRY and answer purely from event summaries (0 DuckDB files)",
+                0, store.getArchiveReader().maxBatchFileCountSeenForTesting());
+
+        ObsFilter unscopedPagedFilter = new ObsFilter.Builder()
+                .withPhenomenonTime(new TemporalFilter.Builder().withRange(w1, w3).descendingOrder(true).build())
+                .withCQLFilter("gammaAlarm = true OR neutronAlarm = true")
+                .withLimit(5L)
+                .build();
+        try (Stream<Map.Entry<BigId, IObsData>> page = store.selectEntries(unscopedPagedFilter)) {
+            assertEquals(5L, page.count());
+        }
+        try (Stream<Map.Entry<BigId, IObsData>> offsetPage = store.selectEntries(unscopedPagedFilter, null, 2L)) {
+            assertEquals(3L, offsetPage.count());
+        }
+
+        // Restore telemetry summary flags before testing legacy RAW_TELEMETRY fail-open.
+        try (Connection c = openPg();
+             PreparedStatement ps = c.prepareStatement(
+                     "UPDATE oscar_archive_schema SET summary_populated = true WHERE generation_id IN (?, ?)")) {
+            ps.setObject(1, telGen1.id());
+            ps.setObject(2, telGen2.id());
+            ps.executeUpdate();
+        }
+
+        // 3) Legacy deployment fail-open: if an event stream (occupancy) has ANY generation stored in RAW_TELEMETRY,
+        //    resolveAllowedProfilesForQuery MUST fail open to null and never drop rows.
+        try (Connection c = openPg()) {
+            try (PreparedStatement ps = c.prepareStatement(
+                    "UPDATE oscar_archive_generation SET profile = ? WHERE id = ?")) {
+                ps.setString(1, TieredArchiveConfig.PROFILE_RAW_TELEMETRY);
+                ps.setObject(2, evGen1.id());
+                ps.executeUpdate();
+            }
+            try (PreparedStatement ps = c.prepareStatement(
+                    "UPDATE oscar_archive_stream_catalog SET has_telemetry_profile = true " +
+                            "WHERE store_key = ? AND id_scope = ? AND datastream_id = ?")) {
+                ps.setString(1, table);
+                ps.setInt(2, ID_SCOPE);
+                ps.setLong(3, occStream.getIdAsLong());
+                ps.executeUpdate();
+            }
+        }
+
+        OscarTieredObsStore reopened = openStore(table, cfg);
+        assertNull("Legacy occupancy stream present in RAW_TELEMETRY must fail open to all profiles",
+                reopened.resolveAllowedProfilesForQuery(null, unscopedAlarmFilter.getCQLFilter()));
+        assertEquals("Fail-open must still count all 8 alarms including the 4 in legacy RAW_TELEMETRY",
+                8L, reopened.countMatchingEntries(unscopedAlarmFilter));
+        try (Stream<Map.Entry<BigId, IObsData>> allAlarms = reopened.selectEntries(unscopedAlarmFilter)) {
+            assertEquals(8L, allAlarms.count());
+        }
+
+        // 4) Adding a new non-event datastream declaring gammaAlarm invalidates the schema cache immediately.
+        try (Connection c = openPg()) {
+            try (PreparedStatement ps = c.prepareStatement(
+                    "UPDATE oscar_archive_generation SET profile = ? WHERE id = ?")) {
+                ps.setString(1, TieredArchiveConfig.PROFILE_RAW_EVENTS);
+                ps.setObject(2, evGen1.id());
+                ps.executeUpdate();
+            }
+            try (PreparedStatement ps = c.prepareStatement(
+                    "UPDATE oscar_archive_stream_catalog SET has_telemetry_profile = false " +
+                            "WHERE store_key = ? AND id_scope = ? AND datastream_id = ?")) {
+                ps.setString(1, table);
+                ps.setInt(2, ID_SCOPE);
+                ps.setLong(3, occStream.getIdAsLong());
+                ps.executeUpdate();
+            }
+        }
+        OscarTieredObsStore refreshed = openStore(table, cfg);
+        assertEquals(TieredArchiveConfig.EVENT_QUERY_PROFILES,
+                refreshed.resolveAllowedProfilesForQuery(null, unscopedAlarmFilter.getCQLFilter()));
+        // Now register a non-event stream ("status") whose schema declares gammaAlarm
+        addEventOccupancyStream(refreshed, 302L, "status");
+        assertNull("Adding a non-event datastream declaring gammaAlarm must immediately invalidate cached schema snapshot",
+                refreshed.resolveAllowedProfilesForQuery(null, unscopedAlarmFilter.getCQLFilter()));
+    }
 }

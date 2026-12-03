@@ -6,6 +6,11 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonToken;
+import net.opengis.swe.v20.DataArray;
+import net.opengis.swe.v20.DataComponent;
+import net.opengis.swe.v20.DataRecord;
+import net.opengis.swe.v20.SimpleComponent;
+import net.opengis.swe.v20.Vector;
 import org.geotools.api.filter.And;
 import org.geotools.api.filter.BinaryComparisonOperator;
 import org.geotools.api.filter.Filter;
@@ -3370,6 +3375,128 @@ public final class JsonCqlEvaluator {
                 return summary.gammaTrueCount() <= 0L;
             if ("neutronAlarm".equals(name))
                 return summary.neutronTrueCount() <= 0L;
+        }
+        return false;
+    }
+
+    /**
+     * Conservatively checks whether {@code filter} could possibly evaluate to
+     * {@code true} on a JSON observation produced by {@code recordStructure}.
+     *
+     * <p>Returns {@code false} only when every satisfiable branch of
+     * {@code filter} requires a non-null property path that is guaranteed absent
+     * from {@code recordStructure}. Fails open ({@code true}) for {@link Not},
+     * {@code = null}, {@link PropertyIsNotEqualTo}, unsupported AST nodes, or
+     * non-record/vector schemas such as {@code DataChoice}.</p>
+     */
+    public static boolean canMatchRecordSchema(Filter filter, DataComponent recordStructure) {
+        if (filter == null || filter == Filter.INCLUDE)
+            return true;
+        if (filter == Filter.EXCLUDE)
+            return false;
+        if (recordStructure == null || !(recordStructure instanceof DataRecord || recordStructure instanceof Vector))
+            return true;
+        return canMatchPropertySchema(filter, path -> recordSchemaMayContainPath(recordStructure, path));
+    }
+
+    /**
+     * Conservatively checks whether {@code filter} could possibly evaluate to
+     * {@code true} on an observation whose schema satisfies
+     * {@code hasPropertyPath}.
+     */
+    public static boolean canMatchPropertySchema(Filter filter, Predicate<String> hasPropertyPath) {
+        if (filter == null || filter == Filter.INCLUDE)
+            return true;
+        if (filter == Filter.EXCLUDE)
+            return false;
+        if (filter instanceof And and) {
+            List<Filter> children = and.getChildren();
+            if (children == null || children.isEmpty())
+                return true;
+            for (Filter child : children) {
+                if (!canMatchPropertySchema(child, hasPropertyPath))
+                    return false;
+            }
+            return true;
+        }
+        if (filter instanceof Or or) {
+            List<Filter> children = or.getChildren();
+            if (children == null || children.isEmpty())
+                return true;
+            for (Filter child : children) {
+                if (canMatchPropertySchema(child, hasPropertyPath))
+                    return true;
+            }
+            return false;
+        }
+        if (filter instanceof Not) {
+            return true;
+        }
+        if (filter instanceof PropertyIsLike like) {
+            if (like.getExpression() instanceof PropertyName prop)
+                return hasPropertyPath.test(prop.getPropertyName());
+            return true;
+        }
+        if (filter instanceof PropertyIsBetween between) {
+            if (between.getExpression() instanceof PropertyName prop)
+                return hasPropertyPath.test(prop.getPropertyName());
+            return true;
+        }
+        if (filter instanceof PropertyIsNotEqualTo) {
+            return true;
+        }
+        if (filter instanceof BinaryComparisonOperator cmp) {
+            if (cmp.getExpression1() instanceof PropertyName prop &&
+                    cmp.getExpression2() instanceof Literal lit) {
+                if (cmp instanceof PropertyIsEqualTo && lit.getValue() == null)
+                    return true;
+                return hasPropertyPath.test(prop.getPropertyName());
+            }
+            return true;
+        }
+        return true;
+    }
+
+    private static boolean recordSchemaMayContainPath(DataComponent root, String path) {
+        if (path == null || path.isEmpty())
+            return true;
+        String normalized = path.replace('/', '.');
+        String[] segments = normalized.split("\\.", -1);
+        if (segments.length == 0)
+            return true;
+        for (String seg : segments) {
+            if (seg.isEmpty())
+                return true;
+        }
+        return componentMayContainSegments(root, segments, 0);
+    }
+
+    private static boolean componentMayContainSegments(DataComponent current, String[] segments, int depth) {
+        if (current == null)
+            return true;
+        if (!(current instanceof DataRecord || current instanceof Vector)) {
+            // Only DataRecord and Vector serialize as JSON objects with named keys.
+            // DataArray and SimpleComponent cannot have nested JSON sub-properties;
+            // other complex components (e.g. DataChoice) fail open conservatively.
+            return !(current instanceof DataArray || current instanceof SimpleComponent);
+        }
+        String target = segments[depth];
+        int count = current.getComponentCount();
+        for (int i = 0; i < count; i++) {
+            DataComponent child = current.getComponent(i);
+            String childName = child != null ? child.getName() : null;
+            if (childName == null)
+                continue;
+            boolean nameMatches = target.equals(childName)
+                    || (depth == 0 && "adjudicatedIdsCount".equals(target) && "adjudicatedIds".equals(childName))
+                    || (("rapiscanMessage".equals(target) || "aspectMessage".equals(target)) && "rpmMessage".equals(childName))
+                    || ("rpmMessage".equals(target) && ("rapiscanMessage".equals(childName) || "aspectMessage".equals(childName)));
+            if (!nameMatches)
+                continue;
+            if (depth == segments.length - 1)
+                return true;
+            if (componentMayContainSegments(child, segments, depth + 1))
+                return true;
         }
         return false;
     }
