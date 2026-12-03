@@ -416,6 +416,10 @@ public final class ArchiveCompactionManager {
 
                 Set<Long> trackOwnerIds = new HashSet<>(preReferencedIds);
                 trackOwnerIds.addAll(settledOverlays.keySet());
+                Map<Long, ArchiveCatalog.SchemaSnapshot> resolvedSchemas = new HashMap<>(
+                        schemaCatalog != null && schemaCatalog.schemasByStreamId() != null
+                                ? schemaCatalog.schemasByStreamId()
+                                : Map.of());
 
                 for (ProfileTargetSpec spec : profileSpecs) {
                     ProfileBuildResult built = buildAndVerifyProfileParts(
@@ -423,6 +427,7 @@ public final class ArchiveCompactionManager {
                             jobWindowEnd,
                             sources,
                             schemaCatalog,
+                            resolvedSchemas,
                             settledOverlays,
                             trackOwnerIds,
                             spec,
@@ -530,6 +535,7 @@ public final class ArchiveCompactionManager {
             Instant jobWindowEnd,
             List<ArchiveGeneration> sources,
             ArchiveCatalog.CompactionSchemaCatalog schemaCatalog,
+            Map<Long, ArchiveCatalog.SchemaSnapshot> resolvedSchemas,
             Map<Long, ArchiveCatalog.FoldedOverlayCandidate> settledOverlays,
             Set<Long> trackOwnerIds,
             ProfileTargetSpec spec,
@@ -757,9 +763,11 @@ public final class ArchiveCompactionManager {
         String expectedHexDigest = sourceDigest.finishHex();
         assignPartWindows(pendingParts, jobWindowStart, jobWindowEnd);
 
+        resolveMissingSchemas(pendingParts, resolvedSchemas);
+
         List<PublishedFileBundle> bundles = new ArrayList<>(pendingParts.size());
         for (PendingPart part : pendingParts) {
-            bundles.add(publishPartMetadataFiles(part, spec, schemaCatalog, expectedHexDigest));
+            bundles.add(publishPartMetadataFiles(part, spec, resolvedSchemas, expectedHexDigest));
         }
 
         verifyPublishedPartsParity(
@@ -1045,15 +1053,39 @@ public final class ArchiveCompactionManager {
         }
     }
 
+    private void resolveMissingSchemas(
+            List<PendingPart> pendingParts,
+            Map<Long, ArchiveCatalog.SchemaSnapshot> resolvedSchemas) {
+        Set<Long> missingIds = null;
+        for (PendingPart part : pendingParts) {
+            for (Long dsId : part.streamAccumulators.keySet()) {
+                if (resolvedSchemas.get(dsId) == null) {
+                    if (missingIds == null)
+                        missingIds = new LinkedHashSet<>();
+                    missingIds.add(dsId);
+                }
+            }
+        }
+        if (missingIds == null || missingIds.isEmpty())
+            return;
+        Map<Long, ArchiveCatalog.SchemaSnapshot> fallbackSchemas =
+                catalog.loadDataStreamSchemasByIds(missingIds, dataStreamTable);
+        if (!fallbackSchemas.isEmpty()) {
+            resolvedSchemas.putAll(fallbackSchemas);
+            LOG.info("Resolved {} of {} missing compaction datastream schema(s) via {} fallback",
+                    fallbackSchemas.size(), missingIds.size(), dataStreamTable);
+        }
+    }
+
     private PublishedFileBundle publishPartMetadataFiles(
             PendingPart part,
             ProfileTargetSpec spec,
-            ArchiveCatalog.CompactionSchemaCatalog schemaCatalog,
+            Map<Long, ArchiveCatalog.SchemaSnapshot> resolvedSchemas,
             String aggregateDigestHex) throws Exception {
         List<ArchiveCatalog.SchemaSnapshot> partSchemas = part.streamAccumulators.keySet().stream()
                 .sorted()
                 .map(dsId -> {
-                    ArchiveCatalog.SchemaSnapshot s = schemaCatalog.schemasByStreamId().get(dsId);
+                    ArchiveCatalog.SchemaSnapshot s = resolvedSchemas.get(dsId);
                     if (s == null)
                         throw new IllegalStateException("Missing datastream schema for stream " + dsId);
                     return s;

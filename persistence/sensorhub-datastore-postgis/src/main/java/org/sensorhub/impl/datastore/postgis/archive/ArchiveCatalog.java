@@ -44,6 +44,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.Spliterator;
@@ -8864,6 +8865,49 @@ public final class ArchiveCatalog {
             return new CompactionSchemaCatalog(schemasByStream, outputNameByStream, streamIdsByGen);
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot load compaction schema metadata", e);
+        }
+    }
+
+    public Map<Long, SchemaSnapshot> loadDataStreamSchemasByIds(
+            Collection<Long> streamIds, String dataStreamTable) {
+        if (streamIds == null || streamIds.isEmpty() ||
+                dataStreamTable == null || dataStreamTable.isBlank())
+            return Map.of();
+        Long[] distinctIds = streamIds.stream()
+                .filter(Objects::nonNull)
+                .distinct()
+                .toArray(Long[]::new);
+        if (distinctIds.length == 0)
+            return Map.of();
+        String safeDs = safeIdentifier(dataStreamTable);
+        Map<Long, SchemaSnapshot> schemasByStream = new HashMap<>(distinctIds.length * 2);
+        try (Connection connection = connections.open()) {
+            boolean oldReadOnly = connection.isReadOnly();
+            connection.setReadOnly(true);
+            try {
+                if (!relationExists(connection, safeDs))
+                    return Map.of();
+                java.sql.Array dsArray = connection.createArrayOf("bigint", distinctIds);
+                try (PreparedStatement dsStmt = connection.prepareStatement(
+                        "SELECT id, data::text FROM " + safeDs + " WHERE id = ANY (?::bigint[])")) {
+                    dsStmt.setArray(1, dsArray);
+                    try (ResultSet dsRs = dsStmt.executeQuery()) {
+                        while (dsRs.next()) {
+                            long dsId = dsRs.getLong(1);
+                            String dataText = dsRs.getString(2);
+                            if (dataText != null && !dataText.isBlank())
+                                schemasByStream.putIfAbsent(dsId, new SchemaSnapshot(dsId, dataText));
+                        }
+                    }
+                } finally {
+                    dsArray.free();
+                }
+            } finally {
+                connection.setReadOnly(oldReadOnly);
+            }
+            return schemasByStream;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot load datastream schemas by IDs", e);
         }
     }
 
