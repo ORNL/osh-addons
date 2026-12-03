@@ -230,7 +230,12 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                         dataStoreName,
                         dataStoreName + "_datastreams",
                         this::invalidateRetiredGenerationCaches);
-                this.archiveCompaction.drainDeletingGenerations(Instant.now());
+                // Startup executes synchronously on ModuleRegistry's 60-second datastore
+                // load thread. Drain DELETING generations and sweep only today/yesterday
+                // and touched parent directories so 10-year (3,652+ date-partition) archive
+                // trees never stall boot on cold filesystem caches; the first background
+                // lifecycle tick runs the initial full-tree reconciliation sweep instead.
+                this.archiveCompaction.drainDeletingGenerations(Instant.now(), false);
             } else {
                 this.archiveCompaction = null;
             }

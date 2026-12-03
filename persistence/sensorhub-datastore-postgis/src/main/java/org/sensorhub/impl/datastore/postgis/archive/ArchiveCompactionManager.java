@@ -1523,6 +1523,21 @@ public final class ArchiveCompactionManager {
     }
 
     public int drainDeletingGenerations(Instant now) {
+        return drainDeletingGenerations(now, true);
+    }
+
+    /**
+     * Unlinks eligible {@code DELETING} archive generations whose grace window
+     * has expired and removes stale unregistered {@code .partial} files.
+     *
+     * <p>Latency-sensitive startup paths pass {@code allowFullPartialSweep = false}
+     * so boot drains {@code DELETING} generations and sweeps only {@code today},
+     * {@code yesterday}, and cycle-touched parent directories without blocking on
+     * a multi-year full-tree walk; the next background lifecycle tick with
+     * {@code allowFullPartialSweep = true} then runs the initial full-tree
+     * reconciliation sweep asynchronously.</p>
+     */
+    public int drainDeletingGenerations(Instant now, boolean allowFullPartialSweep) {
         Objects.requireNonNull(now, "now");
         Instant unlinkCutoff = now.minus(Duration.ofMinutes(Math.max(0, config.compactionUnlinkGraceMinutes)));
         List<ArchiveCatalog.DeletingGenerationRecord> candidates =
@@ -1561,7 +1576,7 @@ public final class ArchiveCompactionManager {
                 finalized++;
             }
         }
-        sweepStaleUnregisteredPartials(now, allParentDirs, false);
+        sweepStaleUnregisteredPartials(now, allParentDirs, false, allowFullPartialSweep);
         if (!allParentDirs.isEmpty()) {
             pruneEmptyProfileAndDateDirectories(allParentDirs);
         }
@@ -1670,10 +1685,15 @@ public final class ArchiveCompactionManager {
      * {@code oscar.sh archive verify} reconciliation remains self-healing.
      */
     int sweepStaleUnregisteredPartials(Instant now, Set<Path> touchedProfileDirs) {
-        return sweepStaleUnregisteredPartials(now, touchedProfileDirs, true);
+        return sweepStaleUnregisteredPartials(now, touchedProfileDirs, true, true);
     }
 
     int sweepStaleUnregisteredPartials(Instant now, Set<Path> touchedProfileDirs, boolean forceFullTree) {
+        return sweepStaleUnregisteredPartials(now, touchedProfileDirs, forceFullTree, true);
+    }
+
+    int sweepStaleUnregisteredPartials(
+            Instant now, Set<Path> touchedProfileDirs, boolean forceFullTree, boolean allowFullSweep) {
         Path observationsDir = root.resolve("datasets/observations").normalize();
         if (!Files.exists(observationsDir, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(observationsDir))
             return 0;
@@ -1737,14 +1757,15 @@ public final class ArchiveCompactionManager {
                 }
             };
 
-            if (forceFullTree || shouldRunFullPartialSweep(now)) {
+            if (forceFullTree || (allowFullSweep && shouldRunFullPartialSweep(now))) {
                 Files.walkFileTree(realObsDir, Collections.emptySet(), 3, visitor);
                 lastFullPartialSweepAt = now;
                 fullPartialSweepCount.incrementAndGet();
             } else {
-                // Routine lifecycle ticks sweep only today's and yesterday's UTC date
-                // partitions plus any profile directories touched by unlinked generations
-                // in this cycle, avoiding a 3,652-directory full-tree walk every tick.
+                // Startup and routine lifecycle ticks sweep only today's and yesterday's UTC
+                // date partitions plus any profile directories touched by unlinked generations
+                // in this cycle, avoiding a 3,652-directory full-tree walk outside the
+                // throttled background reconciliation window.
                 targetedPartialSweepCount.incrementAndGet();
                 LocalDate today = LocalDate.ofInstant(now, ZoneOffset.UTC);
                 LocalDate yesterday = today.minusDays(1);
