@@ -38,6 +38,7 @@ import static org.sensorhub.api.datastore.command.ICommandStatusStore.CommandSta
 public class QueryBuilderCommandStatusStore extends QueryBuilder {
     public final static String COMMAND_TABLE_NAME = "commandstatus";
     public static final String PROJECTED_COMMAND_STREAM_ID_COLUMN = SelectCommandStatusFilterQuery.COMMAND_STREAM_ID_ALIAS;
+    public static final int MAX_JSON_FIELD_NAME_LENGTH = 64;
 
     protected static final String PROGRESS = "progress";
     protected static final String MESSAGE = "message";
@@ -135,24 +136,37 @@ public class QueryBuilderCommandStatusStore extends QueryBuilder {
         return builder.build().toParameterizedCountQuery();
     }
 
-    /**
-     * Builds a zero-index SQL pushdown query that evaluates {@code commandstatus}
-     * predicates and {@code (cs.result::text COLLATE "C") ILIKE ?} inside a
-     * {@code MATERIALIZED} CTE before joining {@code command} on {@code c.id = cs.commandID},
-     * projecting {@code c.commandStreamID AS _oscar_cmd_stream_id} for N+1-free
-     * result deserialization.
-     *
-     * <p>Returns {@code null} whenever {@code filter} includes clauses that must
-     * fall back to the general {@link #createParameterizedSelectEntriesQuery} path
-     * (such as {@code latest}/{@code current} temporal filters, {@code senderID},
-     * nested system/status filters, or command value predicates).</p>
-     */
-    public ParameterizedQuery createParameterizedSelectEntriesMatchingResultTextQuery(
-            CommandStatusFilter filter,
-            String ilikePattern,
-            boolean orderedNewestFirst,
-            long sqlLimit) {
-        if (filter == null || ilikePattern == null || ilikePattern.isEmpty()) {
+    public static boolean isValidJsonFieldName(String jsonFieldName) {
+        if (jsonFieldName == null
+                || jsonFieldName.isEmpty()
+                || jsonFieldName.length() > MAX_JSON_FIELD_NAME_LENGTH) {
+            return false;
+        }
+        for (int i = 0; i < jsonFieldName.length(); i++) {
+            char c = jsonFieldName.charAt(i);
+            boolean valid = (c >= 'A' && c <= 'Z')
+                    || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9')
+                    || c == '_';
+            if (!valid) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private record PushdownFilterCriteria(
+            String commandTableName,
+            boolean hasCommandFilter,
+            Long[] commandIds,
+            Long[] commandStreamIds,
+            TemporalFilter reportTime,
+            TemporalFilter executionTime,
+            TemporalFilter issueTime,
+            Set<ICommandStatus.CommandStatusCode> statusCodes) {}
+
+    private PushdownFilterCriteria extractPushdownFilterCriteria(CommandStatusFilter filter) {
+        if (filter == null) {
             return null;
         }
         TemporalFilter reportTime = filter.getReportTime();
@@ -213,38 +227,81 @@ public class QueryBuilderCommandStatusStore extends QueryBuilder {
                         .toArray(Long[]::new);
             }
         }
+        return new PushdownFilterCriteria(
+                commandTableName,
+                commandFilter != null,
+                commandIds,
+                commandStreamIds,
+                reportTime,
+                executionTime,
+                issueTime,
+                filter.getStatusCodes());
+    }
 
-        List<Object> params = new ArrayList<>();
-        List<String> cteConditions = new ArrayList<>();
-
-        if (commandIds != null) {
-            cteConditions.add("cs." + COMMAND_ID + " = ANY (?::bigint[])");
-            params.add(new ParameterizedQuery.BigIntArray(commandIds));
+    private static void appendStatusTablePredicates(
+            PushdownFilterCriteria criteria,
+            List<String> conditions,
+            List<Object> params) {
+        if (criteria.commandIds() != null) {
+            conditions.add("cs." + COMMAND_ID + " = ANY (?::bigint[])");
+            params.add(new ParameterizedQuery.BigIntArray(criteria.commandIds()));
         }
-        Set<ICommandStatus.CommandStatusCode> statusCodes = filter.getStatusCodes();
+        Set<ICommandStatus.CommandStatusCode> statusCodes = criteria.statusCodes();
         if (statusCodes != null && !statusCodes.isEmpty()) {
             String placeholders = IntStream.range(0, statusCodes.size())
                     .mapToObj(i -> "?")
                     .collect(Collectors.joining(","));
-            cteConditions.add("cs." + STATUS_CODE + " IN (" + placeholders + ")");
+            conditions.add("cs." + STATUS_CODE + " IN (" + placeholders + ")");
             for (ICommandStatus.CommandStatusCode code : statusCodes) {
                 params.add(code.name());
             }
         }
+        TemporalFilter reportTime = criteria.reportTime();
         if (reportTime != null) {
-            cteConditions.add("cs." + REPORT_TIME + " IS NOT NULL");
-            cteConditions.add("cs." + REPORT_TIME + " BETWEEN ?::timestamp AND ?::timestamp");
+            conditions.add("cs." + REPORT_TIME + " IS NOT NULL");
+            conditions.add("cs." + REPORT_TIME + " BETWEEN ?::timestamp AND ?::timestamp");
             params.add(PostgisUtils.checkAndGetValidInstant(reportTime.getMin()));
             params.add(PostgisUtils.checkAndGetValidInstant(reportTime.getMax()));
         }
+        TemporalFilter executionTime = criteria.executionTime();
         if (executionTime != null) {
-            cteConditions.add("cs." + EXEC_TIME + " IS NOT NULL");
-            cteConditions.add("cs." + EXEC_TIME + " "
+            conditions.add("cs." + EXEC_TIME + " IS NOT NULL");
+            conditions.add("cs." + EXEC_TIME + " "
                     + PostgisUtils.getOperator(executionTime.getOperator())
                     + " tsrange(?::timestamp, ?::timestamp, '[]')");
             params.add(PostgisUtils.checkAndGetValidInstant(executionTime.getMin()));
             params.add(PostgisUtils.checkAndGetValidInstant(executionTime.getMax()));
         }
+    }
+
+    /**
+     * Builds a zero-index SQL pushdown query that evaluates {@code commandstatus}
+     * predicates and {@code (cs.result::text COLLATE "C") ILIKE ?} inside a
+     * {@code MATERIALIZED} CTE before joining {@code command} on {@code c.id = cs.commandID},
+     * projecting {@code c.commandStreamID AS _oscar_cmd_stream_id} for N+1-free
+     * result deserialization.
+     *
+     * <p>Returns {@code null} whenever {@code filter} includes clauses that must
+     * fall back to the general {@link #createParameterizedSelectEntriesQuery} path
+     * (such as {@code latest}/{@code current} temporal filters, {@code senderID},
+     * nested system/status filters, or command value predicates).</p>
+     */
+    public ParameterizedQuery createParameterizedSelectEntriesMatchingResultTextQuery(
+            CommandStatusFilter filter,
+            String ilikePattern,
+            boolean orderedNewestFirst,
+            long sqlLimit) {
+        if (filter == null || ilikePattern == null || ilikePattern.isEmpty()) {
+            return null;
+        }
+        PushdownFilterCriteria criteria = extractPushdownFilterCriteria(filter);
+        if (criteria == null) {
+            return null;
+        }
+
+        List<Object> params = new ArrayList<>();
+        List<String> cteConditions = new ArrayList<>();
+        appendStatusTablePredicates(criteria, cteConditions, params);
         cteConditions.add("cs." + RESULT + " IS NOT NULL");
         cteConditions.add("(cs." + RESULT + "::text COLLATE \"C\") ILIKE ?");
         params.add(ilikePattern);
@@ -256,6 +313,7 @@ public class QueryBuilderCommandStatusStore extends QueryBuilder {
                 .append(String.join(" AND ", cteConditions))
                 .append(") ");
 
+        String commandTableName = criteria.commandTableName();
         boolean hasCommandTable = commandTableName != null && !commandTableName.isBlank();
         if (hasCommandTable) {
             sql.append("SELECT cs.*, c.")
@@ -263,7 +321,7 @@ public class QueryBuilderCommandStatusStore extends QueryBuilder {
                     .append(" AS ")
                     .append(PROJECTED_COMMAND_STREAM_ID_COLUMN)
                     .append(" FROM matched_cs cs ")
-                    .append(commandFilter != null ? "INNER JOIN " : "LEFT JOIN ")
+                    .append(criteria.hasCommandFilter() ? "INNER JOIN " : "LEFT JOIN ")
                     .append(commandTableName)
                     .append(" c ON c.id = cs.")
                     .append(COMMAND_ID);
@@ -272,20 +330,113 @@ public class QueryBuilderCommandStatusStore extends QueryBuilder {
         }
 
         List<String> outerConditions = new ArrayList<>();
-        if (commandStreamIds != null) {
+        if (criteria.commandStreamIds() != null) {
             outerConditions.add("c." + ICommandStore.CommandField.COMMANDSTREAM_ID + " = ANY (?::bigint[])");
-            params.add(new ParameterizedQuery.BigIntArray(commandStreamIds));
+            params.add(new ParameterizedQuery.BigIntArray(criteria.commandStreamIds()));
         }
-        if (issueTime != null) {
+        if (criteria.issueTime() != null) {
             outerConditions.add("c." + ICommandStore.CommandField.ISSUE_TIME + " BETWEEN ?::timestamp AND ?::timestamp");
-            params.add(PostgisUtils.checkAndGetValidInstant(issueTime.getMin()));
-            params.add(PostgisUtils.checkAndGetValidInstant(issueTime.getMax()));
+            params.add(PostgisUtils.checkAndGetValidInstant(criteria.issueTime().getMin()));
+            params.add(PostgisUtils.checkAndGetValidInstant(criteria.issueTime().getMax()));
         }
         if (!outerConditions.isEmpty()) {
             sql.append(" WHERE ").append(String.join(" AND ", outerConditions));
         }
         if (orderedNewestFirst) {
             sql.append(" ORDER BY cs.").append(REPORT_TIME).append(" DESC, cs.id DESC");
+        }
+        if (sqlLimit > 0L && sqlLimit < Long.MAX_VALUE) {
+            sql.append(" LIMIT ?");
+            params.add(sqlLimit);
+        }
+        return new ParameterizedQuery(sql.toString(), Collections.unmodifiableList(params));
+    }
+
+    /**
+     * Builds a zero-index SQL pushdown query that selects {@code commandstatus}
+     * rows whose JSON {@code result} contains a non-blank value for
+     * {@code jsonFieldName} either under {@code inlineRecords[0].<field>} or at
+     * top level {@code <field>}.
+     *
+     * <p>Unlike {@link #createParameterizedSelectEntriesMatchingResultTextQuery},
+     * non-empty JSON field scans can match a large fraction of the table
+     * (e.g., {@code ~79%} of 10-year adjudications), so this query intentionally
+     * avoids a {@code MATERIALIZED} CTE (which would spill hundreds of megabytes
+     * to disk). Joining {@code command} directly lets PostgreSQL stream a
+     * parallel top-N heapsort with zero temp spill for site-wide searches, use
+     * {@code command_commandstream_idx} for single-lane filters, and use
+     * {@code command_issue_time_idx} for bounded time windows—while guaranteeing
+     * {@code LIMIT} is always applied <em>after</em> joining and filtering
+     * {@code command.commandStreamID} and {@code command.issueTime}.</p>
+     *
+     * <p>Uses standard {@code ->}/{@code ->>} JSON operators with JDBC
+     * positional parameters (no string interpolation of {@code jsonFieldName}
+     * and no raw {@code ?} JSONB existence operators).</p>
+     */
+    public ParameterizedQuery createParameterizedSelectEntriesWithNonEmptyJsonFieldQuery(
+            CommandStatusFilter filter,
+            String jsonFieldName,
+            boolean orderedNewestFirst,
+            long sqlLimit) {
+        if (filter == null || !isValidJsonFieldName(jsonFieldName)) {
+            return null;
+        }
+        PushdownFilterCriteria criteria = extractPushdownFilterCriteria(filter);
+        if (criteria == null) {
+            return null;
+        }
+
+        List<Object> params = new ArrayList<>();
+        List<String> conditions = new ArrayList<>();
+        appendStatusTablePredicates(criteria, conditions, params);
+
+        String escapedKeyForLike = jsonFieldName.replace("_", "\\_");
+        conditions.add("cs." + RESULT + " IS NOT NULL");
+        conditions.add("(cs." + RESULT + "::text COLLATE \"C\") LIKE ?");
+        params.add("%\"" + escapedKeyForLike + "\"%");
+        conditions.add("COALESCE("
+                + "NULLIF(btrim(cs." + RESULT + "->'inlineRecords'->0->>?::text, E' \\t\\r\\n'), ''), "
+                + "NULLIF(btrim(cs." + RESULT + "->>?::text, E' \\t\\r\\n'), '')"
+                + ") IS NOT NULL");
+        params.add(jsonFieldName);
+        params.add(jsonFieldName);
+
+        String commandTableName = criteria.commandTableName();
+        boolean hasCommandTable = commandTableName != null && !commandTableName.isBlank();
+
+        if (criteria.commandStreamIds() != null) {
+            conditions.add("c." + ICommandStore.CommandField.COMMANDSTREAM_ID + " = ANY (?::bigint[])");
+            params.add(new ParameterizedQuery.BigIntArray(criteria.commandStreamIds()));
+        }
+        if (criteria.issueTime() != null) {
+            conditions.add("c." + ICommandStore.CommandField.ISSUE_TIME + " BETWEEN ?::timestamp AND ?::timestamp");
+            params.add(PostgisUtils.checkAndGetValidInstant(criteria.issueTime().getMin()));
+            params.add(PostgisUtils.checkAndGetValidInstant(criteria.issueTime().getMax()));
+        }
+
+        StringBuilder sql = new StringBuilder();
+        if (hasCommandTable) {
+            sql.append("SELECT cs.*, c.")
+                    .append(ICommandStore.CommandField.COMMANDSTREAM_ID)
+                    .append(" AS ")
+                    .append(PROJECTED_COMMAND_STREAM_ID_COLUMN)
+                    .append(" FROM ")
+                    .append(this.getStoreTableName())
+                    .append(" cs ")
+                    .append(criteria.hasCommandFilter() ? "INNER JOIN " : "LEFT JOIN ")
+                    .append(commandTableName)
+                    .append(" c ON c.id = cs.")
+                    .append(COMMAND_ID);
+        } else {
+            sql.append("SELECT cs.* FROM ")
+                    .append(this.getStoreTableName())
+                    .append(" cs");
+        }
+        sql.append(" WHERE ").append(String.join(" AND ", conditions));
+        if (orderedNewestFirst) {
+            sql.append(" ORDER BY cs.").append(REPORT_TIME).append(" DESC, cs.id DESC");
+        } else {
+            sql.append(" ORDER BY cs.").append(REPORT_TIME).append(" ASC, cs.id ASC");
         }
         if (sqlLimit > 0L && sqlLimit < Long.MAX_VALUE) {
             sql.append(" LIMIT ?");

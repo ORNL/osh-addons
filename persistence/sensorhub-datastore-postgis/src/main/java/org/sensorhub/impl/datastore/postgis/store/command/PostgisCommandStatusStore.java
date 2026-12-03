@@ -198,6 +198,57 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
                 .onClose(iterator::close);
     }
 
+    /**
+     * Zero-index SQL pushdown for selecting command status rows whose JSON
+     * {@code result} contains a non-blank value for {@code jsonFieldName}
+     * (either under {@code inlineRecords[0].<field>} or at top-level
+     * {@code <field>}), with top-N ordering and limit applied in PostgreSQL
+     * after any {@code command} join predicates.
+     *
+     * <p>Falls back cleanly to {@link #selectEntries(CommandStatusFilter)} when
+     * {@code jsonFieldName} is invalid (must be 1..64 characters matching
+     * {@code [A-Za-z0-9_]+}) or when {@code filter} contains clauses not handled
+     * by the pushdown fast path.</p>
+     */
+    public Stream<Entry<BigId, ICommandStatus>> selectEntriesWithNonEmptyJsonField(
+            CommandStatusFilter filter,
+            String jsonFieldName,
+            boolean orderedNewestFirst,
+            int maxRows) {
+        CommandStatusFilter effectiveFilter = filter != null ? filter : selectAllFilter();
+        long filterLimit = effectiveFilter.getLimit();
+        if (filterLimit <= 0L) {
+            return Stream.empty();
+        }
+        if (!QueryBuilderCommandStatusStore.isValidJsonFieldName(jsonFieldName)) {
+            return selectEntries(effectiveFilter);
+        }
+        long effectiveLimit = maxRows > 0 ? Math.min(filterLimit, (long) maxRows) : filterLimit;
+        long sqlLimit = effectiveFilter.getValuePredicate() == null ? effectiveLimit : Long.MAX_VALUE;
+        ParameterizedQuery query = queryBuilder.createParameterizedSelectEntriesWithNonEmptyJsonFieldQuery(
+                effectiveFilter, jsonFieldName, orderedNewestFirst, sqlLimit);
+        if (query == null) {
+            return selectEntries(effectiveFilter);
+        }
+        if (logger.isDebugEnabled()) {
+            logger.debug(query.sql());
+        }
+        // Use non-cursor mode (fetchSize = 0, keeping autoCommit = true) so
+        // PostgreSQL enables Parallel Seq Scan + top-N heapsort instead of
+        // forcing a single-worker server-side portal cursor.
+        CommandStatusCursorIterator iterator = new CommandStatusCursorIterator(
+                this::openCursorConnection,
+                query,
+                effectiveLimit,
+                0,
+                (resultSet, columns) -> resultSetToEntry(resultSet, null, columns),
+                effectiveFilter.getValuePredicate());
+        return StreamSupport.stream(
+                        Spliterators.spliteratorUnknownSize(iterator, Spliterator.ORDERED | Spliterator.NONNULL),
+                        false)
+                .onClose(iterator::close);
+    }
+
     private static String normalizeAlnumToken(String raw) {
         if (raw == null) {
             return null;

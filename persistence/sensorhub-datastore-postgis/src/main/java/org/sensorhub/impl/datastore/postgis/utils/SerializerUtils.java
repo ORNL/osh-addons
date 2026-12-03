@@ -936,6 +936,10 @@ public abstract class SerializerUtils {
                         inlineRecords.add(parser.parseNextBlock());
                     }
                     jsonReader.endArray();
+                    break;
+                default:
+                    jsonReader.skipValue();
+                    break;
             }
         }
         jsonReader.endObject();
