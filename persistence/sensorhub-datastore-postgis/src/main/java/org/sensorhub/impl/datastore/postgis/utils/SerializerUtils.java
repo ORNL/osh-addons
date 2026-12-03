@@ -109,50 +109,191 @@ public abstract class SerializerUtils {
     }
 
     public static JsonElement reorderBySchema(DataComponent schema, JsonElement inputElement) {
+        return reorderBySchema(schema, inputElement, new HashMap<>(4));
+    }
+
+    private static JsonElement reorderBySchema(DataComponent schema, JsonElement inputElement,
+                                               Map<String, Integer> countsById) {
         if (inputElement == null || inputElement.isJsonNull())
             return JsonNull.INSTANCE;
 
         if (schema instanceof DataRecord || schema instanceof Vector) {
+            if (!inputElement.isJsonObject())
+                return inputElement.deepCopy();
             JsonObject inputObj = inputElement.getAsJsonObject();
             JsonObject orderedObj = new JsonObject();
+            int count = schema.getComponentCount();
+            if (count > 0 && !hasAnyMatchingSchemaField(schema, inputObj)) {
+                return orderedObj;
+            }
 
-            for (int i = 0; i < schema.getComponentCount(); i++) {
+            for (int i = 0; i < count; i++) {
                 DataComponent childSchema = schema.getComponent(i);
                 String name = childSchema.getName();
+                JsonElement childInput = resolveChildElement(inputObj, name);
 
-                if (inputObj.has(name)) {
-                    JsonElement childInput = inputObj.get(name);
-                    JsonElement orderedChild = reorderBySchema(childSchema, childInput);
-                    orderedObj.add(name, orderedChild);
-                } else if ("rpmMessage".equals(name)) {
-                    JsonElement legacyMessage = inputObj.has("rapiscanMessage")
-                            ? inputObj.get("rapiscanMessage")
-                            : inputObj.get("aspectMessage");
-                    if (legacyMessage != null) {
-                        orderedObj.add(name, reorderBySchema(childSchema, legacyMessage));
+                if (childInput == null) {
+                    JsonElement defaultVal = createDefaultJsonValue(childSchema, countsById);
+                    if (defaultVal != null) {
+                        orderedObj.add(name, defaultVal);
                     }
+                } else if (childInput.isJsonNull()) {
+                    if (childSchema instanceof Text || childSchema instanceof Category
+                            || (childSchema instanceof Time time && time.isIsoTime())) {
+                        orderedObj.add(name, JsonNull.INSTANCE);
+                    } else {
+                        JsonElement defaultVal = createDefaultJsonValue(childSchema, countsById);
+                        orderedObj.add(name, defaultVal != null ? defaultVal : JsonNull.INSTANCE);
+                    }
+                } else {
+                    JsonElement orderedChild = reorderBySchema(childSchema, childInput, countsById);
+                    orderedObj.add(name, orderedChild);
+                    recordCountIfApplicable(childSchema, childInput, countsById);
                 }
             }
 
             return orderedObj;
         }
 
-        if (schema instanceof DataArray) {
-            DataArray dataArray = (DataArray) schema;
+        if (schema instanceof DataArray dataArray) {
+            if (!inputElement.isJsonArray())
+                return inputElement.deepCopy();
             DataComponent elementSchema = dataArray.getElementType();
 
             JsonArray inputArray = inputElement.getAsJsonArray();
             JsonArray orderedArray = new JsonArray();
 
             for (JsonElement arrayItem : inputArray) {
-                JsonElement orderedItem = reorderBySchema(elementSchema, arrayItem);
-                orderedArray.add(orderedItem);
+                if (arrayItem == null || arrayItem.isJsonNull()) {
+                    if (elementSchema instanceof Text || elementSchema instanceof Category
+                            || (elementSchema instanceof Time time && time.isIsoTime())) {
+                        orderedArray.add(JsonNull.INSTANCE);
+                    } else {
+                        JsonElement defaultVal = createDefaultJsonValue(elementSchema, countsById);
+                        orderedArray.add(defaultVal != null ? defaultVal : JsonNull.INSTANCE);
+                    }
+                } else {
+                    JsonElement orderedItem = reorderBySchema(elementSchema, arrayItem, countsById);
+                    orderedArray.add(orderedItem);
+                    recordCountIfApplicable(elementSchema, arrayItem, countsById);
+                }
             }
 
             return orderedArray;
         }
 
+        if (schema instanceof DataChoice dataChoice) {
+            if (!inputElement.isJsonObject())
+                return inputElement.deepCopy();
+            JsonObject inputObj = inputElement.getAsJsonObject();
+            if (inputObj.size() != 1)
+                return inputElement.deepCopy();
+            Map.Entry<String, JsonElement> entry = inputObj.entrySet().iterator().next();
+            DataComponent selectedSchema = dataChoice.getComponent(entry.getKey());
+            if (selectedSchema == null)
+                return inputElement.deepCopy();
+            JsonObject orderedChoice = new JsonObject();
+            JsonElement itemVal = entry.getValue();
+            if (itemVal == null || itemVal.isJsonNull()) {
+                if (selectedSchema instanceof Text || selectedSchema instanceof Category
+                        || (selectedSchema instanceof Time time && time.isIsoTime())) {
+                    orderedChoice.add(entry.getKey(), JsonNull.INSTANCE);
+                } else {
+                    JsonElement defaultVal = createDefaultJsonValue(selectedSchema, countsById);
+                    orderedChoice.add(entry.getKey(), defaultVal != null ? defaultVal : JsonNull.INSTANCE);
+                }
+            } else {
+                orderedChoice.add(entry.getKey(), reorderBySchema(selectedSchema, itemVal, countsById));
+            }
+            return orderedChoice;
+        }
+
         return inputElement.deepCopy();
+    }
+
+    private static JsonElement resolveChildElement(JsonObject obj, String name) {
+        if (obj.has(name))
+            return obj.get(name);
+        if ("rpmMessage".equals(name)) {
+            if (obj.has("rapiscanMessage"))
+                return obj.get("rapiscanMessage");
+            if (obj.has("aspectMessage"))
+                return obj.get("aspectMessage");
+        }
+        return null;
+    }
+
+    private static boolean hasAnyMatchingSchemaField(DataComponent recordOrVector, JsonObject obj) {
+        int count = recordOrVector.getComponentCount();
+        for (int i = 0; i < count; i++) {
+            String name = recordOrVector.getComponent(i).getName();
+            if (resolveChildElement(obj, name) != null)
+                return true;
+        }
+        return false;
+    }
+
+    private static void recordCountIfApplicable(DataComponent comp, JsonElement elem,
+                                                Map<String, Integer> countsById) {
+        if (!(comp instanceof Count count) || !count.isSetId() || countsById == null)
+            return;
+        if (elem != null && elem.isJsonPrimitive() && elem.getAsJsonPrimitive().isNumber()) {
+            double d = elem.getAsDouble();
+            int val = (int) d;
+            if (Double.isFinite(d) && d == (double) val) {
+                countsById.put(count.getId(), val);
+                return;
+            }
+        }
+        countsById.remove(count.getId());
+    }
+
+    private static JsonElement createDefaultJsonValue(DataComponent comp, Map<String, Integer> countsById) {
+        if (comp instanceof Text || comp instanceof Category)
+            return new JsonPrimitive("");
+        if (comp instanceof net.opengis.swe.v20.Boolean)
+            return new JsonPrimitive(false);
+        if (comp instanceof Count count) {
+            if (countsById != null && count.isSetId())
+                countsById.put(count.getId(), 0);
+            return new JsonPrimitive(0);
+        }
+        if (comp instanceof Quantity || comp instanceof Time)
+            return new JsonPrimitive("NaN");
+        if (comp instanceof RangeComponent && comp.getComponentCount() == 2) {
+            JsonElement low = createDefaultJsonValue(comp.getComponent(0), countsById);
+            JsonElement high = createDefaultJsonValue(comp.getComponent(1), countsById);
+            if (low == null || high == null)
+                return null;
+            JsonArray rangeArr = new JsonArray(2);
+            rangeArr.add(low);
+            rangeArr.add(high);
+            return rangeArr;
+        }
+        if (comp instanceof DataArray array && !(comp instanceof Matrix)) {
+            if (!array.isVariableSize() || array.isImplicitSize())
+                return null;
+            Count sizeComp = array.getArraySizeComponent();
+            if (sizeComp == null || !sizeComp.isSetId() || countsById == null)
+                return null;
+            Integer expected = countsById.get(sizeComp.getId());
+            if (expected == null || expected != 0)
+                return null;
+            return new JsonArray();
+        }
+        if (comp instanceof DataRecord || comp instanceof Vector) {
+            JsonObject defaultObj = new JsonObject();
+            int count = comp.getComponentCount();
+            for (int i = 0; i < count; i++) {
+                DataComponent child = comp.getComponent(i);
+                JsonElement childDefault = createDefaultJsonValue(child, countsById);
+                if (childDefault == null)
+                    return null;
+                defaultObj.add(child.getName(), childDefault);
+            }
+            return defaultObj;
+        }
+        return null;
     }
 
     public static DataBlock readDataBlockFromJson(DataComponent dataComponent, String json) {
@@ -260,18 +401,24 @@ public abstract class SerializerUtils {
                 return -1;
             JsonObject obj = elem.getAsJsonObject();
             int count = comp.getComponentCount();
+            if (count > 0 && !hasAnyMatchingSchemaField(comp, obj))
+                return -1;
             for (int i = 0; i < count; i++) {
                 DataComponent child = comp.getComponent(i);
                 String name = child.getName();
-                JsonElement childElem = obj.get(name);
-                if (childElem == null && "rpmMessage".equals(name)) {
-                    childElem = obj.has("rapiscanMessage")
-                            ? obj.get("rapiscanMessage")
-                            : obj.get("aspectMessage");
+                JsonElement childElem = resolveChildElement(obj, name);
+                if (childElem == null) {
+                    index = fillMissingDefaultDirect(child, data, index, countsById);
+                } else if (childElem.isJsonNull()) {
+                    if (child instanceof Text || child instanceof Category) {
+                        data.setStringValue(index, null);
+                        index = index + 1;
+                    } else {
+                        index = fillMissingDefaultDirect(child, data, index, countsById);
+                    }
+                } else {
+                    index = decodeComponentDirect(child, childElem, data, index, countsById);
                 }
-                if (childElem == null)
-                    return -1;
-                index = decodeComponentDirect(child, childElem, data, index, countsById);
                 if (index < 0)
                     return -1;
             }
@@ -302,7 +449,7 @@ public abstract class SerializerUtils {
                 for (int i = 0; i < arraySize; i++) {
                     DataBlock itemData = arrayData.get(i);
                     elementSchema.setData(itemData);
-                    int consumed = decodeComponentDirect(
+                    int consumed = decodeArrayElementDirect(
                             elementSchema, jsonArray.get(i), itemData, 0, countsById);
                     if (consumed < 0)
                         return -1;
@@ -312,7 +459,7 @@ public abstract class SerializerUtils {
                 return globalIdx;
             }
             for (int i = 0; i < arraySize; i++) {
-                index = decodeComponentDirect(elementSchema, jsonArray.get(i), data, index, countsById);
+                index = decodeArrayElementDirect(elementSchema, jsonArray.get(i), data, index, countsById);
                 if (index < 0)
                     return -1;
             }
@@ -391,6 +538,67 @@ public abstract class SerializerUtils {
                 return index + 1;
             }
             return -1;
+        }
+        return -1;
+    }
+
+    private static int decodeArrayElementDirect(DataComponent elementSchema, JsonElement itemElem,
+                                                DataBlock data, int index,
+                                                Map<String, Integer> countsById) {
+        if (itemElem == null)
+            return -1;
+        if (itemElem.isJsonNull()) {
+            if (elementSchema instanceof Text || elementSchema instanceof Category) {
+                data.setStringValue(index, null);
+                return index + 1;
+            }
+            return fillMissingDefaultDirect(elementSchema, data, index, countsById);
+        }
+        return decodeComponentDirect(elementSchema, itemElem, data, index, countsById);
+    }
+
+    private static int fillMissingDefaultDirect(DataComponent comp, DataBlock data, int index,
+                                                Map<String, Integer> countsById) {
+        if (comp instanceof Text || comp instanceof Category) {
+            data.setStringValue(index, "");
+            return index + 1;
+        }
+        if (comp instanceof net.opengis.swe.v20.Boolean) {
+            data.setBooleanValue(index, false);
+            return index + 1;
+        }
+        if (comp instanceof Count count) {
+            data.setIntValue(index, 0);
+            if (countsById != null && count.isSetId())
+                countsById.put(count.getId(), 0);
+            return index + 1;
+        }
+        if (comp instanceof Quantity || comp instanceof Time) {
+            data.setDoubleValue(index, Double.NaN);
+            return index + 1;
+        }
+        if (comp instanceof DataArray array && !(comp instanceof Matrix)) {
+            if (!array.isVariableSize() || array.isImplicitSize())
+                return -1;
+            Count sizeComp = array.getArraySizeComponent();
+            if (sizeComp == null || !sizeComp.isSetId() || countsById == null)
+                return -1;
+            Integer expected = countsById.get(sizeComp.getId());
+            if (expected == null || expected != 0)
+                return -1;
+            array.updateSize(0);
+            if (array.hasData() && array.getData() instanceof DataBlockList)
+                data.updateAtomCount();
+            return index;
+        }
+        if (comp instanceof DataRecord || comp instanceof Vector) {
+            int count = comp.getComponentCount();
+            for (int i = 0; i < count; i++) {
+                index = fillMissingDefaultDirect(comp.getComponent(i), data, index, countsById);
+                if (index < 0)
+                    return -1;
+            }
+            return index;
         }
         return -1;
     }
