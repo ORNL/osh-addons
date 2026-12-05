@@ -401,6 +401,77 @@ public class QueryBuilderCommandStatusStore extends QueryBuilder {
         params.add(jsonFieldName);
         params.add(jsonFieldName);
 
+        return buildDirectJoinPushdownQuery(criteria, conditions, params, orderedNewestFirst, sqlLimit);
+    }
+
+    /**
+     * Builds a zero-index SQL pushdown query that selects {@code commandstatus}
+     * rows whose JSON {@code result} field {@code jsonFieldName} (either under
+     * {@code inlineRecords[0].<field>} or at top level {@code <field>}) matches
+     * both a fast separator-tolerant {@code ILIKE} prefilter and an exact
+     * alphanumeric-stripped {@code regexp_replace(..., '[^A-Za-z0-9]', '', 'g') ILIKE ?}
+     * substring predicate.
+     *
+     * <p>Unlike {@link #createParameterizedSelectEntriesMatchingResultTextQuery},
+     * predicates target only the extracted JSON field rather than the full JSON
+     * payload (eliminating false positives when short tokens match unrelated JSON
+     * keys such as {@code occupancyObsId} or {@code inlineRecords}), and
+     * intentionally omit a {@code MATERIALIZED} CTE so PostgreSQL can stream a
+     * zero-spill parallel scan with direct {@code command} join and outer
+     * {@code ORDER BY ... LIMIT ?} evaluated strictly <em>after</em> joining and
+     * filtering {@code command.commandStreamID} and {@code command.issueTime}.</p>
+     *
+     * <p>Uses standard {@code ->}/{@code ->>} JSON operators with JDBC
+     * positional parameters (no string interpolation of {@code jsonFieldName}
+     * or search patterns, and no raw {@code ?} JSONB existence operators).</p>
+     */
+    public ParameterizedQuery createParameterizedSelectEntriesMatchingNormalizedJsonFieldQuery(
+            CommandStatusFilter filter,
+            String jsonFieldName,
+            String ilikeSeparatorPattern,
+            String normalizedSubstringPattern,
+            boolean orderedNewestFirst,
+            long sqlLimit) {
+        if (filter == null
+                || !isValidJsonFieldName(jsonFieldName)
+                || ilikeSeparatorPattern == null || ilikeSeparatorPattern.isEmpty()
+                || normalizedSubstringPattern == null || normalizedSubstringPattern.isEmpty()) {
+            return null;
+        }
+        PushdownFilterCriteria criteria = extractPushdownFilterCriteria(filter);
+        if (criteria == null) {
+            return null;
+        }
+
+        List<Object> params = new ArrayList<>();
+        List<String> conditions = new ArrayList<>();
+        appendStatusTablePredicates(criteria, conditions, params);
+
+        String escapedKeyForLike = jsonFieldName.replace("_", "\\_");
+        conditions.add("cs." + RESULT + " IS NOT NULL");
+        conditions.add("(cs." + RESULT + "::text COLLATE \"C\") LIKE ?");
+        params.add("%\"" + escapedKeyForLike + "\"%");
+
+        String fieldExpr = "COALESCE(cs." + RESULT + "->'inlineRecords'->0->>?::text, cs." + RESULT + "->>?::text, '')";
+        conditions.add(fieldExpr + " ILIKE ?");
+        params.add(jsonFieldName);
+        params.add(jsonFieldName);
+        params.add(ilikeSeparatorPattern);
+
+        conditions.add("regexp_replace(" + fieldExpr + ", '[^A-Za-z0-9]', '', 'g') ILIKE ?");
+        params.add(jsonFieldName);
+        params.add(jsonFieldName);
+        params.add(normalizedSubstringPattern);
+
+        return buildDirectJoinPushdownQuery(criteria, conditions, params, orderedNewestFirst, sqlLimit);
+    }
+
+    private ParameterizedQuery buildDirectJoinPushdownQuery(
+            PushdownFilterCriteria criteria,
+            List<String> conditions,
+            List<Object> params,
+            boolean orderedNewestFirst,
+            long sqlLimit) {
         String commandTableName = criteria.commandTableName();
         boolean hasCommandTable = commandTableName != null && !commandTableName.isBlank();
 
