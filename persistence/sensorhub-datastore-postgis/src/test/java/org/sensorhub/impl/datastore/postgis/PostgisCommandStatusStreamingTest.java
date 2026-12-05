@@ -1168,6 +1168,536 @@ public class PostgisCommandStatusStreamingTest {
         }
     }
 
+    @Test
+    public void testNormalizedJsonFieldPushdownSqlGenerationAndFallbackGuards() {
+        QueryBuilderCommandStatusStore builder = createLinkedStatusBuilder();
+        Instant t1 = Instant.parse("2025-01-01T00:00:00Z");
+        Instant t2 = Instant.parse("2026-01-01T00:00:00Z");
+
+        // 1. Full direct-join pushdown (no MATERIALIZED CTE, parameterized jsonFieldName and patterns)
+        CommandStatusFilter fullFilter = new CommandStatusFilter.Builder()
+                .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                .withReportTimeDuring(t1, t2)
+                .withCommands(new CommandFilter.Builder()
+                        .withCommandStreams(BigId.fromLong(ID_SCOPE, 42L), BigId.fromLong(ID_SCOPE, 43L))
+                        .withIssueTimeDuring(t1, t2)
+                        .build())
+                .build();
+        ParameterizedQuery q = builder.createParameterizedSelectEntriesMatchingNormalizedJsonFieldQuery(
+                fullFilter, "vehicleId", "%O%L%U%0%", "%OLU0%", true, 25L);
+        assertNotNull(q);
+        String sql = q.sql();
+        assertFalse("Must not use MATERIALIZED CTE: " + sql,
+                sql.toUpperCase(Locale.ROOT).contains("MATERIALIZED"));
+        assertTrue("Expected direct INNER JOIN on cmd_pkey: " + sql,
+                sql.contains("FROM cmdstatus cs INNER JOIN cmd c ON c.id = cs.commandID"));
+        assertTrue("Expected projected commandStreamID alias: " + sql,
+                sql.contains("c.commandStreamID AS _oscar_cmd_stream_id"));
+        assertTrue("Expected fast COLLATE \"C\" LIKE prefilter: " + sql,
+                sql.contains("(cs.result::text COLLATE \"C\") LIKE ?"));
+        String expectedFieldExpr =
+                "COALESCE(cs.result->'inlineRecords'->0->>?::text, cs.result->>?::text, '')";
+        assertTrue("Expected separator-tolerant ILIKE prefilter on extracted JSON field: " + sql,
+                sql.contains(expectedFieldExpr + " ILIKE ?"));
+        assertTrue("Expected alphanumeric-stripped regexp_replace ILIKE filter on extracted JSON field: " + sql,
+                sql.contains("regexp_replace(" + expectedFieldExpr + ", '[^A-Za-z0-9]', '', 'g') ILIKE ?"));
+        assertFalse("Must never interpolate jsonFieldName directly into SQL: " + sql,
+                sql.contains("vehicleId"));
+        assertFalse("Must never interpolate search token directly into SQL: " + sql,
+                sql.contains("OLU0"));
+        assertEquals("Every '?' placeholder in SQL must map 1:1 to a JDBC parameter (zero raw JSONB '?' operators): " + sql,
+                countOccurrences(sql, "?"), q.parameters().size());
+        assertTrue("Expected commandStreamID ANY filter in WHERE before LIMIT: " + sql,
+                sql.contains("c.commandStreamID = ANY (?::bigint[])"));
+        assertTrue("Expected issueTime filter: " + sql,
+                sql.contains("c.issueTime BETWEEN ?::timestamp AND ?::timestamp"));
+        assertTrue("Expected newest-first ordering: " + sql,
+                sql.contains("ORDER BY cs.reportTime DESC, cs.id DESC"));
+        assertTrue("Expected outer parameterized LIMIT: " + sql, sql.endsWith("LIMIT ?"));
+        assertTrue("LIMIT must appear strictly after commandStreamID filter: " + sql,
+                sql.indexOf("c.commandStreamID = ANY") < sql.lastIndexOf("LIMIT ?"));
+        assertTrue(q.parameters().contains("%\"vehicleId\"%"));
+        assertEquals(4L, q.parameters().stream().filter("vehicleId"::equals).count());
+        assertTrue(q.parameters().contains("%O%L%U%0%"));
+        assertTrue(q.parameters().contains("%OLU0%"));
+        assertTrue(q.parameters().contains(new ParameterizedQuery.BigIntArray(new Long[]{42L, 43L})));
+        assertEquals(25L, q.parameters().get(q.parameters().size() - 1));
+
+        // 2. Underscore in field name escapes LIKE wildcard while binding raw field name to ->>
+        ParameterizedQuery underscoreQ = builder.createParameterizedSelectEntriesMatchingNormalizedJsonFieldQuery(
+                new CommandStatusFilter.Builder().build(), "vehicle_id", "%A%1%", "%A1%", false, Long.MAX_VALUE);
+        assertNotNull(underscoreQ);
+        assertTrue("Expected LEFT JOIN without CommandFilter: " + underscoreQ.sql(),
+                underscoreQ.sql().contains("LEFT JOIN cmd c ON c.id = cs.commandID"));
+        assertTrue("Expected oldest-first ASC ordering when orderedNewestFirst=false: " + underscoreQ.sql(),
+                underscoreQ.sql().endsWith("ORDER BY cs.reportTime ASC, cs.id ASC"));
+        assertFalse("Must omit LIMIT when unbounded: " + underscoreQ.sql(),
+                underscoreQ.sql().contains("LIMIT"));
+        assertEquals(countOccurrences(underscoreQ.sql(), "?"), underscoreQ.parameters().size());
+        assertTrue(underscoreQ.parameters().contains("%\"vehicle\\_id\"%"));
+        assertEquals(4L, underscoreQ.parameters().stream().filter("vehicle_id"::equals).count());
+
+        // 3. Invalid jsonFieldName, patterns, or null filter return null
+        assertNull(builder.createParameterizedSelectEntriesMatchingNormalizedJsonFieldQuery(
+                null, "vehicleId", "%O%L%U%0%", "%OLU0%", true, 25L));
+        assertNull(builder.createParameterizedSelectEntriesMatchingNormalizedJsonFieldQuery(
+                fullFilter, "vehicleId", null, "%OLU0%", true, 25L));
+        assertNull(builder.createParameterizedSelectEntriesMatchingNormalizedJsonFieldQuery(
+                fullFilter, "vehicleId", "", "%OLU0%", true, 25L));
+        assertNull(builder.createParameterizedSelectEntriesMatchingNormalizedJsonFieldQuery(
+                fullFilter, "vehicleId", "%O%L%U%0%", null, true, 25L));
+        assertNull(builder.createParameterizedSelectEntriesMatchingNormalizedJsonFieldQuery(
+                fullFilter, "vehicleId", "%O%L%U%0%", "", true, 25L));
+        for (String badField : new String[]{
+                null, "", " ", " vehicleId", "vehicleId ", "vehicle-id", "vehicle.id",
+                "vehicle'id", "vehicle\"id", "a".repeat(65)}) {
+            assertNull("Expected null for invalid jsonFieldName: " + badField,
+                    builder.createParameterizedSelectEntriesMatchingNormalizedJsonFieldQuery(
+                            fullFilter, badField, "%O%L%U%0%", "%OLU0%", true, 25L));
+        }
+        // Boundary: 64-char valid identifier succeeds
+        assertNotNull(builder.createParameterizedSelectEntriesMatchingNormalizedJsonFieldQuery(
+                fullFilter, "A".repeat(64), "%O%L%U%0%", "%OLU0%", true, 25L));
+
+        // 4. Unsupported filter clauses return null so caller falls back cleanly
+        assertNull(builder.createParameterizedSelectEntriesMatchingNormalizedJsonFieldQuery(
+                new CommandStatusFilter.Builder().latestReport().build(), "vehicleId", "%A%", "%A%", true, 10L));
+        assertNull(builder.createParameterizedSelectEntriesMatchingNormalizedJsonFieldQuery(
+                new CommandStatusFilter.Builder()
+                        .withCommands(new CommandFilter.Builder().withSenderIDs("op1").build())
+                        .build(), "vehicleId", "%A%", "%A%", true, 10L));
+        assertNull(builder.createParameterizedSelectEntriesMatchingNormalizedJsonFieldQuery(
+                new CommandStatusFilter.Builder()
+                        .withCommands(new CommandFilter.Builder().withSystems(BigId.fromLong(ID_SCOPE, 9L)).build())
+                        .build(), "vehicleId", "%A%", "%A%", true, 10L));
+        assertNull(builder.createParameterizedSelectEntriesMatchingNormalizedJsonFieldQuery(
+                new CommandStatusFilter.Builder()
+                        .withCommands(new CommandFilter.Builder().withValuePredicate(c -> true).build())
+                        .build(), "vehicleId", "%A%", "%A%", true, 10L));
+        assertNull(builder.createParameterizedSelectEntriesMatchingNormalizedJsonFieldQuery(
+                new CommandStatusFilter.Builder()
+                        .withCommands(new CommandFilter.Builder().withCommandStreams(Collections.emptyList()).build())
+                        .build(), "vehicleId", "%A%", "%A%", true, 10L));
+    }
+
+    @Test
+    public void testNormalizedJsonFieldPushdownNonCursorModeArrayCleanupAndFallbacks() throws Exception {
+        ICommandStreamInfo streamInfo = createTestCommandStreamInfo();
+        List<FakeStatusRow> rows = createStatusRows(5, streamInfo, true, -1);
+
+        CommandStatusFilter streamScoped = new CommandStatusFilter.Builder()
+                .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                .withCommands(new CommandFilter.Builder()
+                        .withCommandStreams(BigId.fromLong(ID_SCOPE, STREAM_ID))
+                        .build())
+                .build();
+
+        // 1. Valid field + padded lowercase token executes in non-cursor parallel mode (fetchSize=0, autoCommit untouched)
+        RecordingJdbcHarness okHarness = new RecordingJdbcHarness(rows, true, true);
+        TestableCommandStatusStore okStore = new TestableCommandStatusStore(okHarness, streamInfo);
+        List<Map.Entry<BigId, ICommandStatus>> matched;
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     okStore.selectEntriesMatchingNormalizedJsonField(streamScoped, "vehicleId", "  olu0  ", true, 3)) {
+            matched = s.toList();
+        }
+        assertEquals(3, matched.size());
+        assertFalse(okHarness.lastSql.get().contains("MATERIALIZED"));
+        assertTrue(okHarness.lastSql.get().contains("regexp_replace("));
+        assertTrue(okHarness.boundParameters.contains("%\"vehicleId\"%"));
+        assertTrue(okHarness.boundParameters.contains("%O%L%U%0%"));
+        assertTrue(okHarness.boundParameters.contains("%OLU0%"));
+        assertEquals(0, okHarness.setAutoCommitCalls.get());
+        assertFalse(okHarness.autoCommitFalseBeforeExecute.get());
+        assertEquals(0, okHarness.setFetchSizeCalls.get());
+        assertEquals(-1, okHarness.fetchSizeSet.get());
+        assertEquals(1, okHarness.arraysCreated.get());
+        assertEquals(List.of("rs.close", "stmt.close", "array.free", "conn.close"), okHarness.closeEvents);
+
+        // 1b. Early termination (findFirst + try-with-resources) frees JDBC Array and closes connection
+        RecordingJdbcHarness earlyHarness = new RecordingJdbcHarness(rows, true, true);
+        TestableCommandStatusStore earlyStore = new TestableCommandStatusStore(earlyHarness, streamInfo);
+        Optional<Map.Entry<BigId, ICommandStatus>> firstMatch;
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     earlyStore.selectEntriesMatchingNormalizedJsonField(streamScoped, "vehicleId", "OLU0", false, 5)) {
+            firstMatch = s.findFirst();
+        }
+        assertTrue(firstMatch.isPresent());
+        assertEquals(1, earlyHarness.rsNextCalls.get());
+        assertTrue(earlyHarness.lastSql.get().contains("ORDER BY cs.reportTime ASC, cs.id ASC"));
+        assertEquals(0, earlyHarness.setAutoCommitCalls.get());
+        assertEquals(0, earlyHarness.setFetchSizeCalls.get());
+        assertEquals(1, earlyHarness.arraysCreated.get());
+        assertEquals(List.of("rs.close", "stmt.close", "array.free", "conn.close"), earlyHarness.closeEvents);
+
+        // 2. filter.withLimit(0L) short-circuits without borrowing a connection
+        RecordingJdbcHarness zeroHarness = new RecordingJdbcHarness(rows, true, true);
+        TestableCommandStatusStore zeroStore = new TestableCommandStatusStore(zeroHarness, streamInfo);
+        CommandStatusFilter zeroFilter = new CommandStatusFilter.Builder().withLimit(0L).build();
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     zeroStore.selectEntriesMatchingNormalizedJsonField(zeroFilter, "vehicleId", "OLU0", true, 25)) {
+            assertTrue(s.toList().isEmpty());
+        }
+        assertEquals(0, zeroHarness.connectionsOpened.get());
+
+        // 3. Exception during executeQuery still frees JDBC Array and closes connection
+        RecordingJdbcHarness errHarness = new RecordingJdbcHarness(rows, true, true);
+        errHarness.failOnExecuteQuery = new SQLException("boom");
+        TestableCommandStatusStore errStore = new TestableCommandStatusStore(errHarness, streamInfo);
+        assertThrows(RuntimeException.class, () ->
+                errStore.selectEntriesMatchingNormalizedJsonField(streamScoped, "vehicleId", "OLU0", true, 5).toList());
+        assertEquals(1, errHarness.arraysCreated.get());
+        assertEquals(List.of("stmt.close", "array.free", "conn.close"), errHarness.closeEvents);
+
+        // 3b. Exception mid-iteration on rs.next() closes rs, stmt, frees array, closes conn
+        RecordingJdbcHarness nextErrHarness = new RecordingJdbcHarness(rows, true, true);
+        nextErrHarness.failOnRsNextAtCall = 2;
+        TestableCommandStatusStore nextErrStore = new TestableCommandStatusStore(nextErrHarness, streamInfo);
+        assertThrows(RuntimeException.class, () ->
+                nextErrStore.selectEntriesMatchingNormalizedJsonField(streamScoped, "vehicleId", "OLU0", true, 5).toList());
+        assertEquals(1, nextErrHarness.arraysCreated.get());
+        assertEquals(List.of("rs.close", "stmt.close", "array.free", "conn.close"), nextErrHarness.closeEvents);
+
+        // 4. Invalid jsonFieldName falls back cleanly to standard cursor selectEntries without maxRows truncation
+        for (String badField : new String[]{null, "", "  ", "vehicle-id", "vehicleId;", "A".repeat(65)}) {
+            RecordingJdbcHarness fbHarness = new RecordingJdbcHarness(rows, true, true);
+            TestableCommandStatusStore fbStore = new TestableCommandStatusStore(fbHarness, streamInfo);
+            List<Map.Entry<BigId, ICommandStatus>> fbRows;
+            try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                         fbStore.selectEntriesMatchingNormalizedJsonField(streamScoped, badField, "OLU0", true, 2)) {
+                fbRows = s.toList();
+            }
+            assertEquals("Fallback must not truncate via maxRows", 5, fbRows.size());
+            assertFalse(fbHarness.lastSql.get().contains("regexp_replace"));
+            assertTrue(fbHarness.autoCommitFalseBeforeExecute.get());
+            assertEquals(PostgisStore.STREAM_FETCH_SIZE, fbHarness.fetchSizeSet.get());
+            assertEquals(
+                    List.of("rs.close", "stmt.close", "conn.rollback", "conn.setAutoCommit(true)", "conn.close"),
+                    fbHarness.closeEvents);
+        }
+
+        // 5. Invalid normalizedAlnumToken falls back cleanly to standard cursor selectEntries without maxRows truncation
+        for (String badToken : new String[]{null, "", "   ", "OLU-0", "OLU 0", "A".repeat(65)}) {
+            RecordingJdbcHarness fbHarness = new RecordingJdbcHarness(rows, true, true);
+            TestableCommandStatusStore fbStore = new TestableCommandStatusStore(fbHarness, streamInfo);
+            List<Map.Entry<BigId, ICommandStatus>> fbRows;
+            try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                         fbStore.selectEntriesMatchingNormalizedJsonField(streamScoped, "vehicleId", badToken, true, 2)) {
+                fbRows = s.toList();
+            }
+            assertEquals("Fallback must not truncate via maxRows", 5, fbRows.size());
+            assertFalse(fbHarness.lastSql.get().contains("regexp_replace"));
+            assertTrue(fbHarness.autoCommitFalseBeforeExecute.get());
+            assertEquals(PostgisStore.STREAM_FETCH_SIZE, fbHarness.fetchSizeSet.get());
+            assertEquals(
+                    List.of("rs.close", "stmt.close", "conn.rollback", "conn.setAutoCommit(true)", "conn.close"),
+                    fbHarness.closeEvents);
+        }
+    }
+
+    @Test
+    public void testSelectEntriesMatchingNormalizedJsonFieldAgainstRealPostgres() throws Exception {
+        String pgHostPort = "localhost:5432";
+        String pgDb = "gis";
+        String pgUser = "postgres";
+        String pgPass = "postgres";
+        String cmdTable = "test_cmd_norm_json_field_pushdown";
+
+        PostgisCommandStoreImpl cmdStore = new PostgisCommandStoreImpl(
+                pgHostPort, pgDb, pgUser, pgPass, cmdTable, ID_SCOPE, IdProviderType.UID_HASH, false);
+        PostgisCommandStreamStoreImpl streamStore = (PostgisCommandStreamStoreImpl) cmdStore.getCommandStreams();
+        PostgisCommandStatusStore statusStore = (PostgisCommandStatusStore) cmdStore.getStatusReports();
+        try {
+            SWEHelper fac = new SWEHelper();
+            var paramDesc = fac.createRecord()
+                    .name("adjudicationControl")
+                    .addField("feedback", fac.createText())
+                    .build();
+            var adjResDesc = fac.createRecord()
+                    .name("result")
+                    .addField("vehicleId", fac.createText())
+                    .addField("feedback", fac.createText())
+                    .build();
+            var reportResDesc = fac.createRecord()
+                    .name("result")
+                    .addField("reportType", fac.createText())
+                    .addField("summary", fac.createText())
+                    .build();
+
+            BigId lane1Stream = streamStore.add(new CommandStreamInfo.Builder()
+                    .withName("adjudicationControl")
+                    .withRecordDescription(paramDesc)
+                    .withRecordEncoding(new TextEncodingImpl())
+                    .withResultDescription(adjResDesc)
+                    .withResultEncoding(new TextEncodingImpl())
+                    .withSystem(new FeatureId(BigId.fromLong(ID_SCOPE, 301L), "urn:osh:system:lane:norm-lane-1"))
+                    .build()).getInternalID();
+            BigId lane2Stream = streamStore.add(new CommandStreamInfo.Builder()
+                    .withName("adjudicationControl")
+                    .withRecordDescription(paramDesc)
+                    .withRecordEncoding(new TextEncodingImpl())
+                    .withResultDescription(adjResDesc)
+                    .withResultEncoding(new TextEncodingImpl())
+                    .withSystem(new FeatureId(BigId.fromLong(ID_SCOPE, 302L), "urn:osh:system:lane:norm-lane-2"))
+                    .build()).getInternalID();
+            BigId reportStream = streamStore.add(new CommandStreamInfo.Builder()
+                    .withName("reportControl")
+                    .withRecordDescription(paramDesc)
+                    .withRecordEncoding(new TextEncodingImpl())
+                    .withResultDescription(reportResDesc)
+                    .withResultEncoding(new TextEncodingImpl())
+                    .withSystem(new FeatureId(BigId.fromLong(ID_SCOPE, 303L), "urn:osh:system:site:norm-report"))
+                    .build()).getInternalID();
+
+            var paramsBlock = paramDesc.createDataBlock();
+            paramsBlock.setStringValue(0, "p");
+
+            Instant baseDay = Instant.parse("2025-03-01T12:00:00Z");
+
+            // --- Lane 1 matching rows (should match token "OLU0") ---
+            BigId lane1MatchHyphenSpace = addStatusWithVehicle(cmdStore, statusStore, lane1Stream, paramsBlock, adjResDesc,
+                    baseDay, ICommandStatus.CommandStatusCode.COMPLETED, "OOLU 037348-6", "container match 1");
+            BigId lane1MatchMixedSeps = addStatusWithVehicle(cmdStore, statusStore, lane1Stream, paramsBlock, adjResDesc,
+                    baseDay.plus(10, ChronoUnit.DAYS), ICommandStatus.CommandStatusCode.COMPLETED, "o-o_l/u 099999", "container match 2");
+
+            // Lane 1 flat top-level vehicleId row (newest matching row on Lane 1)
+            BigId cmdLane1Flat = cmdStore.add(new CommandData.Builder()
+                    .withCommandStream(lane1Stream).withSender("op1")
+                    .withIssueTime(baseDay.plus(20, ChronoUnit.DAYS)).withParams(paramsBlock).build());
+            BigId lane1MatchFlat = insertRawStatusRow(pgHostPort, pgDb, pgUser, pgPass, statusStore.getDatastoreName(),
+                    cmdLane1Flat, baseDay.plus(20, ChronoUnit.DAYS).plusSeconds(5),
+                    ICommandStatus.CommandStatusCode.COMPLETED,
+                    "{\"vehicleId\":\"  oolu-012345-7  \",\"occupancyObsId\":\"occ-1\",\"feedback\":\"flat match\"}");
+
+            // --- Lane 1 false-positive rows (MUST ALL BE REJECTED for token "OLU0") ---
+            // 1. Realistic adjudication payload whose JSON keys/other fields contain "occupancyObsId",
+            //    "inlineRecords", "secondaryInspectionStatus", "user", "0", AND even "OOLU 037348-6" in feedback,
+            //    but whose vehicleId does NOT match "OLU0" (the exact 98.9% false-positive bottleneck!).
+            BigId cmdKeyFalsePos = cmdStore.add(new CommandData.Builder()
+                    .withCommandStream(lane1Stream).withSender("op1")
+                    .withIssueTime(baseDay.plus(30, ChronoUnit.DAYS)).withParams(paramsBlock).build());
+            insertRawStatusRow(pgHostPort, pgDb, pgUser, pgPass, statusStore.getDatastoreName(),
+                    cmdKeyFalsePos, baseDay.plus(30, ChronoUnit.DAYS).plusSeconds(5),
+                    ICommandStatus.CommandStatusCode.COMPLETED,
+                    "{\"inlineRecords\":[{\"occupancyObsId\":\"occ-100\",\"secondaryInspectionStatus\":\"cleared\","
+                            + "\"user\":\"operator0\",\"vehicleId\":\"MSCU 999888-1\","
+                            + "\"feedback\":\"unrelated OOLU 037348-6 mention in notes\"}]}");
+
+            // 2. Non-contiguous characters in vehicleId ("OXLU 012345" passes ILIKE '%O%L%U%0%' prefilter
+            //    but MUST be rejected by regexp_replace(..., '[^A-Za-z0-9]', '', 'g') ILIKE '%OLU0%').
+            addStatusWithVehicle(cmdStore, statusStore, lane1Stream, paramsBlock, adjResDesc,
+                    baseDay.plus(31, ChronoUnit.DAYS), ICommandStatus.CommandStatusCode.COMPLETED,
+                    "OXLU 012345", "non-contiguous prefilter trap");
+
+            // 3. Empty / null vehicleId alongside matching keys and feedback
+            BigId cmdEmptyVehicle = cmdStore.add(new CommandData.Builder()
+                    .withCommandStream(lane1Stream).withSender("op1")
+                    .withIssueTime(baseDay.plus(32, ChronoUnit.DAYS)).withParams(paramsBlock).build());
+            insertRawStatusRow(pgHostPort, pgDb, pgUser, pgPass, statusStore.getDatastoreName(),
+                    cmdEmptyVehicle, baseDay.plus(32, ChronoUnit.DAYS).plusSeconds(5),
+                    ICommandStatus.CommandStatusCode.COMPLETED,
+                    "{\"inlineRecords\":[{\"occupancyObsId\":\"0\",\"vehicleId\":\"\",\"feedback\":\"OOLU 037348-6\"}]}");
+
+            BigId cmdNullVehicle = cmdStore.add(new CommandData.Builder()
+                    .withCommandStream(lane1Stream).withSender("op1")
+                    .withIssueTime(baseDay.plus(33, ChronoUnit.DAYS)).withParams(paramsBlock).build());
+            insertRawStatusRow(pgHostPort, pgDb, pgUser, pgPass, statusStore.getDatastoreName(),
+                    cmdNullVehicle, baseDay.plus(33, ChronoUnit.DAYS).plusSeconds(5),
+                    ICommandStatus.CommandStatusCode.COMPLETED,
+                    "{\"inlineRecords\":[{\"occupancyObsId\":\"0\",\"vehicleId\":null,\"feedback\":\"OOLU 037348-6\"}]}");
+
+            // 4. SQL NULL result column
+            BigId cmdSqlNullResult = cmdStore.add(new CommandData.Builder()
+                    .withCommandStream(lane1Stream).withSender("op1")
+                    .withIssueTime(baseDay.plus(34, ChronoUnit.DAYS)).withParams(paramsBlock).build());
+            statusStore.add(new CommandStatus.Builder()
+                    .withCommand(cmdSqlNullResult)
+                    .withReportTime(baseDay.plus(34, ChronoUnit.DAYS).plusSeconds(5))
+                    .withStatusCode(ICommandStatus.CommandStatusCode.COMPLETED)
+                    .build());
+
+            // 5. Report stream missing vehicleId key even though summary contains "OOLU 037348-6"
+            BigId cmdReport = cmdStore.add(new CommandData.Builder()
+                    .withCommandStream(reportStream).withSender("op1")
+                    .withIssueTime(baseDay.plus(35, ChronoUnit.DAYS)).withParams(paramsBlock).build());
+            var reportBlock = reportResDesc.createDataBlock();
+            reportBlock.setStringValue(0, "MONTHLY");
+            reportBlock.setStringValue(1, "OOLU 037348-6 summary");
+            statusStore.add(new CommandStatus.Builder()
+                    .withCommand(cmdReport)
+                    .withReportTime(baseDay.plus(35, ChronoUnit.DAYS).plusSeconds(5))
+                    .withStatusCode(ICommandStatus.CommandStatusCode.COMPLETED)
+                    .withResult(CommandResult.withData(reportBlock))
+                    .build());
+
+            // 6. Non-COMPLETED (ACCEPTED) status with matching vehicleId (newest timestamp overall)
+            BigId lane1AcceptedMatch = addStatusWithVehicle(cmdStore, statusStore, lane1Stream, paramsBlock, adjResDesc,
+                    baseDay.plus(200, ChronoUnit.DAYS), ICommandStatus.CommandStatusCode.ACCEPTED,
+                    "OOLU 088888-8", "accepted match");
+
+            // --- 5 newer site-wide matching rows on Lane 2 (days +60 .. +64) ---
+            List<BigId> lane2Matches = new ArrayList<>();
+            for (int i = 0; i < 5; i++) {
+                Instant ts = baseDay.plus(60 + i, ChronoUnit.DAYS);
+                lane2Matches.add(addStatusWithVehicle(cmdStore, statusStore, lane2Stream, paramsBlock, adjResDesc,
+                        ts, ICommandStatus.CommandStatusCode.COMPLETED, "OOLU 05550" + i, "lane2 match #" + i));
+            }
+
+            CommandStatusFilter completedAll = new CommandStatusFilter.Builder()
+                    .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                    .build();
+
+            // A. Site-wide orderedNewestFirst=true with maxRows=2 returns 2 newest matching rows across streams
+            List<Map.Entry<BigId, ICommandStatus>> top2SiteWide;
+            try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                         statusStore.selectEntriesMatchingNormalizedJsonField(completedAll, "vehicleId", "OLU0", true, 2)) {
+                top2SiteWide = s.toList();
+            }
+            assertEquals(List.of(lane2Matches.get(4), lane2Matches.get(3)),
+                    top2SiteWide.stream().map(Map.Entry::getKey).toList());
+            assertEquals("OOLU 055504",
+                    top2SiteWide.get(0).getValue().getResult().getInlineRecords().iterator().next().getStringValue(0));
+
+            // B. Site-wide orderedNewestFirst=false with maxRows=2 returns 2 oldest matching rows
+            try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                         statusStore.selectEntriesMatchingNormalizedJsonField(completedAll, "vehicleId", "  olu0  ", false, 2)) {
+                assertEquals(List.of(lane1MatchHyphenSpace, lane1MatchMixedSeps), s.map(Map.Entry::getKey).toList());
+            }
+
+            // C. Per-lane commandStreamFilter(lane1Stream) + maxRows=2 returns 2 newest Lane 1 matches
+            //    even though 5 newer matching rows belong to lane2Stream (LIMIT evaluated AFTER join/filter!)
+            CommandStatusFilter lane1Completed = new CommandStatusFilter.Builder()
+                    .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                    .withCommands(new CommandFilter.Builder()
+                            .withCommandStreams(lane1Stream)
+                            .build())
+                    .build();
+            try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                         statusStore.selectEntriesMatchingNormalizedJsonField(lane1Completed, "vehicleId", "OLU0", true, 2)) {
+                assertEquals(List.of(lane1MatchFlat, lane1MatchMixedSeps), s.map(Map.Entry::getKey).toList());
+            }
+
+            // D. Unbounded maxRows=0 on lane1Completed returns ONLY the 3 genuine matches and ZERO false positives
+            try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                         statusStore.selectEntriesMatchingNormalizedJsonField(lane1Completed, "vehicleId", "OLU0", true, 0)) {
+                assertEquals(List.of(lane1MatchFlat, lane1MatchMixedSeps, lane1MatchHyphenSpace),
+                        s.map(Map.Entry::getKey).toList());
+            }
+
+            // E. Unbounded maxRows=0 site-wide returns exact 8 matching COMPLETED rows (3 Lane 1 + 5 Lane 2)
+            try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                         statusStore.selectEntriesMatchingNormalizedJsonField(completedAll, "vehicleId", "OLU0", true, 0)) {
+                assertEquals(8L, s.count());
+            }
+
+            // F. reportTime range, issueTime range, and direct commandId scoping
+            CommandStatusFilter reportRange = new CommandStatusFilter.Builder()
+                    .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                    .withReportTimeDuring(baseDay.plus(5, ChronoUnit.DAYS), baseDay.plus(25, ChronoUnit.DAYS))
+                    .build();
+            try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                         statusStore.selectEntriesMatchingNormalizedJsonField(reportRange, "vehicleId", "OLU0", true, 10)) {
+                assertEquals(List.of(lane1MatchFlat, lane1MatchMixedSeps), s.map(Map.Entry::getKey).toList());
+            }
+
+            CommandStatusFilter issueRange = new CommandStatusFilter.Builder()
+                    .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                    .withCommands(new CommandFilter.Builder()
+                            .withCommandStreams(lane1Stream, lane2Stream)
+                            .withIssueTimeDuring(baseDay.minus(1, ChronoUnit.DAYS), baseDay.plus(15, ChronoUnit.DAYS))
+                            .build())
+                    .build();
+            try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                         statusStore.selectEntriesMatchingNormalizedJsonField(issueRange, "vehicleId", "OLU0", true, 10)) {
+                assertEquals(List.of(lane1MatchMixedSeps, lane1MatchHyphenSpace), s.map(Map.Entry::getKey).toList());
+            }
+
+            CommandStatusFilter singleCmdFilter = new CommandStatusFilter.Builder()
+                    .withCommands(cmdLane1Flat)
+                    .build();
+            try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                         statusStore.selectEntriesMatchingNormalizedJsonField(singleCmdFilter, "vehicleId", "OLU0", true, 10)) {
+                assertEquals(List.of(lane1MatchFlat), s.map(Map.Entry::getKey).toList());
+            }
+
+            // G. statusCodes filter and null filter
+            CommandStatusFilter acceptedOnly = new CommandStatusFilter.Builder()
+                    .withStatus(ICommandStatus.CommandStatusCode.ACCEPTED)
+                    .build();
+            try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                         statusStore.selectEntriesMatchingNormalizedJsonField(acceptedOnly, "vehicleId", "OLU0", true, 10)) {
+                assertEquals(List.of(lane1AcceptedMatch), s.map(Map.Entry::getKey).toList());
+            }
+            try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                         statusStore.selectEntriesMatchingNormalizedJsonField(null, "vehicleId", "OLU0", true, 2)) {
+                assertEquals(List.of(lane1AcceptedMatch, lane2Matches.get(4)),
+                        s.map(Map.Entry::getKey).toList());
+            }
+
+            // H. valuePredicate combined with maxRows evaluates predicate before applying maxRows
+            CommandStatusFilter withPred = new CommandStatusFilter.Builder()
+                    .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                    .withValuePredicate(st -> st.getResult() != null
+                            && st.getResult().getInlineRecords() != null
+                            && "OOLU 037348-6".equals(st.getResult().getInlineRecords().iterator().next().getStringValue(0)))
+                    .build();
+            try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                         statusStore.selectEntriesMatchingNormalizedJsonField(withPred, "vehicleId", "OLU0", true, 1)) {
+                assertEquals(List.of(lane1MatchHyphenSpace), s.map(Map.Entry::getKey).toList());
+            }
+
+            // I. Invalid jsonFieldName and invalid token fall back cleanly to selectEntries(effectiveFilter)
+            CommandStatusFilter lane2Completed = new CommandStatusFilter.Builder()
+                    .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                    .withCommands(new CommandFilter.Builder()
+                            .withCommandStreams(lane2Stream)
+                            .build())
+                    .build();
+            try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                         statusStore.selectEntriesMatchingNormalizedJsonField(lane2Completed, "bad-field!", "OLU0", true, 2)) {
+                assertEquals(5L, s.count());
+            }
+            try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                         statusStore.selectEntriesMatchingNormalizedJsonField(lane2Completed, "vehicleId", "OLU-0", true, 2)) {
+                assertEquals(5L, s.count());
+            }
+
+            // J. filter.withLimit(0L) returns empty stream
+            CommandStatusFilter zeroLimit = new CommandStatusFilter.Builder()
+                    .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                    .withLimit(0L)
+                    .build();
+            try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                         statusStore.selectEntriesMatchingNormalizedJsonField(zeroLimit, "vehicleId", "OLU0", true, 25)) {
+                assertEquals(0L, s.count());
+            }
+        } finally {
+            try {
+                statusStore.drop();
+            } finally {
+                try {
+                    statusStore.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                streamStore.drop();
+            } finally {
+                try {
+                    streamStore.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                cmdStore.drop();
+            } finally {
+                try {
+                    cmdStore.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
     private static BigId addStatusWithVehicle(
             PostgisCommandStoreImpl cmdStore,
             PostgisCommandStatusStore statusStore,
