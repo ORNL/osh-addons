@@ -1,0 +1,202 @@
+name: Continuous Integration
+
+on:
+  pull_request:
+    branches:
+      - OSCAR
+  push:
+    branches:
+      - OSCAR
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  JAVA_VERSION: '25'
+
+jobs:
+  postgis-unit-and-compile:
+    name: Compile and PostGIS unit/invariant tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Resolve matching ORNL/oscar branch
+        id: oscar_ref
+        env:
+          CANDIDATE_REF: ${{ github.head_ref || github.ref_name }}
+        run: |
+          candidate="$CANDIDATE_REF"
+          case "$candidate" in
+            ""|-*|*..*|*[^A-Za-z0-9._/-]*)
+              printf 'ref=main\n' >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+          esac
+          if git ls-remote --exit-code --heads https://github.com/ORNL/oscar.git -- "refs/heads/$candidate" >/dev/null 2>&1; then
+            printf 'ref=%s\n' "$candidate" >> "$GITHUB_OUTPUT"
+          else
+            printf 'ref=main\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout ORNL/oscar build root
+        uses: actions/checkout@v5
+        with:
+          repository: ORNL/oscar
+          ref: ${{ steps.oscar_ref.outputs.ref }}
+          submodules: recursive
+
+      - name: Overlay tested osh-addons revision
+        uses: actions/checkout@v5
+        with:
+          path: include/osh-addons
+
+      - name: Set up JDK
+        uses: actions/setup-java@v5
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: zulu
+
+      - name: Compile PostGIS main and test sources
+        run: |
+          ./gradlew --no-parallel \
+            :sensorhub-datastore-postgis:compileJava \
+            :sensorhub-datastore-postgis:compileTestJava
+
+      - name: Run PostGIS unit and architectural invariant tests
+        run: |
+          ./gradlew --no-parallel \
+            :sensorhub-datastore-postgis:test \
+            --tests org.sensorhub.impl.datastore.postgis.TestTieredArchiveConfiguration \
+            --tests org.sensorhub.impl.datastore.postgis.TestParquetArchiveReader \
+            --tests org.sensorhub.impl.datastore.postgis.archive.TestDuckDbResourcePolicy \
+            --tests org.sensorhub.impl.datastore.postgis.archive.TestArchiveLifecycleInvariants \
+            --tests org.sensorhub.impl.datastore.postgis.database.TestOscarTieredModuleProvider \
+            --tests org.sensorhub.impl.datastore.postgis.TestParameterizedQueryBuilder \
+            --tests org.sensorhub.impl.datastore.postgis.store.obs.TestObservationKeysetIterator \
+            --tests org.sensorhub.impl.datastore.postgis.store.obs.TestLazyTieredStreamLifecycle \
+            --tests org.sensorhub.impl.datastore.postgis.connection.TestCancellableConnectionScope \
+            --tests org.sensorhub.impl.datastore.postgis.archive.TestCqlMutatedGenerationCountCache \
+            --tests org.sensorhub.impl.datastore.postgis.archive.TestSpatialEnvelopeExtractor \
+            --tests org.sensorhub.impl.datastore.postgis.archive.TestYear10ScaleHardeningUnit \
+            --tests org.sensorhub.impl.datastore.postgis.SerializerUtilsSchemaEvolutionTest \
+            --tests org.sensorhub.impl.datastore.postgis.PostgisConfigI18nTest \
+            :sensorhub-service-mqtt-hivemq:test \
+            --tests org.sensorhub.impl.service.hivemq.TestWebSocketProxyDisconnect
+
+  tiered-storage-postgres:
+    name: Complete tiered-storage PostgreSQL integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    services:
+      postgis:
+        image: postgis/postgis:19-3.7@sha256:fb3b0686833282d392a6af200c6c5234ed2d671ef372fa245106ec39b5c95945
+        env:
+          POSTGRES_DB: gis
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready --username=postgres --dbname=gis"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - name: Resolve matching ORNL/oscar branch
+        id: oscar_ref
+        env:
+          CANDIDATE_REF: ${{ github.head_ref || github.ref_name }}
+        run: |
+          candidate="$CANDIDATE_REF"
+          case "$candidate" in
+            ""|-*|*..*|*[^A-Za-z0-9._/-]*)
+              printf 'ref=main\n' >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+          esac
+          if git ls-remote --exit-code --heads https://github.com/ORNL/oscar.git -- "refs/heads/$candidate" >/dev/null 2>&1; then
+            printf 'ref=%s\n' "$candidate" >> "$GITHUB_OUTPUT"
+          else
+            printf 'ref=main\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout ORNL/oscar build root
+        uses: actions/checkout@v5
+        with:
+          repository: ORNL/oscar
+          ref: ${{ steps.oscar_ref.outputs.ref }}
+          submodules: recursive
+
+      - name: Overlay tested osh-addons revision
+        uses: actions/checkout@v5
+        with:
+          path: include/osh-addons
+
+      - name: Set up JDK
+        uses: actions/setup-java@v5
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: zulu
+
+      - name: Run every direct disposable-storage integration test
+        env:
+          OSCAR_IT_ARCHIVE_DIR: ${{ runner.temp }}/oscar-tiered-storage-archive
+          OSCAR_IT_EXPECTED_ZONE: UTC
+          TZ: UTC
+        run: |
+          ./gradlew --no-parallel \
+            :sensorhub-datastore-postgis:test \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.completeHotColdLifecycleAgainstRealPostgres \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.tieredRemoveRevalidatesHalfOpenPredicateAgainstRealPostgres \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.tieredRemoveTombstonesArchivedRowsExactlyOnce \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.activationSerializesDirectPutIntoAnOverlay \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.activationSerializesDirectRemoveIntoATombstone \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.filteredColdRemoveSerializesAnOverlappingOverlayPut \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.coldFilteredRemoveCompletesWithOneObservationConnection \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.restartAllocatesAboveFullyColdCatalogMaximum \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.coldOpenBoundsPreserveLimitCountAndRemoval \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.lateRowsCreateANewRevisionOfTheAnchoredUtcHour \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.failedActivationRemovesPublishedAttemptObjects \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.rejectedNaturalKeyDoesNotPoisonTheBatchQueue \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.naturalKeyCorrectionOfArchivedRowUsesOverlayThroughHotDeletion \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.concurrentResultCorrectionRejectsStaleExportAndRetriesExactly \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.concurrentDeleteAndInsertCannotSubstituteForExportedIdentity \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.existingObservationTableReceivesNullSafeNaturalKeyIndex \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.naturalKeyLookupGenericPlanUsesNullSafeUniqueIndex \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.closeSurfacesFinalFlushFailureAndRetainsPendingObservation \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.archivePayloadByteCapFailsBeforePublication \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.byteHeavyArchiveWindowSplitsAndActivatesBothPrefixes \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.denseHourUsesBoundedSameWindowRevisionsAndRecoversFailedJob \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.legacyFailedSubHourJobIsRetriedBeforeFullHourWork \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.emptyLegacyRetryIsSupersededWithoutStarvingLaterWork \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.productionMemoryBudgetArchivesObservedDenseHourAcrossRestart \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.sparseByteHeavyHourDoesNotSelectAnEmptyPrefix \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.staleJobRetryReplacesItsDeterministicCrashObjects \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.archivePublicationRejectsSymlinkedPartitionPath \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.archiveCatalogNamespacesIndependentObservationStores \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.nonArchivedDataStreamQueriesAndHotLatestQueriesPruneColdGenerations \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.boundedResultTimeQueriesPruneOlderColdGenerationsAndBackfillLegacyNullMaxResultTime \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.parquetPrimaryRoutesRawRowsToLoggedDroppablePartitions \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.parquetPrimaryHotMetadataScanDeduplicatesStageOverlapInSingleTableScan \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.tombstonedOverlayIsExcludedFromSelectGetAndCount \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.directTieredCountMatchesSelectEntriesAcrossOverlapOverlaysTombstonesAndCql \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.parquetPrimaryMutableStreamCountsStayExactAndAccelerateBoundedQueries \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.parquetPrimaryConcurrentOutOfOrderMutableTransactionsNeverDeadlockAndCompactCleanly \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.nonAlarmKeysetAndUnadjudicatedAlarmPartialIndexesSupportGenericPreparedPlans \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.parquetPrimaryFullOperationalStreamsUseLatestCacheSummaryCountersAndScopedOverlays \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.unrelatedStreamTombstonesAndLegacyBackfillKeepLatestPushdownScoped \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.latestPushdownHandlesHotAndColdTombstonesAndOverlaysExact \
+            --tests org.sensorhub.impl.datastore.postgis.TestDisposableTieredPostgresIntegration.migrateAppliesTightenedAutovacuumReloptionsAndReindexMaintainsSchemaAndOverlay
+
+      - name: Run multi-tier Parquet compaction integration tests
+        env:
+          TZ: UTC
+        run: |
+          ./gradlew --no-parallel \
+            :sensorhub-datastore-postgis:test \
+            --tests org.sensorhub.impl.datastore.postgis.archive.TestMultiTierParquetCompactionIntegration
