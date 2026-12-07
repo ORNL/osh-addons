@@ -60,6 +60,10 @@ public final class JsonCqlEvaluator {
             "occupancyCount", "neutronBackground",
             "normalizedValue", "occupancyObsId", "adjudicationCode", "vehicleId",
             "startTime", "endTime", "samplingTime");
+    private static final Set<String> EXACT_DUCKDB_ARRAY_OR_SCALAR_STRING_KEYS = Set.of(
+            "adjudicatedIds", "isotopes");
+    private static final Set<String> POSTGRES_OVERLAY_SAFE_SCALAR_STRING_KEYS = Set.of(
+            "eventId", "occupancyObsId", "normalizedValue", "alarmState");
     private static final Set<String> LIKE_EXACT_DUCKDB_STRING_KEYS = Set.of(
             "normalizedValue", "vehicleId", "eventId", "occupancyObsId",
             "alarmState", "laneId");
@@ -141,11 +145,17 @@ public final class JsonCqlEvaluator {
                 return true;
             }
         }
-        PrefilterClause clause = buildDuckDbPrefilter(filter, column);
+        PrefilterClause clause = buildDuckDbPrefilter(filter, column,
+                mode == null ? ProjectedColumnMode.NONE : mode);
         if (clause == null)
             return false;
         if ("FALSE".equals(clause.sql())) {
             sql.append(" AND FALSE");
+            return true;
+        }
+        if (!clause.needsUnicodeEscapeFallback()) {
+            sql.append(" AND (").append(clause.sql()).append(')');
+            parameters.addAll(clause.parameters());
             return true;
         }
         if (clause.sql().contains("json_")) {
@@ -437,8 +447,13 @@ public final class JsonCqlEvaluator {
         if (filter instanceof Or or) {
             if (or.getChildren().isEmpty())
                 return null;
+            List<Filter> flat = new ArrayList<>();
+            flattenOrChildren(or, flat);
+            String collapsed = tryBuildPostgresOverlayInPrefilter(flat, column);
+            if (collapsed != null)
+                return collapsed;
             List<String> clauses = new ArrayList<>();
-            for (Filter child : or.getChildren()) {
+            for (Filter child : flat) {
                 String sub = buildPostgresOverlayPrefilter(child, column);
                 if (sub == null)
                     return null;
@@ -464,8 +479,102 @@ public final class JsonCqlEvaluator {
                         "') = 'boolean' AND " + column + "->'" + path +
                         "' <> " + expectedJson + "), false)";
             }
+            if (eq.isMatchingCase() && expected instanceof String text &&
+                    SAFE_JSON_STRING_LITERAL.matcher(text).matches()) {
+                if (EXACT_DUCKDB_ARRAY_OR_SCALAR_STRING_KEYS.contains(path)) {
+                    return "((" + column + "->'" + path + "' @> to_jsonb(ARRAY['" + text + "']::text[])) OR " +
+                            "(jsonb_typeof(" + column + "->'" + path + "') = 'string' AND " +
+                            column + "->>'" + path + "' = '" + text + "'))";
+                }
+                if (POSTGRES_OVERLAY_SAFE_SCALAR_STRING_KEYS.contains(path)) {
+                    return "((jsonb_typeof(" + column + "->'" + path + "') = 'string' AND " +
+                            column + "->>'" + path + "' = '" + text + "') OR " +
+                            "(" + column + "->'" + path + "' @> to_jsonb(ARRAY['" + text + "']::text[])))";
+                }
+            }
+        }
+        if (filter instanceof PropertyIsNotEqualTo neq &&
+                neq.isMatchingCase() &&
+                neq.getExpression1() instanceof PropertyName property &&
+                neq.getExpression2() instanceof Literal literal &&
+                literal.getValue() instanceof String text &&
+                SAFE_JSON_STRING_LITERAL.matcher(text).matches()) {
+            String path = property.getPropertyName();
+            if (EXACT_DUCKDB_ARRAY_OR_SCALAR_STRING_KEYS.contains(path)) {
+                return "NOT COALESCE((" + column + "->'" + path + "' @> to_jsonb(ARRAY['" + text + "']::text[])) OR " +
+                        "(jsonb_typeof(" + column + "->'" + path + "') = 'string' AND " +
+                        column + "->>'" + path + "' = '" + text + "'), false)";
+            }
+        }
+        if (filter instanceof Not not &&
+                not.getFilter() instanceof PropertyIsEqualTo eq &&
+                eq.isMatchingCase() &&
+                eq.getExpression1() instanceof PropertyName property &&
+                eq.getExpression2() instanceof Literal literal &&
+                literal.getValue() instanceof String text &&
+                SAFE_JSON_STRING_LITERAL.matcher(text).matches()) {
+            String path = property.getPropertyName();
+            if (EXACT_DUCKDB_ARRAY_OR_SCALAR_STRING_KEYS.contains(path)) {
+                return "NOT COALESCE((" + column + "->'" + path + "' @> to_jsonb(ARRAY['" + text + "']::text[])) OR " +
+                        "(jsonb_typeof(" + column + "->'" + path + "') = 'string' AND " +
+                        column + "->>'" + path + "' = '" + text + "'), false)";
+            }
+        }
+        if (filter instanceof PropertyIsGreaterThan gt &&
+                gt.getExpression1() instanceof PropertyName property &&
+                gt.getExpression2() instanceof Literal literal &&
+                "adjudicatedIdsCount".equals(property.getPropertyName()) &&
+                isExactNumericZero(literal.getValue())) {
+            return "NOT COALESCE((jsonb_typeof(" + column +
+                    "->'adjudicatedIdsCount') = 'number' AND (" +
+                    column + "->>'adjudicatedIdsCount')::numeric <= 0) OR ((" +
+                    column + "->'adjudicatedIdsCount' IS NULL OR jsonb_typeof(" +
+                    column + "->'adjudicatedIdsCount') = 'null') AND jsonb_typeof(" +
+                    column + "->'adjudicatedIds') = 'array' AND jsonb_array_length(" +
+                    column + "->'adjudicatedIds') = 0), false)";
         }
         return null;
+    }
+
+    private static String tryBuildPostgresOverlayInPrefilter(List<Filter> disjuncts, String column) {
+        if (disjuncts.size() < 2)
+            return null;
+        String sharedPath = null;
+        LinkedHashSet<String> values = new LinkedHashSet<>(disjuncts.size() * 2);
+        for (Filter child : disjuncts) {
+            if (!(child instanceof PropertyIsEqualTo eq) ||
+                    !eq.isMatchingCase() ||
+                    !(eq.getExpression1() instanceof PropertyName property) ||
+                    !(eq.getExpression2() instanceof Literal literal) ||
+                    !(literal.getValue() instanceof String text) ||
+                    !SAFE_JSON_STRING_LITERAL.matcher(text).matches()) {
+                return null;
+            }
+            String path = property.getPropertyName();
+            if (!POSTGRES_OVERLAY_SAFE_SCALAR_STRING_KEYS.contains(path))
+                return null;
+            if (sharedPath == null)
+                sharedPath = path;
+            else if (!sharedPath.equals(path))
+                return null;
+            values.add(text);
+        }
+        if (sharedPath == null || values.isEmpty())
+            return null;
+        StringBuilder sb = new StringBuilder();
+        sb.append("((jsonb_typeof(").append(column).append("->'").append(sharedPath)
+                .append("') = 'string' AND ").append(column).append("->>'").append(sharedPath)
+                .append("' IN (");
+        boolean first = true;
+        for (String val : values) {
+            if (!first)
+                sb.append(", ");
+            sb.append('\'').append(val).append('\'');
+            first = false;
+        }
+        sb.append(")) OR jsonb_typeof(").append(column).append("->'").append(sharedPath)
+                .append("') = 'array')");
+        return sb.toString();
     }
 
     private static boolean isExactNumericZero(Object value) {
@@ -479,7 +588,7 @@ public final class JsonCqlEvaluator {
     }
 
     public static boolean hasSelectiveDuckDbPrefilter(Filter filter) {
-        PrefilterClause clause = buildDuckDbPrefilter(filter, "result_json");
+        PrefilterClause clause = buildDuckDbPrefilter(filter, "result_json", ProjectedColumnMode.NONE);
         return clause != null && clause.selective();
     }
 
@@ -1421,46 +1530,85 @@ public final class JsonCqlEvaluator {
         return Optional.empty();
     }
 
-    private record PrefilterClause(String sql, List<Object> parameters, boolean selective) {}
+    private record PrefilterClause(
+            String sql,
+            List<Object> parameters,
+            boolean selective,
+            boolean needsUnicodeEscapeFallback) {
+        PrefilterClause(String sql, List<Object> parameters, boolean selective) {
+            this(sql, parameters, selective, true);
+        }
+    }
 
-    private static PrefilterClause buildDuckDbPrefilter(Filter filter, String column) {
+    private static PrefilterClause buildDuckDbPrefilter(
+            Filter filter, String column, ProjectedColumnMode mode) {
         if (filter == null || filter == Filter.INCLUDE)
             return null;
         if (filter == Filter.EXCLUDE)
-            return new PrefilterClause("FALSE", List.of(), true);
+            return new PrefilterClause("FALSE", List.of(), true, false);
+        ProjectedColumnMode effectiveMode = mode == null ? ProjectedColumnMode.NONE : mode;
+        if (effectiveMode != ProjectedColumnMode.NONE &&
+                !(filter instanceof And) && !(filter instanceof Or)) {
+            Optional<ExactDuckDbPredicate> exactLeaf = tryBuildExactDuckDbPredicate(filter, column, effectiveMode);
+            if (exactLeaf.isPresent() && !"TRUE".equals(exactLeaf.get().sql())) {
+                boolean selective = isSelectiveLeafFilter(filter);
+                return new PrefilterClause(
+                        exactLeaf.get().sql(), exactLeaf.get().parameters(), selective, false);
+            }
+        }
         if (filter instanceof And and) {
             List<String> clauses = new ArrayList<>();
             List<Object> params = new ArrayList<>();
             boolean selective = false;
+            boolean anyNeedsEscape = false;
             for (Filter child : and.getChildren()) {
-                PrefilterClause sub = buildDuckDbPrefilter(child, column);
+                PrefilterClause sub = buildDuckDbPrefilter(child, column, effectiveMode);
                 if (sub != null) {
-                    clauses.add("(" + sub.sql() + ")");
+                    if ("FALSE".equals(sub.sql()))
+                        return new PrefilterClause("FALSE", List.of(), true, false);
+                    if (sub.needsUnicodeEscapeFallback() && effectiveMode != ProjectedColumnMode.NONE) {
+                        clauses.add("((" + sub.sql() + ") OR strpos(" + column + ", '\\u') > 0)");
+                    } else {
+                        clauses.add("(" + sub.sql() + ")");
+                        anyNeedsEscape |= sub.needsUnicodeEscapeFallback();
+                    }
                     params.addAll(sub.parameters());
                     selective |= sub.selective();
                 }
             }
             return clauses.isEmpty() ? null :
-                    new PrefilterClause(String.join(" AND ", clauses), params, selective);
+                    new PrefilterClause(
+                            String.join(" AND ", clauses),
+                            params,
+                            selective,
+                            effectiveMode == ProjectedColumnMode.NONE && anyNeedsEscape);
         }
         if (filter instanceof Or or) {
             if (or.getChildren().isEmpty())
                 return null;
+            if (effectiveMode != ProjectedColumnMode.NONE) {
+                Optional<ExactDuckDbPredicate> exactOr = tryBuildExactDuckDbPredicate(or, column, effectiveMode);
+                if (exactOr.isPresent() && !"TRUE".equals(exactOr.get().sql())) {
+                    return new PrefilterClause(exactOr.get().sql(), exactOr.get().parameters(), true, false);
+                }
+            }
             PrefilterClause factored = tryBuildFactoredStringOrPrefilter(or, column);
             if (factored != null)
                 return factored;
             List<String> clauses = new ArrayList<>();
             List<Object> params = new ArrayList<>();
             boolean selective = true;
+            boolean anyNeedsEscape = false;
             for (Filter child : or.getChildren()) {
-                PrefilterClause sub = buildDuckDbPrefilter(child, column);
+                PrefilterClause sub = buildDuckDbPrefilter(child, column, effectiveMode);
                 if (sub == null)
                     return null;
                 clauses.add("(" + sub.sql() + ")");
                 params.addAll(sub.parameters());
                 selective &= sub.selective();
+                anyNeedsEscape |= sub.needsUnicodeEscapeFallback();
             }
-            return new PrefilterClause(String.join(" OR ", clauses), params, selective);
+            return new PrefilterClause(String.join(" OR ", clauses), params, selective, anyNeedsEscape);
         }
         if (filter instanceof PropertyIsLike like) {
             if (!(like.getExpression() instanceof PropertyName property))
@@ -1641,7 +1789,7 @@ public final class JsonCqlEvaluator {
             return Optional.of(node);
 
         if (effectiveMode == ProjectedColumnMode.PURE_V2_EVENTS) {
-            if (!node.sql().contains(column) && !containsNegation(filter)) {
+            if (!containsNegation(filter)) {
                 return Optional.of(node);
             }
             return Optional.of(new ExactDuckDbPredicate(
@@ -1728,15 +1876,21 @@ public final class JsonCqlEvaluator {
         if (filter instanceof Or or) {
             if (or.getChildren().isEmpty())
                 return new ExactDuckDbPredicate("FALSE", List.of());
+            List<Filter> flat = new ArrayList<>();
+            flattenOrChildren(or, flat);
             List<String> parts = new ArrayList<>();
             List<Object> params = new ArrayList<>();
-            for (Filter child : or.getChildren()) {
+            Set<String> seenZeroParamOrSimple = new LinkedHashSet<>();
+            for (Filter child : flat) {
                 ExactDuckDbPredicate sub = buildFastStrposGuard(child, column);
                 if (sub == null || "TRUE".equals(sub.sql()))
                     return new ExactDuckDbPredicate("TRUE", List.of());
                 if (!"FALSE".equals(sub.sql())) {
-                    parts.add("(" + sub.sql() + ")");
-                    params.addAll(sub.parameters());
+                    String dedupKey = sub.sql() + "|" + sub.parameters();
+                    if (seenZeroParamOrSimple.add(dedupKey)) {
+                        parts.add("(" + sub.sql() + ")");
+                        params.addAll(sub.parameters());
+                    }
                 }
             }
             return parts.isEmpty()
@@ -1776,11 +1930,42 @@ public final class JsonCqlEvaluator {
                 }
                 return new ExactDuckDbPredicate("strpos(" + column + ", ?) > 0", List.of(tok));
             }
+            if (cmp instanceof PropertyIsEqualTo && expected instanceof String text &&
+                    !text.isEmpty() && cmp.isMatchingCase() &&
+                    SAFE_JSON_STRING_LITERAL.matcher(text).matches()) {
+                if (leafKey != null) {
+                    return new ExactDuckDbPredicate(
+                            "strpos(" + column + ", ?) > 0 AND strpos(" + column + ", ?) > 0",
+                            List.of(text, leafKey));
+                }
+                return new ExactDuckDbPredicate("strpos(" + column + ", ?) > 0", List.of(text));
+            }
             if (leafKey != null) {
                 return new ExactDuckDbPredicate("strpos(" + column + ", ?) > 0", List.of(leafKey));
             }
         }
         return null;
+    }
+
+    private static boolean isSelectiveLeafFilter(Filter filter) {
+        if (filter instanceof PropertyIsLike like) {
+            return extractLongestSafeLikeSubstring(like).length() >= 2;
+        }
+        if (filter instanceof BinaryComparisonOperator cmp &&
+                cmp.getExpression1() instanceof PropertyName property &&
+                cmp.getExpression2() instanceof Literal literal) {
+            Object expected = literal.getValue();
+            String path = property.getPropertyName();
+            if (expected == null || path == null)
+                return false;
+            if (cmp instanceof PropertyIsEqualTo) {
+                if (expected instanceof Boolean boolVal)
+                    return boolVal;
+                return true;
+            }
+            return !(cmp instanceof PropertyIsNotEqualTo);
+        }
+        return false;
     }
 
     private static ExactDuckDbPredicate buildExactDuckDbNode(
@@ -1812,9 +1997,14 @@ public final class JsonCqlEvaluator {
         if (filter instanceof Or or) {
             if (or.getChildren().isEmpty())
                 return new ExactDuckDbPredicate("FALSE", List.of());
-            List<String> clauses = new ArrayList<>(or.getChildren().size());
+            List<Filter> flat = new ArrayList<>();
+            flattenOrChildren(or, flat);
+            ExactDuckDbPredicate collapsedOr = tryBuildCollapsedStringEqualityOr(flat, column, mode);
+            if (collapsedOr != null)
+                return collapsedOr;
+            List<String> clauses = new ArrayList<>(flat.size());
             List<Object> params = new ArrayList<>();
-            for (Filter child : or.getChildren()) {
+            for (Filter child : flat) {
                 ExactDuckDbPredicate sub = buildExactDuckDbNode(child, column, mode);
                 if (sub == null)
                     return null;
@@ -1859,14 +2049,139 @@ public final class JsonCqlEvaluator {
                     return v2Pred;
                 return combineMixedV2AndV1(v2Pred, v1Pred, column);
             }
-            if (mode == ProjectedColumnMode.MIXED_UNION_BY_NAME) {
-                return new ExactDuckDbPredicate(
-                        "(json_type(" + column + ") = 'OBJECT' AND (" + v1Pred.sql() + "))",
-                        v1Pred.parameters());
+            if (v1Pred.sql().contains("json_type(" + column + ") = 'OBJECT'")) {
+                return v1Pred;
             }
-            return v1Pred;
+            return new ExactDuckDbPredicate(
+                    "(json_type(" + column + ") = 'OBJECT' AND (" + v1Pred.sql() + "))",
+                    v1Pred.parameters());
         }
         return null;
+    }
+
+    /**
+     * Collapses multi-branch {@code OR} disjunctions of string equalities targeting
+     * the same scalar string property (e.g. {@code occupancyObsId = 'a' OR occupancyObsId = 'b' ...})
+     * into a single DuckDB {@code IN (?, ?, ...)} hash/Bloom-filter predicate while
+     * compiling any remaining non-grouped branches normally.
+     */
+    private static ExactDuckDbPredicate tryBuildCollapsedStringEqualityOr(
+            List<Filter> disjuncts, String column, ProjectedColumnMode mode) {
+        if (disjuncts.size() < 2)
+            return null;
+        record StringGroupKey(String path, boolean matchingCase) {}
+        Map<StringGroupKey, LinkedHashSet<String>> grouped = new LinkedHashMap<>();
+        List<Filter> ungrouped = new ArrayList<>();
+        for (Filter child : disjuncts) {
+            if (child instanceof PropertyIsEqualTo eq &&
+                    eq.getExpression1() instanceof PropertyName prop &&
+                    eq.getExpression2() instanceof Literal lit &&
+                    lit.getValue() instanceof String text &&
+                    prop.getPropertyName() != null &&
+                    EXACT_DUCKDB_SCALAR_KEYS.contains(prop.getPropertyName()) &&
+                    SAFE_JSON_DOLLAR_PATH.matcher(prop.getPropertyName()).matches() &&
+                    (eq.isMatchingCase() || isPureAsciiString(text))) {
+                StringGroupKey key = new StringGroupKey(prop.getPropertyName(), eq.isMatchingCase());
+                grouped.computeIfAbsent(key, ignored -> new LinkedHashSet<>()).add(text);
+            } else {
+                ungrouped.add(child);
+            }
+        }
+        boolean anyMultiGroup = false;
+        for (LinkedHashSet<String> vals : grouped.values()) {
+            if (vals.size() >= 2) {
+                anyMultiGroup = true;
+                break;
+            }
+        }
+        if (!anyMultiGroup)
+            return null;
+
+        List<String> clauses = new ArrayList<>(grouped.size() + ungrouped.size());
+        List<Object> params = new ArrayList<>();
+        for (Map.Entry<StringGroupKey, LinkedHashSet<String>> entry : grouped.entrySet()) {
+            String path = entry.getKey().path();
+            boolean matchingCase = entry.getKey().matchingCase();
+            LinkedHashSet<String> values = entry.getValue();
+            if (values.size() == 1) {
+                String only = values.iterator().next();
+                PropertyIsEqualTo synthetic = org.geotools.factory.CommonFactoryFinder.getFilterFactory()
+                        .equal(org.geotools.factory.CommonFactoryFinder.getFilterFactory().property(path),
+                                org.geotools.factory.CommonFactoryFinder.getFilterFactory().literal(only),
+                                matchingCase);
+                ExactDuckDbPredicate sub = buildExactDuckDbNode(synthetic, column, mode);
+                if (sub == null)
+                    return null;
+                clauses.add("(" + sub.sql() + ")");
+                params.addAll(sub.parameters());
+                continue;
+            }
+            ExactDuckDbPredicate inPred = buildScalarStringInPredicate(path, matchingCase, values, column, mode);
+            if (inPred == null)
+                return null;
+            clauses.add("(" + inPred.sql() + ")");
+            params.addAll(inPred.parameters());
+        }
+        for (Filter other : ungrouped) {
+            ExactDuckDbPredicate sub = buildExactDuckDbNode(other, column, mode);
+            if (sub == null)
+                return null;
+            if ("TRUE".equals(sub.sql()))
+                return new ExactDuckDbPredicate("TRUE", List.of());
+            if (!"FALSE".equals(sub.sql())) {
+                clauses.add("(" + sub.sql() + ")");
+                params.addAll(sub.parameters());
+            }
+        }
+        return clauses.isEmpty()
+                ? new ExactDuckDbPredicate("FALSE", List.of())
+                : new ExactDuckDbPredicate(String.join(" OR ", clauses), params);
+    }
+
+    private static ExactDuckDbPredicate buildScalarStringInPredicate(
+            String path,
+            boolean matchingCase,
+            Collection<String> values,
+            String column,
+            ProjectedColumnMode mode) {
+        String jsonPath = "'$." + path + "'";
+        String leafKey = extractSafeLeafKey(path);
+        String placeholders = String.join(", ", Collections.nCopies(values.size(), matchingCase ? "?" : "lower(?)"));
+
+        List<Object> v1Params = new ArrayList<>(values.size() + 1);
+        StringBuilder v1Sql = new StringBuilder("(");
+        if (leafKey != null) {
+            v1Sql.append("(strpos(").append(column).append(", ?) > 0 OR strpos(")
+                    .append(column).append(", '\\u') > 0) AND ");
+            v1Params.add(leafKey);
+        }
+        v1Sql.append("json_type(").append(column).append(", ").append(jsonPath).append(") = 'VARCHAR' AND ");
+        if (matchingCase) {
+            v1Sql.append("json_extract_string(").append(column).append(", ").append(jsonPath)
+                    .append(") IN (").append(placeholders).append("))");
+        } else {
+            v1Sql.append("lower(json_extract_string(").append(column).append(", ").append(jsonPath)
+                    .append(")) IN (").append(placeholders).append("))");
+        }
+        v1Params.addAll(values);
+        ExactDuckDbPredicate v1Pred = new ExactDuckDbPredicate(v1Sql.toString(), v1Params);
+
+        if (mode == ProjectedColumnMode.NONE)
+            return v1Pred;
+
+        String projCol = projectedStringColumnFor(path);
+        if (projCol != null) {
+            String v2Sql = matchingCase
+                    ? projCol + " IN (" + placeholders + ")"
+                    : "lower(" + projCol + ") IN (" + placeholders + ")";
+            ExactDuckDbPredicate v2Pred = new ExactDuckDbPredicate(v2Sql, List.copyOf(values));
+            if (mode == ProjectedColumnMode.PURE_V2_EVENTS)
+                return v2Pred;
+            return combineMixedV2AndV1(v2Pred, v1Pred, column);
+        }
+        return new ExactDuckDbPredicate(
+                "(json_type(" + column + ") = 'OBJECT' AND (" + v1Pred.sql() + "))",
+                v1Pred.parameters());
     }
 
     private static ExactDuckDbPredicate combineMixedV2AndV1(
@@ -2039,6 +2354,61 @@ public final class JsonCqlEvaluator {
                     .append(") AS DECIMAL(38, 9)) ").append(sqlOp).append(" CAST(? AS DECIMAL(38, 9)))");
             params.add(dec);
             return new ExactDuckDbPredicate(sb.toString(), params);
+        }
+
+        if ((cmp instanceof PropertyIsEqualTo || cmp instanceof PropertyIsNotEqualTo) &&
+                EXACT_DUCKDB_ARRAY_OR_SCALAR_STRING_KEYS.contains(path) &&
+                expected instanceof String text) {
+            boolean matchingCase = cmp.isMatchingCase();
+            if (!matchingCase && !isPureAsciiString(text))
+                return null;
+            boolean isEq = cmp instanceof PropertyIsEqualTo;
+            List<Object> params = new ArrayList<>(4);
+            StringBuilder guard = new StringBuilder();
+            if (isEq && !text.isEmpty() && SAFE_JSON_STRING_LITERAL.matcher(text).matches()) {
+                if (matchingCase) {
+                    guard.append("strpos(").append(column).append(", ?) > 0 OR strpos(")
+                            .append(column).append(", '\\u') > 0");
+                    params.add(text);
+                } else {
+                    guard.append("strpos(lower(").append(column).append("), ?) > 0 OR strpos(")
+                            .append(column).append(", '\\u') > 0");
+                    params.add(text.toLowerCase(Locale.ROOT));
+                }
+            } else if (leafKey != null) {
+                guard.append("strpos(").append(column).append(", ?) > 0 OR strpos(")
+                        .append(column).append(", '\\u') > 0");
+                params.add(leafKey);
+            }
+
+            String scalarExpr = matchingCase
+                    ? "json_extract_string(" + column + ", " + jsonPath + ")"
+                    : "lower(json_extract_string(" + column + ", " + jsonPath + "))";
+            String scalarRhs = matchingCase ? "?" : "lower(?)";
+            String arrayStringsExpr = matchingCase
+                    ? "list_transform(list_filter(TRY_CAST(json_extract(" + column + ", " + jsonPath +
+                            ") AS JSON[]), _e -> json_type(_e) = 'VARCHAR'), _e -> json_extract_string(_e, '$'))"
+                    : "list_transform(list_filter(TRY_CAST(json_extract(" + column + ", " + jsonPath +
+                            ") AS JSON[]), _e -> json_type(_e) = 'VARCHAR'), _e -> lower(json_extract_string(_e, '$')))";
+            String arrayContainsExpr = "COALESCE(list_contains(" + arrayStringsExpr + ", " + scalarRhs + "), FALSE)";
+
+            String body = isEq
+                    ? "((json_type(" + column + ", " + jsonPath + ") = 'VARCHAR' AND " + scalarExpr + " = " + scalarRhs + ") OR " +
+                            "(json_type(" + column + ", " + jsonPath + ") = 'ARRAY' AND " + arrayContainsExpr + "))"
+                    : "((json_type(" + column + ", " + jsonPath + ") = 'VARCHAR' AND " + scalarExpr + " <> " + scalarRhs + ") OR " +
+                            "(json_type(" + column + ", " + jsonPath + ") = 'ARRAY' AND NOT " + arrayContainsExpr + "))";
+            params.add(text);
+            params.add(text);
+
+            if (guard.length() > 0) {
+                return new ExactDuckDbPredicate(
+                        "(CASE WHEN (" + guard + ") THEN (json_type(" + column + ") = 'OBJECT' AND " + body +
+                                ") ELSE FALSE END)",
+                        params);
+            }
+            return new ExactDuckDbPredicate(
+                    "(json_type(" + column + ") = 'OBJECT' AND " + body + ")",
+                    params);
         }
 
         if (cmp instanceof PropertyIsEqualTo && EXACT_DUCKDB_SCALAR_KEYS.contains(path)) {
@@ -2257,7 +2627,7 @@ public final class JsonCqlEvaluator {
                 return v2Pred;
             return combineMixedV2AndV1(v2Pred, v1Pred, column);
         }
-        if (mode == ProjectedColumnMode.MIXED_UNION_BY_NAME) {
+        if (mode == ProjectedColumnMode.MIXED_UNION_BY_NAME || mode == ProjectedColumnMode.PURE_V2_EVENTS) {
             return new ExactDuckDbPredicate(
                     "(json_type(" + column + ") = 'OBJECT' AND (" + v1Pred.sql() + "))",
                     v1Pred.parameters());
@@ -3332,39 +3702,49 @@ public final class JsonCqlEvaluator {
                 return false;
             Boolean gamma = null;
             Boolean neutron = null;
+            Boolean adjudicated = null;
+            boolean requireAnyAlarm = false;
             for (Filter child : conjuncts) {
                 if (isZeroMatchNode(child, summary))
                     return true;
+                if (child instanceof Or or && isAnyAlarmOr(or)) {
+                    requireAnyAlarm = true;
+                    continue;
+                }
                 if (child instanceof PropertyIsEqualTo eq &&
                         eq.getExpression1() instanceof PropertyName prop &&
                         eq.getExpression2() instanceof Literal lit &&
-                        lit.getValue() instanceof Boolean boolVal) {
+                        lit.getValue() != null) {
                     String name = prop.getPropertyName();
-                    if ("gammaAlarm".equals(name)) {
-                        if (gamma != null && !gamma.equals(boolVal))
+                    Object val = lit.getValue();
+                    if (val instanceof Boolean boolVal) {
+                        if ("gammaAlarm".equals(name)) {
+                            if (gamma != null && !gamma.equals(boolVal))
+                                return true;
+                            gamma = boolVal;
+                        } else if ("neutronAlarm".equals(name)) {
+                            if (neutron != null && !neutron.equals(boolVal))
+                                return true;
+                            neutron = boolVal;
+                        }
+                    } else if ("adjudicatedIdsCount".equals(name) && isZeroNumber(val)) {
+                        if (Boolean.TRUE.equals(adjudicated))
                             return true;
-                        gamma = boolVal;
-                    } else if ("neutronAlarm".equals(name)) {
-                        if (neutron != null && !neutron.equals(boolVal))
-                            return true;
-                        neutron = boolVal;
+                        adjudicated = Boolean.FALSE;
                     }
+                } else if (child instanceof PropertyIsGreaterThan gt &&
+                        gt.getExpression1() instanceof PropertyName prop &&
+                        gt.getExpression2() instanceof Literal lit &&
+                        "adjudicatedIdsCount".equals(prop.getPropertyName()) &&
+                        isZeroNumber(lit.getValue())) {
+                    if (Boolean.FALSE.equals(adjudicated))
+                        return true;
+                    adjudicated = Boolean.TRUE;
                 }
             }
-            if (gamma != null && neutron != null) {
-                if (gamma && !neutron)
-                    return summary.gammaAlarmCount() <= 0L;
-                if (!gamma && neutron)
-                    return summary.neutronAlarmCount() <= 0L;
-                if (gamma)
-                    return summary.gammaNeutronAlarmCount() <= 0L;
-                return false;
-            }
-            if (Boolean.TRUE.equals(gamma))
-                return summary.gammaTrueCount() <= 0L;
-            if (Boolean.TRUE.equals(neutron))
-                return summary.neutronTrueCount() <= 0L;
-            return false;
+            if (requireAnyAlarm && Boolean.FALSE.equals(gamma) && Boolean.FALSE.equals(neutron))
+                return true;
+            return isZeroMatchByAlarmAndAdjudication(summary, gamma, neutron, requireAnyAlarm, adjudicated);
         }
         if (filter instanceof PropertyIsEqualTo eq &&
                 eq.getExpression1() instanceof PropertyName prop &&
@@ -3375,6 +3755,108 @@ public final class JsonCqlEvaluator {
                 return summary.gammaTrueCount() <= 0L;
             if ("neutronAlarm".equals(name))
                 return summary.neutronTrueCount() <= 0L;
+        }
+        if (filter instanceof PropertyIsGreaterThan gt &&
+                gt.getExpression1() instanceof PropertyName prop &&
+                gt.getExpression2() instanceof Literal lit &&
+                "adjudicatedIdsCount".equals(prop.getPropertyName()) &&
+                isZeroNumber(lit.getValue())) {
+            return summary.adjudicatedAlarmCount() == 0L;
+        }
+        return false;
+    }
+
+    private static boolean isZeroMatchByAlarmAndAdjudication(
+            ParquetArchiveReader.GenerationSummary summary,
+            Boolean gamma,
+            Boolean neutron,
+            boolean requireAnyAlarm,
+            Boolean adjudicated) {
+        if (gamma != null && neutron != null) {
+            if (gamma && !neutron) {
+                if (summary.gammaAlarmCount() <= 0L)
+                    return true;
+            } else if (!gamma && neutron) {
+                if (summary.neutronAlarmCount() <= 0L)
+                    return true;
+            } else if (gamma) {
+                if (summary.gammaNeutronAlarmCount() <= 0L)
+                    return true;
+            } else {
+                if (Boolean.TRUE.equals(adjudicated))
+                    return true;
+                if (summary.nonAlarmOccupancyCount() == 0L)
+                    return true;
+            }
+        } else {
+            if (Boolean.TRUE.equals(gamma) && summary.gammaTrueCount() <= 0L)
+                return true;
+            if (Boolean.TRUE.equals(neutron) && summary.neutronTrueCount() <= 0L)
+                return true;
+            if (requireAnyAlarm && summary.anyAlarmCount() == 0L)
+                return true;
+        }
+
+        if (adjudicated == null)
+            return false;
+
+        boolean wantAdj = adjudicated;
+        long totalAdj = wantAdj ? summary.adjudicatedAlarmCount() : summary.unadjudicatedAlarmCount();
+        if (totalAdj < 0L)
+            return false;
+
+        if (gamma != null && neutron != null) {
+            if (!gamma && !neutron)
+                return wantAdj;
+            if (totalAdj == 0L)
+                return true;
+            if (!summary.splitAdjudicationPopulated())
+                return false;
+            if (gamma && !neutron)
+                return (wantAdj ? summary.adjudicatedGammaAlarmCount() : summary.unadjudicatedGammaAlarmCount()) == 0L;
+            if (!gamma && neutron)
+                return (wantAdj ? summary.adjudicatedNeutronAlarmCount() : summary.unadjudicatedNeutronAlarmCount()) == 0L;
+            return (wantAdj ? summary.adjudicatedGammaNeutronAlarmCount() : summary.unadjudicatedGammaNeutronAlarmCount()) == 0L;
+        }
+
+        if (wantAdj) {
+            if (totalAdj == 0L)
+                return true;
+            if (summary.splitAdjudicationPopulated()) {
+                if (Boolean.TRUE.equals(gamma) &&
+                        summary.adjudicatedGammaAlarmCount() == 0L &&
+                        summary.adjudicatedGammaNeutronAlarmCount() == 0L) {
+                    return true;
+                }
+                if (Boolean.TRUE.equals(neutron) &&
+                        summary.adjudicatedNeutronAlarmCount() == 0L &&
+                        summary.adjudicatedGammaNeutronAlarmCount() == 0L) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Unadjudicated (adjudicatedIdsCount = 0)
+        if (requireAnyAlarm && totalAdj == 0L)
+            return true;
+        if (Boolean.TRUE.equals(gamma)) {
+            if (totalAdj == 0L)
+                return true;
+            if (summary.splitAdjudicationPopulated() &&
+                    summary.unadjudicatedGammaAlarmCount() == 0L &&
+                    summary.unadjudicatedGammaNeutronAlarmCount() == 0L) {
+                return true;
+            }
+        }
+        if (Boolean.TRUE.equals(neutron)) {
+            if (totalAdj == 0L)
+                return true;
+            if (summary.splitAdjudicationPopulated() &&
+                    summary.unadjudicatedNeutronAlarmCount() == 0L &&
+                    summary.unadjudicatedGammaNeutronAlarmCount() == 0L) {
+                return true;
+            }
         }
         return false;
     }

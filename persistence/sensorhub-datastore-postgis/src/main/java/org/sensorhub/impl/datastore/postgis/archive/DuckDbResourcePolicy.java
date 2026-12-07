@@ -803,6 +803,18 @@ final class DuckDbResourcePolicy {
         return ADMISSION.waitingCount();
     }
 
+    static int activeSessionCountForTesting() {
+        return ADMISSION.activeCount();
+    }
+
+    static int peakActiveSessionsForTesting() {
+        return ADMISSION.peakActiveCount();
+    }
+
+    static void resetPeakActiveSessionsForTesting() {
+        ADMISSION.resetPeakActiveCount();
+    }
+
     private static final class AdmissionController {
         private final ReentrantLock lock = new ReentrantLock(true);
         private final Condition capacityChanged = lock.newCondition();
@@ -810,6 +822,7 @@ final class DuckDbResourcePolicy {
         private final TreeMap<Integer, Integer> registeredLimits = new TreeMap<>();
         private volatile LongSupplier nanoClock = System::nanoTime;
         private int active;
+        private int peakActive;
         private int activeBackgroundCount;
         private int activeLifecycleCount;
 
@@ -900,6 +913,33 @@ final class DuckDbResourcePolicy {
             }
         }
 
+        int activeCount() {
+            lock.lock();
+            try {
+                return active;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        int peakActiveCount() {
+            lock.lock();
+            try {
+                return peakActive;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        void resetPeakActiveCount() {
+            lock.lock();
+            try {
+                peakActive = active;
+            } finally {
+                lock.unlock();
+            }
+        }
+
         boolean shouldBackgroundYield(boolean backgroundPermit) {
             if (!backgroundPermit)
                 return false;
@@ -949,6 +989,8 @@ final class DuckDbResourcePolicy {
                 }
                 waiting.remove(request);
                 active++;
+                if (active > peakActive)
+                    peakActive = active;
                 if (background)
                     activeBackgroundCount++;
                 if (lifecycle)

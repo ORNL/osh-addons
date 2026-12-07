@@ -300,6 +300,148 @@ public class TestCqlMutatedGenerationCountCache {
     }
 
     @Test
+    public void adjudicationAndSplitAlarmSummaryPruningSkipsDuckDbAndPreservesPreV2Safety() throws Exception {
+        Path root = temporary.newFolder("cql-adj-split-prune-root").toPath();
+        Path duckTmp = temporary.getRoot().toPath().resolve("cql-adj-split-prune-ducktmp");
+        TieredArchiveConfig config = singleSessionConfig(root, duckTmp);
+        ParquetArchiveReader reader = new ParquetArchiveReader(root, config);
+
+        Instant baseStart = Instant.parse("2026-11-18T00:00:00Z");
+        Map<UUID, GenerationSummary> summaries = new HashMap<>();
+
+        // Gen 0: 2 unadjudicated Gamma+Neutron alarms (0 adjudicated alarms total)
+        ArchiveGeneration genUnadjGn = writeParquetGeneration(
+                root, "datasets/observations/date=2026-11-18/profile=RAW_GATED/unadj-gn.parquet",
+                baseStart, baseStart.plusSeconds(1_800L), List.of(
+                        new FixtureRow(11_001L, 10L, baseStart.plusSeconds(30), baseStart.plusSeconds(31),
+                                occupancyJson(baseStart.plusSeconds(25), baseStart.plusSeconds(30), true, true, 120.0, 0)),
+                        new FixtureRow(11_002L, 10L, baseStart.plusSeconds(60), baseStart.plusSeconds(61),
+                                occupancyJson(baseStart.plusSeconds(55), baseStart.plusSeconds(60), true, true, 90.0, 0))));
+        summaries.put(genUnadjGn.id(), new GenerationSummary(
+                true, 2L, 0L, 0L, 2L, 2L, 2L,
+                true, 0L, 2L, 0L, 2L,
+                0L, 0L, 0L,
+                0L, 0L, 2L));
+
+        // Gen 1: 1 adjudicated Gamma-only alarm + 1 unadjudicated Gamma+Neutron alarm
+        // (both adjudicatedAlarmCount=1 AND gammaNeutronAlarmCount=1, YET adjudicatedGammaNeutronAlarmCount=0!)
+        Instant g1Start = baseStart.plusSeconds(1_800L);
+        ArchiveGeneration genSplitZero = writeParquetGeneration(
+                root, "datasets/observations/date=2026-11-18/profile=RAW_GATED/split-zero.parquet",
+                g1Start, g1Start.plusSeconds(1_800L), List.of(
+                        new FixtureRow(12_001L, 10L, g1Start.plusSeconds(30), g1Start.plusSeconds(31),
+                                "{\"gammaAlarm\":true,\"neutronAlarm\":false,\"maxGamma\":95.0,"
+                                        + "\"adjudicatedIdsCount\":1,\"adjudicatedIds\":[\"code:9\"]}"),
+                        new FixtureRow(12_002L, 10L, g1Start.plusSeconds(60), g1Start.plusSeconds(61),
+                                "{\"gammaAlarm\":true,\"neutronAlarm\":true,\"maxGamma\":110.0,"
+                                        + "\"adjudicatedIdsCount\":0,\"adjudicatedIds\":[]}")));
+        summaries.put(genSplitZero.id(), new GenerationSummary(
+                true, 2L, 1L, 0L, 1L, 2L, 1L,
+                true, 0L, 2L, 1L, 1L,
+                1L, 0L, 0L,
+                0L, 0L, 1L));
+
+        // Gen 2: 1 adjudicated Gamma+Neutron alarm ("eml-non-threat") + 1 unadjudicated Neutron-only alarm
+        Instant g2Start = baseStart.plusSeconds(3_600L);
+        ArchiveGeneration genMatchEml = writeParquetGeneration(
+                root, "datasets/observations/date=2026-11-18/profile=RAW_GATED/match-eml.parquet",
+                g2Start, g2Start.plusSeconds(1_800L), List.of(
+                        new FixtureRow(13_001L, 10L, g2Start.plusSeconds(30), g2Start.plusSeconds(31),
+                                "{\"gammaAlarm\":true,\"neutronAlarm\":true,\"maxGamma\":140.0,"
+                                        + "\"adjudicatedIdsCount\":1,\"adjudicatedIds\":[\"eml-non-threat\"]}"),
+                        new FixtureRow(13_002L, 10L, g2Start.plusSeconds(60), g2Start.plusSeconds(61),
+                                "{\"gammaAlarm\":false,\"neutronAlarm\":true,\"maxGamma\":25.0,"
+                                        + "\"adjudicatedIdsCount\":0,\"adjudicatedIds\":[]}")));
+        summaries.put(genMatchEml.id(), new GenerationSummary(
+                true, 2L, 0L, 1L, 1L, 1L, 2L,
+                true, 0L, 2L, 1L, 1L,
+                0L, 0L, 1L,
+                0L, 1L, 0L));
+
+        // Gen 3: Pre-v2 summary (splitAdjudicationPopulated=false, aggregate adjudicatedAlarmCount=1, gammaNeutron=1)
+        // Must NEVER be pruned on split counters because split counters are unpopulated (-1L)!
+        Instant g3Start = baseStart.plusSeconds(5_400L);
+        ArchiveGeneration genPreV2 = writeParquetGeneration(
+                root, "datasets/observations/date=2026-11-18/profile=RAW_GATED/pre-v2.parquet",
+                g3Start, g3Start.plusSeconds(1_800L), List.of(
+                        new FixtureRow(14_001L, 10L, g3Start.plusSeconds(30), g3Start.plusSeconds(31),
+                                "{\"gammaAlarm\":true,\"neutronAlarm\":true,\"maxGamma\":180.0,"
+                                        + "\"adjudicatedIdsCount\":1,\"adjudicatedIds\":[\"eml-non-threat\"]}")));
+        summaries.put(genPreV2.id(), new GenerationSummary(
+                true, 1L, 0L, 0L, 1L, 1L, 1L,
+                false, 0L, 1L, 1L, 0L,
+                -1L, -1L, -1L,
+                -1L, -1L, -1L));
+
+        ObsFilter adjEmlGnFilter = new ObsFilter.Builder()
+                .withDataStreams(BigId.fromLong(4, 10L))
+                .withCQLFilter("gammaAlarm = true AND neutronAlarm = true AND adjudicatedIdsCount > 0 AND adjudicatedIds = 'eml-non-threat'")
+                .build();
+        ObsFilter adjCode9Filter = new ObsFilter.Builder()
+                .withDataStreams(BigId.fromLong(4, 10L))
+                .withCQLFilter("adjudicatedIdsCount > 0 AND adjudicatedIds = 'code:9'")
+                .build();
+        ObsFilter unadjGammaOnlyFilter = new ObsFilter.Builder()
+                .withDataStreams(BigId.fromLong(4, 10L))
+                .withCQLFilter("gammaAlarm = true AND neutronAlarm = false AND adjudicatedIdsCount = 0")
+                .build();
+
+        // 1. Hold sole DuckDB permit busy: zero-match generations MUST prune before acquiring DuckDB!
+        try (DuckDbResourcePolicy.Session occupied = DuckDbResourcePolicy.open(config, "export")) {
+            assertNotEquals(null, occupied.connection());
+            assertEquals(0L, reader.countCql(
+                    List.of(genUnadjGn, genSplitZero), adjEmlGnFilter, Set.of(10L), null, Set.of(), summaries));
+            assertEquals(0L, reader.countCql(
+                    List.of(genUnadjGn), adjCode9Filter, Set.of(10L), null, Set.of(), summaries));
+            assertEquals(0L, reader.countCql(
+                    List.of(genUnadjGn, genSplitZero), unadjGammaOnlyFilter, Set.of(10L), null, Set.of(), summaries));
+        }
+        assertEquals("Summary pruning for zero-match adjudication/split-alarm generations must open 0 DuckDB sessions",
+                0L, reader.cqlCountDuckDbSessionOpensForTesting());
+        assertEquals(5L, reader.cqlCountZeroMatchPrunedGenerationsForTesting());
+        assertEquals(0L, reader.cqlCountScannedGenerationsForTesting());
+
+        // 2. Across [genUnadjGn, genSplitZero, genMatchEml], ONLY genMatchEml (1 file) may be scanned in DuckDB.
+        assertEquals(1L, reader.countCql(
+                List.of(genUnadjGn, genSplitZero, genMatchEml),
+                adjEmlGnFilter, Set.of(10L), null, Set.of(), summaries));
+        assertEquals(1L, reader.cqlCountDuckDbSessionOpensForTesting());
+        assertEquals(1L, reader.cqlCountScannedGenerationsForTesting());
+
+        // Excluding the matching row ID returns 0L with exact overlay/tombstone parity.
+        assertEquals(0L, reader.countCql(
+                List.of(genUnadjGn, genSplitZero, genMatchEml),
+                adjEmlGnFilter, Set.of(10L), null, Set.of(13_001L), summaries));
+
+        // 3. Conservative pre-v2, legacy 4-arg, unpopulated, non-alarm, and negation safety.
+        assertFalse("Pre-v2 summary without split counters must not prune when aggregate adjudicatedAlarmCount > 0",
+                JsonCqlEvaluator.isGuaranteedZeroMatchBySummary(
+                        adjEmlGnFilter.getCQLFilter(), summaries.get(genPreV2.id())));
+        assertFalse("Legacy 4-arg summary (-1L adjudication counters) must not prune adjudicatedIdsCount > 0",
+                JsonCqlEvaluator.isGuaranteedZeroMatchBySummary(
+                        adjCode9Filter.getCQLFilter(), new GenerationSummary(10L, 2L, 0L, 1L)));
+        assertFalse("Unpopulated summary must never prune",
+                JsonCqlEvaluator.isGuaranteedZeroMatchBySummary(
+                        adjEmlGnFilter.getCQLFilter(), new GenerationSummary(false, 0L, 0L, 0L, 0L, 0L, 0L)));
+        assertFalse("Bare adjudicatedIdsCount = 0 must not prune non-alarm generations even when unadjudicatedAlarmCount == 0",
+                JsonCqlEvaluator.isGuaranteedZeroMatchBySummary(
+                        ObsFilter.parseCqlFilter("adjudicatedIdsCount = 0"),
+                        new GenerationSummary(true, 5L, 0L, 0L, 0L, 0L, 0L,
+                                true, 5L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L)));
+        assertFalse("Negated / not-equal predicates must fail open conservatively",
+                JsonCqlEvaluator.isGuaranteedZeroMatchBySummary(
+                        ObsFilter.parseCqlFilter("NOT (adjudicatedIdsCount > 0)"), summaries.get(genUnadjGn.id())));
+        assertFalse("Not-equal predicates must fail open conservatively",
+                JsonCqlEvaluator.isGuaranteedZeroMatchBySummary(
+                        org.geotools.filter.text.ecql.ECQL.toFilter("adjudicatedIds <> 'code:9'"),
+                        summaries.get(genUnadjGn.id())));
+
+        // Pre-v2 generation actually scans DuckDB and returns its genuine match (1L).
+        assertEquals(1L, reader.countCql(
+                List.of(genPreV2), adjEmlGnFilter, Set.of(10L), null, Set.of(), summaries));
+    }
+
+    @Test
     public void dashboardPostAcknowledgeEndTimeCutoffSummarizesPostCutoffGenerationsWithZeroDuckDbSessions()
             throws Exception {
         Path root = temporary.newFolder("dashboard-endtime-cutoff-root").toPath();
