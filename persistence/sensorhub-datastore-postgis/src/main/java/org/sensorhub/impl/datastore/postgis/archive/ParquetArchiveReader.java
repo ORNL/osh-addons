@@ -83,8 +83,12 @@ public final class ParquetArchiveReader {
                     "foi_scope, foi_id, phenomenon_time, result_time, result_json, profile";
 
     /**
-     * Per-generation base row and alarm summary counters used to prune
+     * Per-generation base row and alarm/adjudication summary counters used to prune
      * zero-match generations in memory before opening a DuckDB session.
+     *
+     * <p>Negative values ({@code -1L}) for extended counters indicate that the
+     * caller constructed a minimal summary without those fields; pruning logic
+     * treats negative counters as unknown and fails open conservatively.</p>
      */
     public record GenerationSummary(
             boolean populated,
@@ -93,7 +97,31 @@ public final class ParquetArchiveReader {
             long neutronAlarmCount,
             long gammaNeutronAlarmCount,
             long gammaTrueCount,
-            long neutronTrueCount) {
+            long neutronTrueCount,
+            boolean splitAdjudicationPopulated,
+            long nonAlarmOccupancyCount,
+            long anyAlarmCount,
+            long adjudicatedAlarmCount,
+            long unadjudicatedAlarmCount,
+            long adjudicatedGammaAlarmCount,
+            long adjudicatedNeutronAlarmCount,
+            long adjudicatedGammaNeutronAlarmCount,
+            long unadjudicatedGammaAlarmCount,
+            long unadjudicatedNeutronAlarmCount,
+            long unadjudicatedGammaNeutronAlarmCount) {
+
+        public GenerationSummary(
+                boolean populated,
+                long rowCount,
+                long gammaAlarmCount,
+                long neutronAlarmCount,
+                long gammaNeutronAlarmCount,
+                long gammaTrueCount,
+                long neutronTrueCount) {
+            this(populated, rowCount, gammaAlarmCount, neutronAlarmCount, gammaNeutronAlarmCount,
+                    gammaTrueCount, neutronTrueCount,
+                    false, -1L, -1L, -1L, -1L, -1L, -1L, -1L, -1L, -1L, -1L);
+        }
 
         public GenerationSummary(long rowCount, long gammaAlarmCount, long neutronAlarmCount) {
             this(true, rowCount, gammaAlarmCount, neutronAlarmCount, 0L,
@@ -523,7 +551,34 @@ public final class ParquetArchiveReader {
         if (forced != null)
             return forced;
         return isArchiveOn9pMount() &&
-                (activeLocalStageCache() != null || !isPathOn9pMount(operationDirectory));
+                (activeLocalStageCache() != null ||
+                        (operationDirectory != null && !isPathOn9pMount(operationDirectory)));
+    }
+
+    /**
+     * Returns {@code true} when proactive local staging is enabled and targets
+     * the persistent {@link Local9pParquetCache}, which manages its own pin
+     * directories and therefore does not require holding one of DuckDB's 2
+     * process-wide execution permits during slow 9p copies and SHA-256 hashing.
+     */
+    private boolean shouldProactivelyStageIntoLocalCache(AuthorizedObjects objects) {
+        if (objects == null || objects.byFilename().isEmpty() || directReadFaultInjector != null)
+            return false;
+        if (activeLocalStageCache() == null)
+            return false;
+        if (localStageCacheForTesting != null)
+            return true;
+        Boolean forced = forceProactiveLocalStagingForTesting;
+        if (forced != null)
+            return forced;
+        return isArchiveOn9pMount();
+    }
+
+    private boolean allCachedInLocalCache(AuthorizedObjects objects) {
+        Local9pParquetCache cache = activeLocalStageCache();
+        if (cache == null || objects == null || objects.stampsByGenId().isEmpty())
+            return false;
+        return cache.hasAllCached(objects);
     }
 
     private boolean isArchiveOn9pMount() {
@@ -644,8 +699,9 @@ public final class ParquetArchiveReader {
         Stream<ArchivedRow> rows;
         if (generations.size() > 1) {
             long cqlHint = javaLatest ? Long.MAX_VALUE : effectiveHint;
+            long cursorLimit = javaLatest ? Long.MAX_VALUE : limit;
             rows = streamWindowClusters(generations, filter, allowedDataStreams, allowedFois,
-                    Long.MAX_VALUE, cqlHint, javaLatest ? null : cqlMatcher,
+                    cursorLimit, cqlHint, javaLatest ? null : cqlMatcher,
                     sliceStartInclusive, sliceEndExclusive, includeNullPhenomenon, operationNameOverride);
             if (javaLatest && cqlMatcher != null) {
                 rows = rows.filter(row -> cqlMatcher.test(row.observation().resultJson()));
@@ -1318,11 +1374,22 @@ public final class ParquetArchiveReader {
         AuthorizedObjects stagedObjects = null;
         try {
             recordBatchFileCount(objects.byFilename().size());
+            boolean preStagedIntoLocalCache = shouldProactivelyStageIntoLocalCache(objects);
+            if (preStagedIntoLocalCache) {
+                stagedObjects = stageAuthorizedObjectsLocally(objects, null);
+            }
             duckSession = DuckDbResourcePolicy.open(config, operationName);
             if ("cold-telemetry-wide-query".equals(operationName))
                 wideTelemetrySessionOpens.incrementAndGet();
             AuthorizedObjects activeObjects = objects;
-            if (shouldProactivelyStage(objects, duckSession.operationDirectory())) {
+            if (stagedObjects != null) {
+                activeObjects = stagedObjects;
+                QueryPlan stagedPlan = planFactory.apply(activeObjects);
+                statement = ConnectionManager.trackCancellableStatement(
+                        duckSession.connection().prepareStatement(stagedPlan.sql()), "DuckDB cold query");
+                bind(statement, stagedPlan.parameters());
+                result = statement.executeQuery();
+            } else if (shouldProactivelyStage(objects, duckSession.operationDirectory())) {
                 stagedObjects = stageAuthorizedObjectsLocally(objects, duckSession.operationDirectory());
                 activeObjects = stagedObjects;
                 QueryPlan stagedPlan = planFactory.apply(activeObjects);
@@ -1618,17 +1685,31 @@ public final class ParquetArchiveReader {
                             ? JsonCqlEvaluator.tryBuildExactDuckDbPredicate(
                                     filter.getCQLFilter(), "result_json", batchMode).orElse(null)
                             : null;
-                    if (duckSession == null) {
-                        duckSession = DuckDbResourcePolicy.open(config, "cold-cql-count");
-                        cqlCountDuckDbSessionOpens.incrementAndGet();
+                    AuthorizedObjects preStaged = null;
+                    if (shouldProactivelyStageIntoLocalCache(activeBatch)) {
+                        if (duckSession != null && !allCachedInLocalCache(activeBatch)) {
+                            duckSession.close();
+                            duckSession = null;
+                        }
+                        preStaged = stageAuthorizedObjectsLocally(activeBatch, null);
                     }
-                    cqlCountScannedGenerations.addAndGet(unprunedMap.size());
-                    List<Long> batchSortedExclusions = resolveBatchSortedExclusions(
-                            unprunedMap.values(), allSortedExclusions, excludedIdsByGeneration);
-                    total = Math.addExact(total, countCqlAuthorizedBatch(
-                            duckSession, activeBatch, unprunedMap.size(), filter,
-                            allowedDataStreams, allowedFois, exclusions, batchSortedExclusions,
-                            exactPredicate, null, null));
+                    try {
+                        if (duckSession == null) {
+                            duckSession = DuckDbResourcePolicy.open(config, "cold-cql-count");
+                            cqlCountDuckDbSessionOpens.incrementAndGet();
+                        }
+                        cqlCountScannedGenerations.addAndGet(unprunedMap.size());
+                        List<Long> batchSortedExclusions = resolveBatchSortedExclusions(
+                                unprunedMap.values(), allSortedExclusions, excludedIdsByGeneration);
+                        total = Math.addExact(total, countCqlAuthorizedBatch(
+                                duckSession, preStaged != null ? preStaged : activeBatch, preStaged != null,
+                                unprunedMap.size(), filter,
+                                allowedDataStreams, allowedFois, exclusions, batchSortedExclusions,
+                                exactPredicate, null, null));
+                    } finally {
+                        if (preStaged != null)
+                            cleanupStagedBatchObjects(preStaged);
+                    }
                     if (total >= filter.getLimit()) {
                         duckSession.close();
                         duckSession = null;
@@ -1844,58 +1925,75 @@ public final class ParquetArchiveReader {
                 }
                 if (batchMap.isEmpty())
                     continue;
-                if (duckSession == null) {
-                    duckSession = DuckDbResourcePolicy.open(config, "cold-cql-count");
-                    cqlCountDuckDbSessionOpens.incrementAndGet();
-                    if (!cacheKeyByGenId.isEmpty()) {
-                        Iterator<Map.Entry<String, ArchiveGeneration>> recheck = batchMap.entrySet().iterator();
-                        while (recheck.hasNext()) {
-                            ArchiveGeneration gen = recheck.next().getValue();
-                            CqlGenerationCountKey key = cacheKeyByGenId.get(gen.id());
-                            if (key != null) {
-                                Long afterAcquireHit = cqlGenerationCounts.getIfPresent(key);
-                                if (afterAcquireHit != null) {
-                                    cqlCountCacheHits.incrementAndGet();
-                                    total = Math.addExact(total, afterAcquireHit);
-                                    recheck.remove();
+                AuthorizedObjects batchObjects = new AuthorizedObjects(batchMap, allAuthorized.stampsByGenId());
+                AuthorizedObjects preStaged = null;
+                if (shouldProactivelyStageIntoLocalCache(batchObjects)) {
+                    if (duckSession != null && !allCachedInLocalCache(batchObjects)) {
+                        duckSession.close();
+                        duckSession = null;
+                    }
+                    preStaged = stageAuthorizedObjectsLocally(batchObjects, null);
+                }
+                try {
+                    if (duckSession == null) {
+                        duckSession = DuckDbResourcePolicy.open(config, "cold-cql-count");
+                        cqlCountDuckDbSessionOpens.incrementAndGet();
+                        if (!cacheKeyByGenId.isEmpty()) {
+                            Iterator<Map.Entry<String, ArchiveGeneration>> recheck = batchMap.entrySet().iterator();
+                            while (recheck.hasNext()) {
+                                ArchiveGeneration gen = recheck.next().getValue();
+                                CqlGenerationCountKey key = cacheKeyByGenId.get(gen.id());
+                                if (key != null) {
+                                    Long afterAcquireHit = cqlGenerationCounts.getIfPresent(key);
+                                    if (afterAcquireHit != null) {
+                                        cqlCountCacheHits.incrementAndGet();
+                                        total = Math.addExact(total, afterAcquireHit);
+                                        recheck.remove();
+                                    }
                                 }
                             }
-                        }
-                        if (batchMap.isEmpty())
-                            continue;
-                    }
-                }
-                JsonCqlEvaluator.ProjectedColumnMode batchMode =
-                        resolveProjectedColumnMode(batchMap.values());
-                JsonCqlEvaluator.ExactDuckDbPredicate exactPredicate = filter.getCQLFilter() != null
-                        ? JsonCqlEvaluator.tryBuildExactDuckDbPredicate(
-                                filter.getCQLFilter(), "result_json", batchMode).orElse(null)
-                        : null;
-                cqlCountScannedGenerations.addAndGet(batchMap.size());
-                Map<UUID, Long> perGenCounts = cacheKeyByGenId.isEmpty() ? null : new HashMap<>(batchMap.size() * 2);
-                Map<UUID, Long> perGenBaseCounts = baseCacheKeyByGenId.isEmpty() ? null : new HashMap<>(batchMap.size() * 2);
-                AuthorizedObjects batchObjects = new AuthorizedObjects(batchMap, allAuthorized.stampsByGenId());
-                List<Long> batchSortedExclusions = resolveBatchSortedExclusions(
-                        batchMap.values(), allSortedExclusions, excludedIdsByGeneration);
-                long batchTotal = countCqlAuthorizedBatch(
-                        duckSession, batchObjects, batchMap.size(), filter, allowedDataStreams, allowedFois,
-                        exclusions, batchSortedExclusions, exactPredicate, perGenCounts, perGenBaseCounts);
-                total = Math.addExact(total, batchTotal);
-                if (perGenCounts != null) {
-                    for (ArchiveGeneration generation : batchMap.values()) {
-                        CqlGenerationCountKey key = cacheKeyByGenId.get(generation.id());
-                        if (key != null) {
-                            cqlGenerationCounts.put(key, perGenCounts.getOrDefault(generation.id(), 0L));
+                            if (batchMap.isEmpty())
+                                continue;
                         }
                     }
-                }
-                if (perGenBaseCounts != null) {
-                    for (ArchiveGeneration generation : batchMap.values()) {
-                        CqlGenerationCountKey baseKey = baseCacheKeyByGenId.get(generation.id());
-                        if (baseKey != null) {
-                            cqlGenerationCounts.put(baseKey, perGenBaseCounts.getOrDefault(generation.id(), 0L));
+                    JsonCqlEvaluator.ProjectedColumnMode batchMode =
+                            resolveProjectedColumnMode(batchMap.values());
+                    JsonCqlEvaluator.ExactDuckDbPredicate exactPredicate = filter.getCQLFilter() != null
+                            ? JsonCqlEvaluator.tryBuildExactDuckDbPredicate(
+                                    filter.getCQLFilter(), "result_json", batchMode).orElse(null)
+                            : null;
+                    cqlCountScannedGenerations.addAndGet(batchMap.size());
+                    Map<UUID, Long> perGenCounts = cacheKeyByGenId.isEmpty() ? null : new HashMap<>(batchMap.size() * 2);
+                    Map<UUID, Long> perGenBaseCounts = baseCacheKeyByGenId.isEmpty() ? null : new HashMap<>(batchMap.size() * 2);
+                    AuthorizedObjects effectiveBatchObjects = preStaged != null
+                            ? filterAuthorizedObjectsByGenIds(preStaged, batchMap.values())
+                            : new AuthorizedObjects(batchMap, allAuthorized.stampsByGenId());
+                    List<Long> batchSortedExclusions = resolveBatchSortedExclusions(
+                            batchMap.values(), allSortedExclusions, excludedIdsByGeneration);
+                    long batchTotal = countCqlAuthorizedBatch(
+                            duckSession, effectiveBatchObjects, preStaged != null, batchMap.size(), filter,
+                            allowedDataStreams, allowedFois,
+                            exclusions, batchSortedExclusions, exactPredicate, perGenCounts, perGenBaseCounts);
+                    total = Math.addExact(total, batchTotal);
+                    if (perGenCounts != null) {
+                        for (ArchiveGeneration generation : batchMap.values()) {
+                            CqlGenerationCountKey key = cacheKeyByGenId.get(generation.id());
+                            if (key != null) {
+                                cqlGenerationCounts.put(key, perGenCounts.getOrDefault(generation.id(), 0L));
+                            }
                         }
                     }
+                    if (perGenBaseCounts != null) {
+                        for (ArchiveGeneration generation : batchMap.values()) {
+                            CqlGenerationCountKey baseKey = baseCacheKeyByGenId.get(generation.id());
+                            if (baseKey != null) {
+                                cqlGenerationCounts.put(baseKey, perGenBaseCounts.getOrDefault(generation.id(), 0L));
+                            }
+                        }
+                    }
+                } finally {
+                    if (preStaged != null)
+                        cleanupStagedBatchObjects(preStaged);
                 }
                 if (duckSession.shouldYield()) {
                     duckSession.close();
@@ -2249,9 +2347,25 @@ public final class ParquetArchiveReader {
         return slice.isEmpty() ? List.of() : List.copyOf(slice);
     }
 
+    private static AuthorizedObjects filterAuthorizedObjectsByGenIds(
+            AuthorizedObjects objects, Collection<ArchiveGeneration> keep) {
+        if (objects.byFilename().size() == keep.size())
+            return objects;
+        Set<UUID> keepIds = new java.util.HashSet<>(keep.size() * 2);
+        for (ArchiveGeneration gen : keep)
+            keepIds.add(gen.id());
+        Map<String, ArchiveGeneration> filtered = new LinkedHashMap<>(keep.size() * 2);
+        for (Map.Entry<String, ArchiveGeneration> entry : objects.byFilename().entrySet()) {
+            if (keepIds.contains(entry.getValue().id()))
+                filtered.put(entry.getKey(), entry.getValue());
+        }
+        return new AuthorizedObjects(filtered, objects.stampsByGenId());
+    }
+
     private long countCqlAuthorizedBatch(
             DuckDbResourcePolicy.Session duckSession,
             AuthorizedObjects objects,
+            boolean alreadyStaged,
             int generationCount,
             ObsFilter filter,
             Set<Long> allowedDataStreams,
@@ -2264,6 +2378,18 @@ public final class ParquetArchiveReader {
         boolean useExactAggregate = exactPredicate != null;
         boolean collectBaseCounts = perGenBaseCounts != null;
         try {
+            if (alreadyStaged) {
+                return useExactAggregate
+                        ? executeExactAggregateCountCqlPlan(
+                                duckSession,
+                                cqlExactAggregateCountPlan(
+                                        objects, filter, allowedDataStreams, allowedFois,
+                                        batchSortedExclusions, exactPredicate, collectBaseCounts),
+                                objects, filter, batchSortedExclusions, false, perGenCounts, perGenBaseCounts)
+                        : executeCountCqlPlan(
+                                duckSession, cqlCountPlan(objects, filter, allowedDataStreams, allowedFois),
+                                objects, filter, excludedIds, false, perGenCounts, perGenBaseCounts);
+            }
             if (shouldProactivelyStage(objects, duckSession.operationDirectory())) {
                 AuthorizedObjects staged = stageAuthorizedObjectsLocally(objects, duckSession.operationDirectory());
                 try {
@@ -2334,11 +2460,13 @@ public final class ParquetArchiveReader {
                 Map<UUID, Long> leftBaseCounts = perGenBaseCounts != null ? new HashMap<>(mid * 2) : null;
                 Map<UUID, Long> rightBaseCounts = perGenBaseCounts != null ? new HashMap<>((entries.size() - mid) * 2) : null;
                 long leftTotal = countCqlAuthorizedBatch(
-                        duckSession, new AuthorizedObjects(leftMap, objects.stampsByGenId()), leftMap.size(),
+                        duckSession, new AuthorizedObjects(leftMap, objects.stampsByGenId()), alreadyStaged,
+                        leftMap.size(),
                         filter, allowedDataStreams, allowedFois, excludedIds, batchSortedExclusions,
                         exactPredicate, leftCounts, leftBaseCounts);
                 long rightTotal = countCqlAuthorizedBatch(
-                        duckSession, new AuthorizedObjects(rightMap, objects.stampsByGenId()), rightMap.size(),
+                        duckSession, new AuthorizedObjects(rightMap, objects.stampsByGenId()), alreadyStaged,
+                        rightMap.size(),
                         filter, allowedDataStreams, allowedFois, excludedIds, batchSortedExclusions,
                         exactPredicate, rightCounts, rightBaseCounts);
                 if (perGenCounts != null) {
@@ -3838,6 +3966,22 @@ public final class ParquetArchiveReader {
             }
         }
 
+        boolean hasAllCached(AuthorizedObjects objects) {
+            if (objects == null || objects.byFilename().isEmpty() || objects.stampsByGenId().isEmpty())
+                return false;
+            synchronized (lock) {
+                for (ArchiveGeneration generation : objects.byFilename().values()) {
+                    VerificationStamp stamp = objects.stampsByGenId().get(generation.id());
+                    if (stamp == null || generation.sha256() == null)
+                        return false;
+                    Long recordedSize = lruSizes.get(generation.sha256());
+                    if (recordedSize == null || recordedSize != stamp.size())
+                        return false;
+                }
+                return true;
+            }
+        }
+
         boolean tryPinCached(String sha256, long expectedSize, Path pinTarget) throws IOException {
             if (!canCache(sha256, expectedSize))
                 return false;
@@ -4347,6 +4491,12 @@ public final class ParquetArchiveReader {
             ResultSet result = null;
             AuthorizedObjects stagedObjects = null;
             try {
+                if (shouldProactivelyStageIntoLocalCache(objects)) {
+                    if (sharedSession != null && !allCachedInLocalCache(objects)) {
+                        releaseSharedSession();
+                    }
+                    stagedObjects = stageAuthorizedObjectsLocally(objects, null);
+                }
                 if (sharedSession == null) {
                     sharedSession = DuckDbResourcePolicy.open(config, sessionOperationName);
                     if ("cold-telemetry-wide-query".equals(sessionOperationName))
@@ -4355,7 +4505,14 @@ public final class ParquetArchiveReader {
                     sessionCountedInOpenCursors = true;
                 }
                 AuthorizedObjects activeObjects = objects;
-                if (shouldProactivelyStage(objects, sharedSession.operationDirectory())) {
+                if (stagedObjects != null) {
+                    activeObjects = stagedObjects;
+                    QueryPlan stagedPlan = planFactory.apply(activeObjects);
+                    statement = ConnectionManager.trackCancellableStatement(
+                            sharedSession.connection().prepareStatement(stagedPlan.sql()), "DuckDB cold query");
+                    bind(statement, stagedPlan.parameters());
+                    result = statement.executeQuery();
+                } else if (shouldProactivelyStage(objects, sharedSession.operationDirectory())) {
                     stagedObjects = stageAuthorizedObjectsLocally(objects, sharedSession.operationDirectory());
                     activeObjects = stagedObjects;
                     QueryPlan stagedPlan = planFactory.apply(activeObjects);

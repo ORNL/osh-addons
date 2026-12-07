@@ -5,18 +5,39 @@ import net.opengis.swe.v20.DataChoice;
 import net.opengis.swe.v20.DataRecord;
 import net.opengis.swe.v20.SimpleComponent;
 import org.geotools.api.filter.Filter;
+import org.geotools.api.filter.FilterFactory;
+import org.geotools.factory.CommonFactoryFinder;
 import org.geotools.filter.text.ecql.ECQL;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+import org.sensorhub.api.common.BigId;
+import org.sensorhub.api.datastore.TemporalFilter;
 import org.sensorhub.api.datastore.obs.ObsFilter;
 import org.sensorhub.impl.datastore.postgis.builder.filter.JsonCqlEvaluator;
 import org.vast.swe.SWEHelper;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.Statement;
 import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -26,9 +47,13 @@ import static org.junit.Assert.assertTrue;
 
 /**
  * Pure unit tests (no PostgreSQL required) for Year-10 scale hardening helpers:
- * CQL WGS-84 spatial envelope extraction and O(N log N) sweep-line wide-cluster slicing.
+ * CQL WGS-84 spatial envelope extraction, O(N log N) sweep-line wide-cluster slicing,
+ * exact DuckDB array/IN pushdown, lead-probe early termination, and concurrent 2-session cap.
  */
 public class TestYear10ScaleHardeningUnit {
+
+    @Rule
+    public TemporaryFolder temporary = new TemporaryFolder();
 
     @Test
     public void extractSpatialBoundsHandlesFullPartialNestedBetweenAndEdgeCases() throws Exception {
@@ -273,5 +298,649 @@ public class TestYear10ScaleHardeningUnit {
         assertTrue(JsonCqlEvaluator.canMatchRecordSchema(ECQL.toFilter("gammaAlarm <> true"), fileControlOutput));
         assertTrue(JsonCqlEvaluator.canMatchRecordSchema(Filter.INCLUDE, fileControlOutput));
         assertFalse(JsonCqlEvaluator.canMatchRecordSchema(Filter.EXCLUDE, fileControlOutput));
+    }
+
+    @Test
+    public void adjudicatedIdsAndIsotopesExactDuckDbParityAcrossV1V2AndMixedGenerations() throws Exception {
+        Path root = temporary.newFolder("exact-array-parity-root").toPath();
+        Path duckTmp = temporary.getRoot().toPath().resolve("exact-array-parity-ducktmp");
+        TieredArchiveConfig config = testArchiveConfig(root, duckTmp, 1, 128);
+        ParquetArchiveReader reader = new ParquetArchiveReader(root, config);
+
+        Instant tV1 = Instant.parse("2025-05-01T00:00:00Z");
+        Instant tV2 = Instant.parse("2025-06-01T00:00:00Z");
+        List<ParquetFixtureRow> v1Rows = buildAdjudicationAndIsotopeEdgeCaseRows(1_000L, 10L, tV1);
+        List<ParquetFixtureRow> v2Rows = buildAdjudicationAndIsotopeEdgeCaseRows(2_000L, 10L, tV2);
+
+        ArchiveGeneration v1Gen = writeParquetGeneration(
+                root, "datasets/observations/date=2025-05-01/profile=RAW_GATED/v1.parquet",
+                TieredArchiveConfig.PROFILE_RAW_GATED, tV1, tV1.plusSeconds(3600L), false, v1Rows);
+        ArchiveGeneration v2Gen = writeParquetGeneration(
+                root, "datasets/observations/date=2025-06-01/profile=MONTHLY_EVENTS/v2.parquet",
+                TieredArchiveConfig.PROFILE_MONTHLY_EVENTS, tV2, tV2.plusSeconds(3600L), true, v2Rows);
+
+        // Verify PURE_V2_EVENTS places projected columns at top level (not gated behind json_type(result_json)='OBJECT')
+        // so DuckDB TableFilterPushdown skips 99%+ of result_json decompression.
+        Filter hotEventLogFilter = ObsFilter.parseCqlFilter(
+                "gammaAlarm = true AND neutronAlarm = true AND adjudicatedIdsCount > 0 AND adjudicatedIds = 'eml-non-threat'");
+        JsonCqlEvaluator.ExactDuckDbPredicate v2Exact = JsonCqlEvaluator.tryBuildExactDuckDbPredicate(
+                hotEventLogFilter, "result_json", JsonCqlEvaluator.ProjectedColumnMode.PURE_V2_EVENTS).orElseThrow();
+        assertTrue("Expected V2 gamma_alarm pushdown: " + v2Exact.sql(), v2Exact.sql().contains("gamma_alarm = ?"));
+        assertTrue("Expected V2 neutron_alarm pushdown: " + v2Exact.sql(), v2Exact.sql().contains("neutron_alarm = ?"));
+        assertTrue("Expected V2 adj_count pushdown: " + v2Exact.sql(), v2Exact.sql().contains("adj_count > ?"));
+        assertFalse("V2 projected conjuncts must not be gated behind top-level json_type(result_json)='OBJECT': "
+                        + v2Exact.sql(),
+                v2Exact.sql().startsWith("(json_type(result_json) = 'OBJECT' AND "));
+
+        // Verify partial/mixed non-exact AND filter retains V2 projected column prefilters without wrapping them in a Unicode-escape guard
+        Filter partialMixed = ObsFilter.parseCqlFilter(
+                "gammaAlarm = true AND adjudicatedIdsCount > 0 AND customUnsupportedField = 'alpha'");
+        assertEquals(Optional.empty(), JsonCqlEvaluator.tryBuildExactDuckDbPredicate(
+                partialMixed, "result_json", JsonCqlEvaluator.ProjectedColumnMode.PURE_V2_EVENTS));
+        StringBuilder prefilterSql = new StringBuilder();
+        List<Object> prefilterParams = new ArrayList<>();
+        assertTrue(JsonCqlEvaluator.appendDuckDbPrefilter(
+                partialMixed, "result_json", JsonCqlEvaluator.ProjectedColumnMode.PURE_V2_EVENTS,
+                prefilterSql, prefilterParams));
+        assertTrue("Partial V2 prefilter must retain gamma_alarm pushdown: " + prefilterSql,
+                prefilterSql.toString().contains("gamma_alarm = ?"));
+        assertTrue("Partial V2 prefilter must retain adj_count pushdown: " + prefilterSql,
+                prefilterSql.toString().contains("adj_count > ?"));
+        assertFalse("Pure V2 projected prefilter must not wrap V2 columns in \\u guard: " + prefilterSql,
+                prefilterSql.toString().contains("OR strpos(result_json, '\\u') > 0) AND (gamma_alarm"));
+
+        FilterFactory ff = CommonFactoryFinder.getFilterFactory();
+        Filter csNeqEml = ff.notEqual(ff.property("adjudicatedIds"), ff.literal("eml-non-threat"), true);
+        Filter csNeqCode9 = ff.notEqual(ff.property("adjudicatedIds"), ff.literal("code:9"), true);
+        Filter csNeqIsotope = ff.notEqual(ff.property("isotopes"), ff.literal("K-40"), true);
+        Filter ciEqAscii = ff.equal(ff.property("adjudicatedIds"), ff.literal("CODE:9"), false);
+        Filter ciNeqAscii = ff.notEqual(ff.property("adjudicatedIds"), ff.literal("EML-NON-THREAT"), false);
+        Filter ciNonAscii = ff.equal(ff.property("adjudicatedIds"), ff.literal("C\u00D6DE:9"), false);
+        assertEquals("Non-ASCII case-insensitive must fall back cleanly to Java evaluator",
+                Optional.empty(),
+                JsonCqlEvaluator.tryBuildExactDuckDbPredicate(
+                        ciNonAscii, "result_json", JsonCqlEvaluator.ProjectedColumnMode.PURE_V2_EVENTS));
+
+        List<Filter> filters = List.of(
+                ObsFilter.parseCqlFilter("adjudicatedIds = 'code:9'"),
+                ObsFilter.parseCqlFilter("adjudicatedIds = 'eml-non-threat'"),
+                ECQL.toFilter("adjudicatedIds <> 'eml-non-threat'"),
+                ECQL.toFilter("adjudicatedIds <> 'code:9'"),
+                csNeqEml,
+                csNeqCode9,
+                ObsFilter.parseCqlFilter("adjudicatedIdsCount > 0 AND adjudicatedIds = 'code:9'"),
+                hotEventLogFilter,
+                ObsFilter.parseCqlFilter("isotopes = 'Cs-137'"),
+                ECQL.toFilter("isotopes <> 'K-40'"),
+                csNeqIsotope,
+                ObsFilter.parseCqlFilter("isotopes = 'Co-60'"),
+                ciEqAscii,
+                ciNeqAscii,
+                ciNonAscii,
+                partialMixed
+        );
+
+        List<ParquetFixtureRow> mixedRows = new ArrayList<>(v1Rows);
+        mixedRows.addAll(v2Rows);
+        Set<Long> excludedSample = Set.of(1_002L, 2_002L, 2_006L);
+
+        for (Filter cql : filters) {
+            assertParquetAndJavaParity(reader, List.of(v1Gen), v1Rows, 10L, cql, Set.of());
+            assertParquetAndJavaParity(reader, List.of(v2Gen), v2Rows, 10L, cql, Set.of());
+            assertParquetAndJavaParity(reader, List.of(v1Gen, v2Gen), mixedRows, 10L, cql, excludedSample);
+        }
+        assertEquals(0, reader.getOpenCursorCount());
+    }
+
+    @Test
+    public void multiBranchScalarStringOrCollapsesToSqlInWithExactParity() throws Exception {
+        Path root = temporary.newFolder("or-in-collapse-root").toPath();
+        Path duckTmp = temporary.getRoot().toPath().resolve("or-in-collapse-ducktmp");
+        TieredArchiveConfig config = testArchiveConfig(root, duckTmp, 1, 128);
+        ParquetArchiveReader reader = new ParquetArchiveReader(root, config);
+
+        StringBuilder orCql = new StringBuilder();
+        for (int i = 1; i <= 35; i++) {
+            if (i > 1)
+                orCql.append(" OR ");
+            orCql.append("occupancyObsId = 'occ-").append(String.format("%03d", i)).append('\'');
+        }
+        // Include a duplicate literal to verify deduplication.
+        orCql.append(" OR occupancyObsId = 'occ-005'");
+        Filter occOrFilter = ObsFilter.parseCqlFilter(orCql.toString());
+
+        JsonCqlEvaluator.ExactDuckDbPredicate v2Pred = JsonCqlEvaluator.tryBuildExactDuckDbPredicate(
+                occOrFilter, "result_json", JsonCqlEvaluator.ProjectedColumnMode.PURE_V2_EVENTS).orElseThrow();
+        assertTrue("Expected V2 IN collapse on occ_obs_id: " + v2Pred.sql(),
+                v2Pred.sql().contains("occ_obs_id IN ("));
+        assertFalse("Pure V2 occ_obs_id IN predicate must not touch result_json: " + v2Pred.sql(),
+                v2Pred.sql().contains("result_json"));
+        assertEquals(35, v2Pred.parameters().size());
+
+        JsonCqlEvaluator.ExactDuckDbPredicate v1Pred = JsonCqlEvaluator.tryBuildExactDuckDbPredicate(
+                occOrFilter, "result_json", JsonCqlEvaluator.ProjectedColumnMode.NONE).orElseThrow();
+        assertTrue("Expected V1 IN collapse on json_extract_string: " + v1Pred.sql(),
+                v1Pred.sql().contains("json_extract_string(result_json, '$.occupancyObsId') IN ("));
+
+        Instant t1 = Instant.parse("2025-07-01T00:00:00Z");
+        Instant t2 = Instant.parse("2025-08-01T00:00:00Z");
+        List<ParquetFixtureRow> v1Rows = new ArrayList<>();
+        List<ParquetFixtureRow> v2Rows = new ArrayList<>();
+        for (int i = 0; i < 50; i++) {
+            String occId = String.format("occ-%03d", i);
+            String json = (i == 12)
+                    ? "{\"occupancyObsId\":\"\\u006fcc-012\",\"normalizedValue\":\"OOLU000012\"}"
+                    : "{\"occupancyObsId\":\"" + occId + "\",\"normalizedValue\":\"OOLU" + String.format("%06d", i) + "\"}";
+            v1Rows.add(new ParquetFixtureRow(3_000L + i, 20L, t1.plusSeconds(i * 10L), json));
+            v2Rows.add(new ParquetFixtureRow(4_000L + i, 20L, t2.plusSeconds(i * 10L), json));
+        }
+        // Add edge cases: numeric occupancyObsId, null occupancyObsId, missing key, non-object JSON
+        // (occupancyObsId is a scalar SWE Text column in the VehicleOcr schema, never a JSON array).
+        v1Rows.add(new ParquetFixtureRow(3_901L, 20L, t1.plusSeconds(600L), "{\"occupancyObsId\":null}"));
+        v1Rows.add(new ParquetFixtureRow(3_902L, 20L, t1.plusSeconds(610L), "{\"occupancyObsId\":123}"));
+        v1Rows.add(new ParquetFixtureRow(3_903L, 20L, t1.plusSeconds(620L), "{\"eventId\":\"evt-1\"}"));
+        v1Rows.add(new ParquetFixtureRow(3_904L, 20L, t1.plusSeconds(630L), "[1, 2, 3]"));
+        v2Rows.add(new ParquetFixtureRow(4_901L, 20L, t2.plusSeconds(600L), "{\"occupancyObsId\":null}"));
+        v2Rows.add(new ParquetFixtureRow(4_902L, 20L, t2.plusSeconds(610L), "{\"eventId\":\"evt-1\"}"));
+        v2Rows.add(new ParquetFixtureRow(4_903L, 20L, t2.plusSeconds(620L), "[1, 2, 3]"));
+
+        ArchiveGeneration v1Gen = writeParquetGeneration(
+                root, "datasets/observations/date=2025-07-01/profile=RAW_GATED/ocr-v1.parquet",
+                TieredArchiveConfig.PROFILE_RAW_GATED, t1, t1.plusSeconds(3600L), false, v1Rows);
+        ArchiveGeneration v2Gen = writeParquetGeneration(
+                root, "datasets/observations/date=2025-08-01/profile=MONTHLY_EVENTS/ocr-v2.parquet",
+                TieredArchiveConfig.PROFILE_MONTHLY_EVENTS, t2, t2.plusSeconds(3600L), true, v2Rows);
+
+        List<ParquetFixtureRow> mixedRows = new ArrayList<>(v1Rows);
+        mixedRows.addAll(v2Rows);
+        Filter mixedOr = ObsFilter.parseCqlFilter("occupancyObsId = 'occ-005' OR eventId = 'evt-1'");
+
+        assertParquetAndJavaParity(reader, List.of(v1Gen), v1Rows, 20L, occOrFilter, Set.of());
+        assertParquetAndJavaParity(reader, List.of(v2Gen), v2Rows, 20L, occOrFilter, Set.of());
+        assertParquetAndJavaParity(reader, List.of(v1Gen, v2Gen), mixedRows, 20L, occOrFilter, Set.of(3_005L, 4_012L));
+        assertParquetAndJavaParity(reader, List.of(v1Gen, v2Gen), mixedRows, 20L, mixedOr, Set.of());
+        assertEquals(0, reader.getOpenCursorCount());
+    }
+
+    @Test
+    public void newestFirstFilteredLimitQueryTerminatesEarlyAfterLeadProbe() throws Exception {
+        Path root = temporary.newFolder("lead-probe-early-stop-root").toPath();
+        Path duckTmp = temporary.getRoot().toPath().resolve("lead-probe-early-stop-ducktmp");
+        TieredArchiveConfig config = testArchiveConfig(root, duckTmp, 2, 128);
+        ParquetArchiveReader reader = new ParquetArchiveReader(root, config);
+
+        List<ArchiveGeneration> monthlyGens = new ArrayList<>(24);
+        List<ParquetFixtureRow> allRows = new ArrayList<>();
+        long nextId = 10_000L;
+        ZonedDateTime startMonth = ZonedDateTime.of(2025, 1, 1, 0, 0, 0, 0, ZoneOffset.UTC);
+
+        for (int m = 0; m < 24; m++) {
+            Instant winStart = startMonth.plusMonths(m).toInstant();
+            Instant winEnd = startMonth.plusMonths(m + 1L).toInstant();
+            List<ParquetFixtureRow> monthRows = new ArrayList<>(40);
+            for (int i = 0; i < 20; i++) {
+                Instant ts = winStart.plusSeconds((i + 1L) * 60L);
+                String occJson = "{\"gammaAlarm\":true,\"neutronAlarm\":false,\"adjudicatedIdsCount\":1,"
+                        + "\"adjudicatedIds\":[\"code:9\"],\"maxGammaCount\":120.0}";
+                monthRows.add(new ParquetFixtureRow(nextId++, 10L, ts, occJson));
+                String ocrJson = "{\"normalizedValue\":\"OOLU" + String.format("%02d%05d", m, i)
+                        + "\",\"occupancyObsId\":\"occ-" + m + "-" + i + "\"}";
+                monthRows.add(new ParquetFixtureRow(nextId++, 20L, ts.plusSeconds(1L), ocrJson));
+            }
+            allRows.addAll(monthRows);
+            String ym = String.format("%04d-%02d-01", startMonth.plusMonths(m).getYear(),
+                    startMonth.plusMonths(m).getMonthValue());
+            monthlyGens.add(writeParquetGeneration(
+                    root, "datasets/observations/date=" + ym + "/profile=MONTHLY_EVENTS/m-" + m + ".parquet",
+                    TieredArchiveConfig.PROFILE_MONTHLY_EVENTS, winStart, winEnd, true, monthRows));
+        }
+
+        // 1. Newest-first adjudicatedIds LIMIT 15 must satisfy from the newest 1 generation (out of 24).
+        ObsFilter adjLimit15 = new ObsFilter.Builder()
+                .withDataStreams(BigId.fromLong(4, 10L))
+                .withPhenomenonTime(new TemporalFilter.Builder().descendingOrder(true).build())
+                .withCQLFilter("adjudicatedIdsCount > 0 AND adjudicatedIds = 'code:9'")
+                .withLimit(15L)
+                .build();
+        List<Long> expectedAdjIds = expectedMatchingIds(allRows, 10L, adjLimit15.getCQLFilter(), true, Set.of(), 15);
+        reader.resetAuthorizeColdStatCountForTesting();
+        reader.resetMaxBatchFileCountSeenForTesting();
+        List<Long> actualAdjIds;
+        try (Stream<ParquetArchiveReader.ArchivedRow> s = reader.stream(
+                monthlyGens, adjLimit15, Set.of(10L), null, 15L)) {
+            actualAdjIds = s.map(r -> r.observation().id()).toList();
+        }
+        assertEquals(expectedAdjIds, actualAdjIds);
+        assertTrue("Newest-first LIMIT 15 must open <= 2 newest generations instead of all 24, opened "
+                        + reader.authorizeColdStatCountForTesting(),
+                reader.authorizeColdStatCountForTesting() <= 2L);
+        assertEquals("Lead-probe batch must open a single newest file first",
+                1, reader.maxBatchFileCountSeenForTesting());
+
+        // 2. Newest-first vehicle OCR prefix LIKE LIMIT 15 must also stop after lead probe.
+        ObsFilter ocrLimit15 = new ObsFilter.Builder()
+                .withDataStreams(BigId.fromLong(4, 20L))
+                .withPhenomenonTime(new TemporalFilter.Builder().descendingOrder(true).build())
+                .withCQLFilter("normalizedValue LIKE 'OOLU%'")
+                .withLimit(15L)
+                .build();
+        List<Long> expectedOcrIds = expectedMatchingIds(allRows, 20L, ocrLimit15.getCQLFilter(), true, Set.of(), 15);
+        reader.resetAuthorizeColdStatCountForTesting();
+        reader.resetMaxBatchFileCountSeenForTesting();
+        List<Long> actualOcrIds;
+        try (Stream<ParquetArchiveReader.ArchivedRow> s = reader.stream(
+                monthlyGens, ocrLimit15, Set.of(20L), null, 15L)) {
+            actualOcrIds = s.map(r -> r.observation().id()).toList();
+        }
+        assertEquals(expectedOcrIds, actualOcrIds);
+        assertTrue("Newest-first OCR LIMIT 15 must open <= 2 newest generations instead of all 24, opened "
+                        + reader.authorizeColdStatCountForTesting(),
+                reader.authorizeColdStatCountForTesting() <= 2L);
+        assertEquals(1, reader.maxBatchFileCountSeenForTesting());
+        assertEquals(0, reader.getOpenCursorCount());
+    }
+
+    @Test
+    public void concurrentThreeWayMultiYearScansRespectTwoSessionCapAndStageOutsidePermit() throws Exception {
+        Path root = temporary.newFolder("concurrent-2cap-root").toPath();
+        Path duckTmp = temporary.getRoot().toPath().resolve("concurrent-2cap-ducktmp");
+        Path cacheDir = temporary.newFolder("concurrent-2cap-9p-cache").toPath();
+        TieredArchiveConfig config = testArchiveConfig(root, duckTmp, 2, 128);
+        config.duckDbThreads = 2;
+        config.duckDbSessionAcquireTimeoutSeconds = 15;
+        ParquetArchiveReader reader = new ParquetArchiveReader(root, config);
+        reader.setLocalStageCacheForTesting(cacheDir, 256L * 1024L * 1024L);
+
+        List<ArchiveGeneration> monthlyGens = new ArrayList<>(24);
+        List<ParquetFixtureRow> allRows = new ArrayList<>();
+        long nextId = 50_000L;
+        ZonedDateTime startMonth = ZonedDateTime.of(2025, 1, 1, 0, 0, 0, 0, ZoneOffset.UTC);
+
+        for (int m = 0; m < 24; m++) {
+            Instant winStart = startMonth.plusMonths(m).toInstant();
+            Instant winEnd = startMonth.plusMonths(m + 1L).toInstant();
+            List<ParquetFixtureRow> monthRows = new ArrayList<>(30);
+            for (int i = 0; i < 15; i++) {
+                Instant ts = winStart.plusSeconds((i + 1L) * 120L);
+                boolean isEml = (i % 5 == 0);
+                String adjArr = isEml ? "[\"eml-non-threat\"]" : "[\"code:9\"]";
+                String occJson = "{\"gammaAlarm\":true,\"neutronAlarm\":" + isEml
+                        + ",\"adjudicatedIdsCount\":1,\"adjudicatedIds\":" + adjArr + ",\"maxGammaCount\":95.0}";
+                monthRows.add(new ParquetFixtureRow(nextId++, 10L, ts, occJson));
+                String normVal = (i % 2 == 0)
+                        ? "OOLU0" + String.format("%02d%03d", m, i)
+                        : "MSCU0OLU0" + String.format("%02d", i);
+                String occRef = String.format("occ-%03d", (m * 15 + i) % 40 + 1);
+                String ocrJson = "{\"normalizedValue\":\"" + normVal + "\",\"occupancyObsId\":\"" + occRef + "\"}";
+                monthRows.add(new ParquetFixtureRow(nextId++, 20L, ts.plusSeconds(1L), ocrJson));
+            }
+            allRows.addAll(monthRows);
+            String ym = String.format("%04d-%02d-01", startMonth.plusMonths(m).getYear(),
+                    startMonth.plusMonths(m).getMonthValue());
+            monthlyGens.add(writeParquetGeneration(
+                    root, "datasets/observations/date=" + ym + "/profile=MONTHLY_EVENTS/conc-" + m + ".parquet",
+                    TieredArchiveConfig.PROFILE_MONTHLY_EVENTS, winStart, winEnd, true, monthRows));
+        }
+
+        ObsFilter prefixFilter = new ObsFilter.Builder()
+                .withDataStreams(BigId.fromLong(4, 20L))
+                .withPhenomenonTime(new TemporalFilter.Builder().descendingOrder(true).build())
+                .withCQLFilter("normalizedValue LIKE 'OOLU%'")
+                .withLimit(120L)
+                .build();
+        ObsFilter containsFilter = new ObsFilter.Builder()
+                .withDataStreams(BigId.fromLong(4, 20L))
+                .withPhenomenonTime(new TemporalFilter.Builder().descendingOrder(true).build())
+                .withCQLFilter("normalizedValue LIKE '%OLU0%'")
+                .withLimit(120L)
+                .build();
+        StringBuilder enrichOr = new StringBuilder();
+        for (int i = 1; i <= 30; i++) {
+            if (i > 1)
+                enrichOr.append(" OR ");
+            enrichOr.append("occupancyObsId = 'occ-").append(String.format("%03d", i)).append('\'');
+        }
+        ObsFilter enrichFilter = new ObsFilter.Builder()
+                .withDataStreams(BigId.fromLong(4, 20L))
+                .withPhenomenonTime(new TemporalFilter.Builder().descendingOrder(true).build())
+                .withCQLFilter(enrichOr.toString())
+                .withLimit(100L)
+                .build();
+        ObsFilter adjCountFilter = new ObsFilter.Builder()
+                .withDataStreams(BigId.fromLong(4, 10L))
+                .withCQLFilter("gammaAlarm = true AND neutronAlarm = true AND adjudicatedIdsCount > 0 AND adjudicatedIds = 'eml-non-threat'")
+                .build();
+
+        // Part A: Deterministic proof that Local9pParquetCache staging runs BEFORE acquiring a DuckDB permit.
+        DuckDbResourcePolicy.resetPeakActiveSessionsForTesting();
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        try {
+            long copiesBeforeHold = reader.localStageCacheCopyCountForTesting();
+            Future<List<Long>> preStageFuture;
+            try (DuckDbResourcePolicy.Session permit1 = DuckDbResourcePolicy.open(config, "test-hold-1");
+                 DuckDbResourcePolicy.Session permit2 = DuckDbResourcePolicy.open(config, "test-hold-2")) {
+                assertEquals(2, DuckDbResourcePolicy.activeSessionCountForTesting());
+                preStageFuture = executor.submit(() -> {
+                    try (Stream<ParquetArchiveReader.ArchivedRow> s = reader.stream(
+                            List.of(monthlyGens.get(23)), prefixFilter, Set.of(20L), null, 10L)) {
+                        return s.map(r -> r.observation().id()).toList();
+                    }
+                });
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (reader.localStageCacheCopyCountForTesting() <= copiesBeforeHold
+                        && System.nanoTime() < deadline) {
+                    Thread.sleep(10L);
+                }
+                assertTrue("Local 9p cache staging must complete BEFORE waiting on DuckDB's 2-session permit",
+                        reader.localStageCacheCopyCountForTesting() > copiesBeforeHold);
+                assertFalse("Query execution must remain blocked while both DuckDB permits are held",
+                        preStageFuture.isDone());
+                assertEquals("Peak active DuckDB sessions must never exceed 2",
+                        2, DuckDbResourcePolicy.peakActiveSessionsForTesting());
+            }
+            List<Long> preStageResult = preStageFuture.get(10, TimeUnit.SECONDS);
+            assertEquals(8, preStageResult.size());
+
+            // Ground-truth single-threaded expected outputs
+            List<Long> expectedPrefix = expectedMatchingIds(allRows, 20L, prefixFilter.getCQLFilter(), true, Set.of(), 120);
+            List<Long> expectedContains = expectedMatchingIds(allRows, 20L, containsFilter.getCQLFilter(), true, Set.of(), 120);
+            List<Long> expectedEnrich = expectedMatchingIds(allRows, 20L, enrichFilter.getCQLFilter(), true, Set.of(), 100);
+            long expectedAdjCount = expectedMatchingIds(allRows, 10L, adjCountFilter.getCQLFilter(), false, Set.of(), Integer.MAX_VALUE).size();
+
+            // Part B: 2 rounds (Round 1 cold 9p cache + Round 2 warm 9p cache) of 4 concurrent multi-year scans.
+            for (int round = 1; round <= 2; round++) {
+                long copiesAtRoundStart = reader.localStageCacheCopyCountForTesting();
+                long pinHitsAtRoundStart = reader.localStageCachePinHitCountForTesting();
+                DuckDbResourcePolicy.resetPeakActiveSessionsForTesting();
+                CyclicBarrier barrier = new CyclicBarrier(4);
+
+                Future<List<Long>> f1 = executor.submit(() -> {
+                    barrier.await(5, TimeUnit.SECONDS);
+                    try (Stream<ParquetArchiveReader.ArchivedRow> s = reader.stream(
+                            monthlyGens, prefixFilter, Set.of(20L), null, 120L)) {
+                        return s.map(r -> r.observation().id()).toList();
+                    }
+                });
+                Future<List<Long>> f2 = executor.submit(() -> {
+                    barrier.await(5, TimeUnit.SECONDS);
+                    try (Stream<ParquetArchiveReader.ArchivedRow> s = reader.stream(
+                            monthlyGens, containsFilter, Set.of(20L), null, 120L)) {
+                        return s.map(r -> r.observation().id()).toList();
+                    }
+                });
+                Future<List<Long>> f3 = executor.submit(() -> {
+                    barrier.await(5, TimeUnit.SECONDS);
+                    try (Stream<ParquetArchiveReader.ArchivedRow> s = reader.stream(
+                            monthlyGens, enrichFilter, Set.of(20L), null, 100L)) {
+                        return s.map(r -> r.observation().id()).toList();
+                    }
+                });
+                Future<Long> f4 = executor.submit(() -> {
+                    barrier.await(5, TimeUnit.SECONDS);
+                    return reader.countCql(monthlyGens, adjCountFilter, Set.of(10L), null, Set.of());
+                });
+
+                assertEquals("Round " + round + " prefix scan mismatch", expectedPrefix, f1.get(20, TimeUnit.SECONDS));
+                assertEquals("Round " + round + " contains scan mismatch", expectedContains, f2.get(20, TimeUnit.SECONDS));
+                assertEquals("Round " + round + " 30-way OR->IN scan mismatch", expectedEnrich, f3.get(20, TimeUnit.SECONDS));
+                assertEquals("Round " + round + " concurrent countCql mismatch",
+                        Long.valueOf(expectedAdjCount), f4.get(20, TimeUnit.SECONDS));
+
+                assertTrue("Round " + round + " violated 2-session DuckDB cap: peak="
+                                + DuckDbResourcePolicy.peakActiveSessionsForTesting(),
+                        DuckDbResourcePolicy.peakActiveSessionsForTesting() <= 2);
+                assertEquals("Round " + round + " leaked DuckDB sessions",
+                        0, DuckDbResourcePolicy.activeSessionCountForTesting());
+                assertEquals("Round " + round + " leaked open archive cursors",
+                        0, reader.getOpenCursorCount());
+                if (round == 2) {
+                    assertEquals("Warm round must reuse cached 9p files with 0 new copies",
+                            copiesAtRoundStart, reader.localStageCacheCopyCountForTesting());
+                    assertTrue("Warm round must record Local9pParquetCache pin hits",
+                            reader.localStageCachePinHitCountForTesting() > pinHitsAtRoundStart);
+                }
+            }
+        } finally {
+            executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+        }
+
+        // Verify zero leaked pin directories under the 9p cache pins folder.
+        Path pinsDir = cacheDir.resolve("pins");
+        if (Files.isDirectory(pinsDir)) {
+            try (Stream<Path> leftover = Files.list(pinsDir)) {
+                assertEquals("All Local9pParquetCache pin directories must be cleaned up after completion",
+                        0L, leftover.count());
+            }
+        }
+    }
+
+    @Test
+    public void postgresOverlayPrefilterHandlesAdjudicationAndScalarFiltersWithoutBareQuestionMarks() throws Exception {
+        FilterFactory ff = CommonFactoryFinder.getFilterFactory();
+        List<Filter> supported = List.of(
+                ObsFilter.parseCqlFilter("adjudicatedIdsCount > 0"),
+                ObsFilter.parseCqlFilter("adjudicatedIds = 'eml-non-threat'"),
+                ECQL.toFilter("adjudicatedIds <> 'code:9'"),
+                ff.notEqual(ff.property("adjudicatedIds"), ff.literal("code:9"), true),
+                ObsFilter.parseCqlFilter(
+                        "gammaAlarm = true AND neutronAlarm = true AND adjudicatedIdsCount > 0 AND adjudicatedIds = 'eml-non-threat'"),
+                ObsFilter.parseCqlFilter("isotopes = 'Cs-137'"),
+                ObsFilter.parseCqlFilter("eventId = 'evt-42'"),
+                ObsFilter.parseCqlFilter("occupancyObsId = 'occ-1' OR occupancyObsId = 'occ-2' OR occupancyObsId = 'occ-3'")
+        );
+
+        for (Filter filter : supported) {
+            StringBuilder sql = new StringBuilder();
+            assertTrue("Expected overlay prefilter for " + filter,
+                    JsonCqlEvaluator.appendPostgresOverlayPrefilter(filter, "o.result_json", sql));
+            assertFalse("PostgreSQL overlay prefilter must never contain '?' (no bare JSONB ? operators): " + sql,
+                    sql.toString().contains("?"));
+        }
+
+        StringBuilder inSql = new StringBuilder();
+        assertTrue(JsonCqlEvaluator.appendPostgresOverlayPrefilter(
+                ObsFilter.parseCqlFilter("occupancyObsId = 'occ-1' OR occupancyObsId = 'occ-2'"),
+                "o.result_json", inSql));
+        assertTrue("Expected collapsed IN clause for overlay scalar OR: " + inSql,
+                inSql.toString().contains("IN ('occ-1', 'occ-2')"));
+        assertTrue("Expected array type guard for overlay soundness: " + inSql,
+                inSql.toString().contains("OR jsonb_typeof(o.result_json->'occupancyObsId') = 'array'"));
+
+        StringBuilder adjSql = new StringBuilder();
+        assertTrue(JsonCqlEvaluator.appendPostgresOverlayPrefilter(
+                ObsFilter.parseCqlFilter("adjudicatedIds = 'eml-non-threat'"),
+                "o.result_json", adjSql));
+        assertTrue("Expected JSONB array containment guard for adjudicatedIds: " + adjSql,
+                adjSql.toString().contains("@> to_jsonb(ARRAY['eml-non-threat']::text[])"));
+
+        // Unsafe / unsupported filters fail open conservatively (return false, append nothing).
+        for (Filter unsupported : List.of(
+                ObsFilter.parseCqlFilter("adjudicatedIds = 'bad''quote'"),
+                ObsFilter.parseCqlFilter("customUnsupportedField = 'abc'"))) {
+            StringBuilder sql = new StringBuilder();
+            assertFalse("Unsupported overlay filter must fail open: " + unsupported,
+                    JsonCqlEvaluator.appendPostgresOverlayPrefilter(unsupported, "o.result_json", sql));
+            assertEquals(0, sql.length());
+        }
+    }
+
+    private record ParquetFixtureRow(long id, long dataStreamId, Instant phenomenonTime, String resultJson) {}
+
+    private static List<ParquetFixtureRow> buildAdjudicationAndIsotopeEdgeCaseRows(
+            long idBase, long streamId, Instant baseTime) {
+        return List.of(
+                new ParquetFixtureRow(idBase + 1, streamId, baseTime.plusSeconds(10),
+                        "{\"gammaAlarm\":true,\"neutronAlarm\":true,\"adjudicatedIdsCount\":1,\"adjudicatedIds\":[\"code:9\"],\"isotopes\":[\"Cs-137\",\"K-40\"]}"),
+                new ParquetFixtureRow(idBase + 2, streamId, baseTime.plusSeconds(20),
+                        "{\"gammaAlarm\":true,\"neutronAlarm\":true,\"adjudicatedIdsCount\":2,\"adjudicatedIds\":[\"code:9\",\"eml-non-threat\"],\"isotopes\":[\"K-40\"]}"),
+                new ParquetFixtureRow(idBase + 3, streamId, baseTime.plusSeconds(30),
+                        "{\"gammaAlarm\":true,\"neutronAlarm\":false,\"adjudicatedIdsCount\":1,\"adjudicatedIds\":[\"\\u0063ode:9\"],\"isotopes\":\"Co-60\"}"),
+                new ParquetFixtureRow(idBase + 4, streamId, baseTime.plusSeconds(40),
+                        "{\"gammaAlarm\":true,\"neutronAlarm\":true,\"adjudicatedIdsCount\":1,\"adjudicatedIds\":[\"eml-non-threat\"],\"isotopes\":[]}"),
+                new ParquetFixtureRow(idBase + 5, streamId, baseTime.plusSeconds(50),
+                        "{\"gammaAlarm\":true,\"neutronAlarm\":true,\"adjudicatedIdsCount\":0,\"adjudicatedIds\":[]}"),
+                new ParquetFixtureRow(idBase + 6, streamId, baseTime.plusSeconds(60),
+                        "{\"gammaAlarm\":false,\"neutronAlarm\":true,\"adjudicatedIdsCount\":5,\"adjudicatedIds\":[9,true,null,{\"nested\":1},\"code:9\"]}"),
+                new ParquetFixtureRow(idBase + 7, streamId, baseTime.plusSeconds(70),
+                        "{\"gammaAlarm\":false,\"neutronAlarm\":true,\"adjudicatedIdsCount\":3,\"adjudicatedIds\":[9,true,null]}"),
+                new ParquetFixtureRow(idBase + 8, streamId, baseTime.plusSeconds(80),
+                        "{\"gammaAlarm\":true,\"neutronAlarm\":false,\"adjudicatedIds\":\"code:9\",\"customUnsupportedField\":\"alpha\",\"adjudicatedIdsCount\":1}"),
+                new ParquetFixtureRow(idBase + 9, streamId, baseTime.plusSeconds(90),
+                        "{\"gammaAlarm\":true,\"neutronAlarm\":false,\"adjudicatedIds\":9,\"adjudicatedIdsCount\":1}"),
+                new ParquetFixtureRow(idBase + 10, streamId, baseTime.plusSeconds(100),
+                        "{\"gammaAlarm\":true,\"neutronAlarm\":false,\"adjudicatedIds\":null}"),
+                new ParquetFixtureRow(idBase + 11, streamId, baseTime.plusSeconds(110),
+                        "{\"gammaAlarm\":false,\"neutronAlarm\":false}"),
+                new ParquetFixtureRow(idBase + 12, streamId, baseTime.plusSeconds(120),
+                        "[1, 2, 3]")
+        );
+    }
+
+    private static void assertParquetAndJavaParity(
+            ParquetArchiveReader reader,
+            List<ArchiveGeneration> generations,
+            List<ParquetFixtureRow> rows,
+            long streamId,
+            Filter cql,
+            Set<Long> excludedIds) {
+        ObsFilter ascFilter = new ObsFilter.Builder()
+                .withDataStreams(BigId.fromLong(4, streamId))
+                .withCQLFilter(cql)
+                .build();
+        ObsFilter descFilter = new ObsFilter.Builder()
+                .withDataStreams(BigId.fromLong(4, streamId))
+                .withPhenomenonTime(new TemporalFilter.Builder().descendingOrder(true).build())
+                .withCQLFilter(cql)
+                .build();
+
+        List<Long> expectedAsc = expectedMatchingIds(rows, streamId, cql, false, Set.of(), Integer.MAX_VALUE);
+        List<Long> expectedDesc = expectedMatchingIds(rows, streamId, cql, true, Set.of(), Integer.MAX_VALUE);
+        long expectedCount = expectedMatchingIds(rows, streamId, cql, false, excludedIds, Integer.MAX_VALUE).size();
+
+        List<Long> actualAsc;
+        try (Stream<ParquetArchiveReader.ArchivedRow> s = reader.stream(
+                generations, ascFilter, Set.of(streamId), null, Long.MAX_VALUE)) {
+            actualAsc = s.map(r -> r.observation().id()).toList();
+        }
+        List<Long> actualDesc;
+        try (Stream<ParquetArchiveReader.ArchivedRow> s = reader.stream(
+                generations, descFilter, Set.of(streamId), null, Long.MAX_VALUE)) {
+            actualDesc = s.map(r -> r.observation().id()).toList();
+        }
+        long actualCount = reader.countCql(generations, ascFilter, Set.of(streamId), null, excludedIds);
+
+        assertEquals("ASC parity mismatch for CQL " + cql, expectedAsc, actualAsc);
+        assertEquals("DESC parity mismatch for CQL " + cql, expectedDesc, actualDesc);
+        assertEquals("countCql parity mismatch for CQL " + cql, expectedCount, actualCount);
+    }
+
+    private static List<Long> expectedMatchingIds(
+            List<ParquetFixtureRow> rows,
+            long streamId,
+            Filter cql,
+            boolean descending,
+            Set<Long> excludedIds,
+            int limit) {
+        Comparator<ParquetFixtureRow> cmp = descending
+                ? Comparator.comparing(ParquetFixtureRow::phenomenonTime).reversed()
+                        .thenComparingLong(ParquetFixtureRow::id)
+                : Comparator.comparing(ParquetFixtureRow::phenomenonTime)
+                        .thenComparingLong(ParquetFixtureRow::id);
+        return rows.stream()
+                .filter(r -> r.dataStreamId() == streamId)
+                .filter(r -> !excludedIds.contains(r.id()))
+                .filter(r -> JsonCqlEvaluator.matches(cql, r.resultJson()))
+                .sorted(cmp)
+                .limit(limit)
+                .map(ParquetFixtureRow::id)
+                .toList();
+    }
+
+    private static TieredArchiveConfig testArchiveConfig(
+            Path root, Path duckTmp, int maxConcurrentSessions, int memoryLimitMb) {
+        TieredArchiveConfig config = new TieredArchiveConfig();
+        config.rootDirectory = root.toAbsolutePath().normalize().toString();
+        config.duckDbTemporaryDirectory = duckTmp.toAbsolutePath().normalize().toString();
+        config.duckDbMemoryLimitMegabytes = memoryLimitMb;
+        config.duckDbThreads = 1;
+        config.duckDbMaximumTemporaryMegabytes = 128;
+        config.duckDbMaximumConcurrentSessions = maxConcurrentSessions;
+        config.duckDbSessionAcquireTimeoutSeconds = 5;
+        return config;
+    }
+
+    private static ArchiveGeneration writeParquetGeneration(
+            Path root,
+            String relativePath,
+            String profile,
+            Instant windowStart,
+            Instant windowEnd,
+            boolean projectedEventColumns,
+            List<ParquetFixtureRow> rows) throws Exception {
+        Path object = root.resolve(relativePath);
+        Files.createDirectories(object.getParent());
+        long minId = Long.MAX_VALUE;
+        long maxId = Long.MIN_VALUE;
+        try (Connection duck = DriverManager.getConnection("jdbc:duckdb:");
+             Statement statement = duck.createStatement()) {
+            statement.execute("CREATE TABLE rows (id_scope INTEGER, id_value BIGINT, datastream_scope INTEGER, "
+                    + "datastream_id BIGINT, foi_scope INTEGER, foi_id BIGINT, phenomenon_time TIMESTAMP, "
+                    + "result_time TIMESTAMP, result_json VARCHAR)");
+            try (PreparedStatement insert = duck.prepareStatement(
+                    "INSERT INTO rows VALUES (4, ?, 4, ?, NULL, NULL, ?, ?, ?)")) {
+                for (ParquetFixtureRow row : rows) {
+                    insert.setLong(1, row.id());
+                    insert.setLong(2, row.dataStreamId());
+                    UtcJdbcTime.setDuckDbInstant(insert, 3, row.phenomenonTime());
+                    UtcJdbcTime.setDuckDbInstant(insert, 4, row.phenomenonTime());
+                    insert.setString(5, row.resultJson());
+                    insert.addBatch();
+                    minId = Math.min(minId, row.id());
+                    maxId = Math.max(maxId, row.id());
+                }
+                insert.executeBatch();
+            }
+            String escOut = object.toAbsolutePath().normalize().toString().replace("'", "''");
+            String escProf = profile.replace("'", "''");
+            if (projectedEventColumns) {
+                statement.execute("COPY ("
+                        + "SELECT id_scope, id_value, datastream_scope, datastream_id, foi_scope, foi_id, "
+                        + "phenomenon_time, result_time, result_json, 2 AS archive_version, '" + escProf + "' AS profile, "
+                        + "CASE WHEN json_type(result_json) = 'OBJECT' AND json_type(result_json, '$.normalizedValue') = 'VARCHAR' "
+                        + "     THEN json_extract_string(result_json, '$.normalizedValue') ELSE NULL END AS ocr_norm, "
+                        + "CASE WHEN json_type(result_json) = 'OBJECT' AND json_type(result_json, '$.occupancyObsId') = 'VARCHAR' "
+                        + "     THEN json_extract_string(result_json, '$.occupancyObsId') ELSE NULL END AS occ_obs_id, "
+                        + "CASE WHEN json_type(result_json) = 'OBJECT' AND json_type(result_json, '$.eventId') = 'VARCHAR' "
+                        + "     THEN json_extract_string(result_json, '$.eventId') ELSE NULL END AS event_id, "
+                        + "CASE WHEN json_type(result_json) = 'OBJECT' AND json_type(result_json, '$.adjudicationCode') IN ('UBIGINT', 'BIGINT', 'DOUBLE') "
+                        + "     THEN TRY_CAST(json_extract(result_json, '$.adjudicationCode') AS INTEGER) ELSE NULL END AS adj_code, "
+                        + "CASE WHEN json_type(result_json) = 'OBJECT' AND json_type(result_json, '$.adjudicatedIdsCount') IN ('UBIGINT', 'BIGINT', 'DOUBLE') "
+                        + "     THEN TRY_CAST(json_extract(result_json, '$.adjudicatedIdsCount') AS INTEGER) "
+                        + "     WHEN json_type(result_json) = 'OBJECT' AND json_type(result_json, '$.adjudicatedIds') = 'ARRAY' "
+                        + "     THEN CAST(json_array_length(json_extract(result_json, '$.adjudicatedIds')) AS INTEGER) ELSE NULL END AS adj_count, "
+                        + "CASE WHEN json_type(result_json) = 'OBJECT' AND json_type(result_json, '$.gammaAlarm') = 'BOOLEAN' "
+                        + "     THEN TRY_CAST(json_extract(result_json, '$.gammaAlarm') AS BOOLEAN) ELSE NULL END AS gamma_alarm, "
+                        + "CASE WHEN json_type(result_json) = 'OBJECT' AND json_type(result_json, '$.neutronAlarm') = 'BOOLEAN' "
+                        + "     THEN TRY_CAST(json_extract(result_json, '$.neutronAlarm') AS BOOLEAN) ELSE NULL END AS neutron_alarm, "
+                        + "CASE WHEN json_type(result_json) = 'OBJECT' AND json_type(result_json, '$.maxGammaCount') IN ('UBIGINT', 'BIGINT', 'DOUBLE') "
+                        + "     THEN TRY_CAST(json_extract(result_json, '$.maxGammaCount') AS DOUBLE) ELSE NULL END AS max_gamma, "
+                        + "CASE WHEN json_type(result_json) = 'OBJECT' AND json_type(result_json, '$.maxNeutronCount') IN ('UBIGINT', 'BIGINT', 'DOUBLE') "
+                        + "     THEN TRY_CAST(json_extract(result_json, '$.maxNeutronCount') AS DOUBLE) ELSE NULL END AS max_neutron "
+                        + "FROM rows ORDER BY datastream_id, phenomenon_time, result_time, id_value"
+                        + ") TO '" + escOut + "' (FORMAT PARQUET, PARQUET_VERSION V2, COMPRESSION ZSTD, "
+                        + "ROW_GROUP_SIZE 10000, BLOOM_FILTER_FALSE_POSITIVE_RATIO 0.01)");
+            } else {
+                statement.execute("COPY ("
+                        + "SELECT id_scope, id_value, datastream_scope, datastream_id, foi_scope, foi_id, "
+                        + "phenomenon_time, result_time, result_json "
+                        + "FROM rows ORDER BY phenomenon_time, result_time, id_value"
+                        + ") TO '" + escOut + "' (FORMAT PARQUET, COMPRESSION ZSTD)");
+            }
+        }
+        return new ArchiveGeneration(
+                UUID.randomUUID(), profile, windowStart, windowEnd,
+                root.relativize(object), ArchiveExporter.sha256(object),
+                rows.size(), minId, maxId, "SEALED", true);
     }
 }

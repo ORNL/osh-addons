@@ -38,7 +38,11 @@ import static org.sensorhub.api.datastore.command.ICommandStatusStore.CommandSta
 public class QueryBuilderCommandStatusStore extends QueryBuilder {
     public final static String COMMAND_TABLE_NAME = "commandstatus";
     public static final String PROJECTED_COMMAND_STREAM_ID_COLUMN = SelectCommandStatusFilterQuery.COMMAND_STREAM_ID_ALIAS;
+    public static final String PROBE_ROW_COUNT_COLUMN = "_oscar_probe_rows";
     public static final int MAX_JSON_FIELD_NAME_LENGTH = 64;
+    static final int TOP_K_PROBE_MAX_SQL_LIMIT = 2_000;
+    static final int TOP_K_PROBE_MIN_COMMAND_STREAMS = 8;
+    private static final long TOP_K_PROBE_MIN_ISSUE_SPAN_SECONDS = 30L * 86_400L;
 
     protected static final String PROGRESS = "progress";
     protected static final String MESSAGE = "message";
@@ -405,6 +409,150 @@ public class QueryBuilderCommandStatusStore extends QueryBuilder {
     }
 
     /**
+     * Builds a zero-index Phase-1 top-K thin-tuple probe for broad multi-lane
+     * bounded {@code IS_NOT_EMPTY} searches ({@code sqlLimit <= 2000}).
+     *
+     * <p>Rather than parsing {@code result::json} on all 500k+ rows and probing
+     * {@code cmd_pkey} hundreds of thousands of times before applying
+     * {@code ORDER BY ... LIMIT ?}, the inner CTE performs a parallel
+     * top-{@code probeLimit} heapsort over only the 24-byte
+     * {@code (id, commandID, reportTime)} tuple (zero JSON parsing, zero disk
+     * spill) and joins {@code cmd} and {@code commandstatus} via primary-key
+     * lookups only for the leading candidates until {@code sqlLimit} matches are
+     * found. Projects {@code (SELECT count(*) FROM recent_cs) AS _oscar_probe_rows}
+     * so callers can distinguish table exhaustion from probe truncation and fall
+     * back seamlessly to {@link #createParameterizedSelectEntriesWithNonEmptyJsonFieldQuery}
+     * whenever fewer than {@code sqlLimit} matches exist within the leading
+     * {@code probeLimit} rows.</p>
+     *
+     * <p>Returns {@code null} for selective filters (explicit {@code commandIds},
+     * fewer than 8 command streams, or narrow {@code issueTime} windows under 30
+     * days) where existing {@code cmd} indexes already outperform a full
+     * {@code commandstatus} thin scan.</p>
+     */
+    public ParameterizedQuery createParameterizedSelectEntriesWithNonEmptyJsonFieldTopKProbeQuery(
+            CommandStatusFilter filter,
+            String jsonFieldName,
+            boolean orderedNewestFirst,
+            long sqlLimit,
+            long probeLimit) {
+        if (filter == null
+                || !isValidJsonFieldName(jsonFieldName)
+                || sqlLimit <= 0L
+                || sqlLimit > TOP_K_PROBE_MAX_SQL_LIMIT
+                || probeLimit < sqlLimit) {
+            return null;
+        }
+        PushdownFilterCriteria criteria = extractPushdownFilterCriteria(filter);
+        if (criteria == null || !isBroadScanForTopKProbe(criteria)) {
+            return null;
+        }
+
+        List<Object> params = new ArrayList<>();
+        List<String> cteConditions = new ArrayList<>();
+        appendStatusTablePredicates(criteria, cteConditions, params);
+        cteConditions.add("cs." + RESULT + " IS NOT NULL");
+
+        String orderDir = orderedNewestFirst ? "DESC" : "ASC";
+        StringBuilder sql = new StringBuilder();
+        sql.append("WITH recent_cs AS (SELECT cs.id, cs.")
+                .append(COMMAND_ID)
+                .append(", cs.")
+                .append(REPORT_TIME)
+                .append(" FROM ")
+                .append(this.getStoreTableName())
+                .append(" cs WHERE ")
+                .append(String.join(" AND ", cteConditions))
+                .append(" ORDER BY cs.").append(REPORT_TIME).append(' ').append(orderDir)
+                .append(", cs.id ").append(orderDir)
+                .append(" LIMIT ?) ");
+        params.add(probeLimit);
+
+        String commandTableName = criteria.commandTableName();
+        boolean hasCommandTable = commandTableName != null && !commandTableName.isBlank();
+        if (hasCommandTable) {
+            sql.append("SELECT cs.*, c.")
+                    .append(ICommandStore.CommandField.COMMANDSTREAM_ID)
+                    .append(" AS ")
+                    .append(PROJECTED_COMMAND_STREAM_ID_COLUMN)
+                    .append(", (SELECT count(*) FROM recent_cs) AS ")
+                    .append(PROBE_ROW_COUNT_COLUMN)
+                    .append(" FROM recent_cs o ")
+                    .append(criteria.hasCommandFilter() ? "INNER JOIN " : "LEFT JOIN ")
+                    .append(commandTableName)
+                    .append(" c ON c.id = o.")
+                    .append(COMMAND_ID)
+                    .append(" INNER JOIN ")
+                    .append(this.getStoreTableName())
+                    .append(" cs ON cs.id = o.id");
+        } else {
+            sql.append("SELECT cs.*, (SELECT count(*) FROM recent_cs) AS ")
+                    .append(PROBE_ROW_COUNT_COLUMN)
+                    .append(" FROM recent_cs o INNER JOIN ")
+                    .append(this.getStoreTableName())
+                    .append(" cs ON cs.id = o.id");
+        }
+
+        List<String> outerConditions = new ArrayList<>();
+        if (criteria.commandStreamIds() != null) {
+            outerConditions.add("c." + ICommandStore.CommandField.COMMANDSTREAM_ID + " = ANY (?::bigint[])");
+            params.add(new ParameterizedQuery.BigIntArray(criteria.commandStreamIds()));
+        }
+        if (criteria.issueTime() != null) {
+            outerConditions.add("c." + ICommandStore.CommandField.ISSUE_TIME + " BETWEEN ?::timestamp AND ?::timestamp");
+            params.add(PostgisUtils.checkAndGetValidInstant(criteria.issueTime().getMin()));
+            params.add(PostgisUtils.checkAndGetValidInstant(criteria.issueTime().getMax()));
+        }
+        String escapedKeyForLike = jsonFieldName.replace("_", "\\_");
+        outerConditions.add("(cs." + RESULT + "::text COLLATE \"C\") LIKE ?");
+        params.add("%\"" + escapedKeyForLike + "\"%");
+        outerConditions.add("COALESCE("
+                + "NULLIF(btrim(cs." + RESULT + "->'inlineRecords'->0->>?::text, E' \\t\\r\\n'), ''), "
+                + "NULLIF(btrim(cs." + RESULT + "->>?::text, E' \\t\\r\\n'), '')"
+                + ") IS NOT NULL");
+        params.add(jsonFieldName);
+        params.add(jsonFieldName);
+
+        sql.append(" WHERE ").append(String.join(" AND ", outerConditions));
+        sql.append(" ORDER BY o.").append(REPORT_TIME).append(' ').append(orderDir)
+                .append(", o.id ").append(orderDir);
+        sql.append(" LIMIT ?");
+        params.add(sqlLimit);
+        return new ParameterizedQuery(sql.toString(), Collections.unmodifiableList(params));
+    }
+
+    private static boolean isBroadScanForTopKProbe(PushdownFilterCriteria criteria) {
+        if (criteria.commandIds() != null) {
+            return false;
+        }
+        if (criteria.commandStreamIds() != null
+                && criteria.commandStreamIds().length < TOP_K_PROBE_MIN_COMMAND_STREAMS) {
+            return false;
+        }
+        TemporalFilter issueTime = criteria.issueTime();
+        if (issueTime != null && isNarrowTemporalRange(issueTime, TOP_K_PROBE_MIN_ISSUE_SPAN_SECONDS)) {
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean isNarrowTemporalRange(TemporalFilter tf, long minBroadSpanSeconds) {
+        if (tf == null || tf.getMin() == null || tf.getMax() == null) {
+            return false;
+        }
+        long minEpoch = tf.getMin().getEpochSecond();
+        long maxEpoch = tf.getMax().getEpochSecond();
+        if (maxEpoch <= minEpoch) {
+            return true;
+        }
+        // Avoid signed overflow when min == Instant.MIN or max == Instant.MAX.
+        if (maxEpoch > 0 && minEpoch < Long.MIN_VALUE + maxEpoch) {
+            return false;
+        }
+        return (maxEpoch - minEpoch) < minBroadSpanSeconds;
+    }
+
+    /**
      * Builds a zero-index SQL pushdown query that selects {@code commandstatus}
      * rows whose JSON {@code result} field {@code jsonFieldName} (either under
      * {@code inlineRecords[0].<field>} or at top level {@code <field>}) matches
@@ -453,12 +601,20 @@ public class QueryBuilderCommandStatusStore extends QueryBuilder {
         params.add("%\"" + escapedKeyForLike + "\"%");
 
         String fieldExpr = "COALESCE(cs." + RESULT + "->'inlineRecords'->0->>?::text, cs." + RESULT + "->>?::text, '')";
-        conditions.add(fieldExpr + " ILIKE ?");
+        // Guard the per-row JSON parser behind a byte-wise COLLATE "C" ILIKE check
+        // anchored at the target JSON key (plus a literal backslash-u escape check for
+        // Unicode-escaped JSON strings) so 96%+ of non-matching commandstatus rows
+        // are rejected in C without invoking PostgreSQL's text-JSON lexer.
+        conditions.add("CASE WHEN ((cs." + RESULT + "::text COLLATE \"C\") ILIKE ?"
+                + " OR (cs." + RESULT + "::text COLLATE \"C\") LIKE ? ESCAPE '!')"
+                + " THEN (" + fieldExpr + " ILIKE ?"
+                + " AND regexp_replace(" + fieldExpr + ", '[^A-Za-z0-9]', '', 'g') ILIKE ?)"
+                + " ELSE false END");
+        params.add("%\"" + escapedKeyForLike + "\"" + ilikeSeparatorPattern);
+        params.add("%\\u%");
         params.add(jsonFieldName);
         params.add(jsonFieldName);
         params.add(ilikeSeparatorPattern);
-
-        conditions.add("regexp_replace(" + fieldExpr + ", '[^A-Za-z0-9]', '', 'g') ILIKE ?");
         params.add(jsonFieldName);
         params.add(jsonFieldName);
         params.add(normalizedSubstringPattern);

@@ -7732,7 +7732,24 @@ public final class ArchiveCatalog {
                 "COALESCE(SUM(neutron_alarm_count), 0), " +
                 "COALESCE(SUM(gamma_neutron_alarm_count), 0), " +
                 "COALESCE(SUM(gamma_true_count), 0), " +
-                "COALESCE(SUM(neutron_true_count), 0) " +
+                "COALESCE(SUM(neutron_true_count), 0), " +
+                "bool_and(summary_populated AND (COALESCE(summary_version, 0) >= 2 OR (" +
+                "adjudicated_gamma_alarm_count IS NOT NULL AND " +
+                "adjudicated_neutron_alarm_count IS NOT NULL AND " +
+                "adjudicated_gamma_neutron_alarm_count IS NOT NULL AND " +
+                "unadjudicated_gamma_alarm_count IS NOT NULL AND " +
+                "unadjudicated_neutron_alarm_count IS NOT NULL AND " +
+                "unadjudicated_gamma_neutron_alarm_count IS NOT NULL))), " +
+                "COALESCE(SUM(non_alarm_occupancy_count), 0), " +
+                "COALESCE(SUM(any_alarm_count), 0), " +
+                "COALESCE(SUM(adjudicated_alarm_count), 0), " +
+                "COALESCE(SUM(unadjudicated_alarm_count), 0), " +
+                "COALESCE(SUM(adjudicated_gamma_alarm_count), 0), " +
+                "COALESCE(SUM(adjudicated_neutron_alarm_count), 0), " +
+                "COALESCE(SUM(adjudicated_gamma_neutron_alarm_count), 0), " +
+                "COALESCE(SUM(unadjudicated_gamma_alarm_count), 0), " +
+                "COALESCE(SUM(unadjudicated_neutron_alarm_count), 0), " +
+                "COALESCE(SUM(unadjudicated_gamma_neutron_alarm_count), 0) " +
                 "FROM oscar_archive_schema " +
                 "WHERE generation_id = ANY (?::uuid[])" +
                 (filterStreams ? " AND datastream_id = ANY (?::bigint[])" : "") +
@@ -7753,6 +7770,7 @@ public final class ArchiveCatalog {
                     while (rs.next()) {
                         UUID genId = rs.getObject(1, UUID.class);
                         boolean populated = rs.getBoolean(2) && !rs.wasNull();
+                        boolean splitPopulated = rs.getBoolean(9) && !rs.wasNull();
                         out.put(genId, new ParquetArchiveReader.GenerationSummary(
                                 populated,
                                 rs.getLong(3),
@@ -7760,7 +7778,18 @@ public final class ArchiveCatalog {
                                 rs.getLong(5),
                                 rs.getLong(6),
                                 rs.getLong(7),
-                                rs.getLong(8)));
+                                rs.getLong(8),
+                                splitPopulated,
+                                rs.getLong(10),
+                                rs.getLong(11),
+                                rs.getLong(12),
+                                rs.getLong(13),
+                                rs.getLong(14),
+                                rs.getLong(15),
+                                rs.getLong(16),
+                                rs.getLong(17),
+                                rs.getLong(18),
+                                rs.getLong(19)));
                     }
                 }
                 // Synthesize safe summaries for sparse-complete RAW_TELEMETRY generations
@@ -7791,7 +7820,9 @@ public final class ArchiveCatalog {
                                 out.put(genId, new ParquetArchiveReader.GenerationSummary(
                                         true,
                                         streamOverlaps ? Math.max(1L, genRowCount) : 0L,
-                                        0L, 0L, 0L, 0L, 0L));
+                                        0L, 0L, 0L, 0L, 0L,
+                                        true,
+                                        0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L));
                             } else if (streamOverlaps && existing.rowCount() <= 0L && genRowCount > 0L) {
                                 out.put(genId, new ParquetArchiveReader.GenerationSummary(
                                         existing.populated(),
@@ -7800,7 +7831,18 @@ public final class ArchiveCatalog {
                                         existing.neutronAlarmCount(),
                                         existing.gammaNeutronAlarmCount(),
                                         existing.gammaTrueCount(),
-                                        existing.neutronTrueCount()));
+                                        existing.neutronTrueCount(),
+                                        existing.splitAdjudicationPopulated(),
+                                        existing.nonAlarmOccupancyCount(),
+                                        existing.anyAlarmCount(),
+                                        existing.adjudicatedAlarmCount(),
+                                        existing.unadjudicatedAlarmCount(),
+                                        existing.adjudicatedGammaAlarmCount(),
+                                        existing.adjudicatedNeutronAlarmCount(),
+                                        existing.adjudicatedGammaNeutronAlarmCount(),
+                                        existing.unadjudicatedGammaAlarmCount(),
+                                        existing.unadjudicatedNeutronAlarmCount(),
+                                        existing.unadjudicatedGammaNeutronAlarmCount()));
                             }
                         }
                     }

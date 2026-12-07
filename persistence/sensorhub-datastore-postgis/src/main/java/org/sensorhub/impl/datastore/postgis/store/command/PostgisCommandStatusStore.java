@@ -225,24 +225,47 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
         }
         long effectiveLimit = maxRows > 0 ? Math.min(filterLimit, (long) maxRows) : filterLimit;
         long sqlLimit = effectiveFilter.getValuePredicate() == null ? effectiveLimit : Long.MAX_VALUE;
-        ParameterizedQuery query = queryBuilder.createParameterizedSelectEntriesWithNonEmptyJsonFieldQuery(
+        ParameterizedQuery directQuery = queryBuilder.createParameterizedSelectEntriesWithNonEmptyJsonFieldQuery(
                 effectiveFilter, jsonFieldName, orderedNewestFirst, sqlLimit);
-        if (query == null) {
+        if (directQuery == null) {
             return selectEntries(effectiveFilter);
         }
-        if (logger.isDebugEnabled()) {
-            logger.debug(query.sql());
+        ParameterizedQuery probeQuery = null;
+        long probeLimit = 0L;
+        if (effectiveFilter.getValuePredicate() == null && sqlLimit > 0L && sqlLimit <= 2_000L) {
+            probeLimit = Math.min(Math.max(sqlLimit * 16L, 4_096L), 32_768L);
+            probeQuery = queryBuilder.createParameterizedSelectEntriesWithNonEmptyJsonFieldTopKProbeQuery(
+                    effectiveFilter, jsonFieldName, orderedNewestFirst, sqlLimit, probeLimit);
         }
-        // Use non-cursor mode (fetchSize = 0, keeping autoCommit = true) so
-        // PostgreSQL enables Parallel Seq Scan + top-N heapsort instead of
-        // forcing a single-worker server-side portal cursor.
-        CommandStatusCursorIterator iterator = new CommandStatusCursorIterator(
+        if (probeQuery == null) {
+            if (logger.isDebugEnabled()) {
+                logger.debug(directQuery.sql());
+            }
+            // Use non-cursor mode (fetchSize = 0, keeping autoCommit = true) so
+            // PostgreSQL enables Parallel Seq Scan + top-N heapsort instead of
+            // forcing a single-worker server-side portal cursor.
+            CommandStatusCursorIterator iterator = new CommandStatusCursorIterator(
+                    this::openCursorConnection,
+                    directQuery,
+                    effectiveLimit,
+                    0,
+                    (resultSet, columns) -> resultSetToEntry(resultSet, null, columns),
+                    effectiveFilter.getValuePredicate());
+            return StreamSupport.stream(
+                            Spliterators.spliteratorUnknownSize(iterator, Spliterator.ORDERED | Spliterator.NONNULL),
+                            false)
+                    .onClose(iterator::close);
+        }
+        if (logger.isDebugEnabled()) {
+            logger.debug(probeQuery.sql());
+        }
+        TopKProbeCommandStatusIterator iterator = new TopKProbeCommandStatusIterator(
                 this::openCursorConnection,
-                query,
+                probeQuery,
+                probeLimit,
+                directQuery,
                 effectiveLimit,
-                0,
-                (resultSet, columns) -> resultSetToEntry(resultSet, null, columns),
-                effectiveFilter.getValuePredicate());
+                (resultSet, columns) -> resultSetToEntry(resultSet, null, columns));
         return StreamSupport.stream(
                         Spliterators.spliteratorUnknownSize(iterator, Spliterator.ORDERED | Spliterator.NONNULL),
                         false)
@@ -443,6 +466,7 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
         final int resultCol;
         final int cmdStreamIdCol;
         final boolean hasCmdStreamIdCol;
+        final int probeRowsCol;
 
         private CommandStatusColumns(
                 int idCol,
@@ -453,7 +477,8 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
                 int execTimeCol,
                 int messageCol,
                 int resultCol,
-                int cmdStreamIdCol) {
+                int cmdStreamIdCol,
+                int probeRowsCol) {
             this.idCol = idCol;
             this.commandIdCol = commandIdCol;
             this.progressCol = progressCol;
@@ -464,6 +489,7 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
             this.resultCol = resultCol;
             this.cmdStreamIdCol = cmdStreamIdCol;
             this.hasCmdStreamIdCol = cmdStreamIdCol > 0;
+            this.probeRowsCol = probeRowsCol;
         }
 
         static CommandStatusColumns fromMetaData(ResultSetMetaData metaData) throws SQLException {
@@ -476,6 +502,7 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
             int messageCol = -1;
             int resultCol = -1;
             int cmdStreamIdCol = -1;
+            int probeRowsCol = -1;
 
             if (metaData != null) {
                 int count = metaData.getColumnCount();
@@ -515,6 +542,9 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
                         case QueryBuilderCommandStatusStore.PROJECTED_COMMAND_STREAM_ID_COLUMN -> {
                             if (cmdStreamIdCol < 0) cmdStreamIdCol = i;
                         }
+                        case QueryBuilderCommandStatusStore.PROBE_ROW_COUNT_COLUMN -> {
+                            if (probeRowsCol < 0) probeRowsCol = i;
+                        }
                         default -> {
                         }
                     }
@@ -522,7 +552,122 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
             }
             return new CommandStatusColumns(
                     idCol, commandIdCol, progressCol, reportTimeCol,
-                    statusCodeCol, execTimeCol, messageCol, resultCol, cmdStreamIdCol);
+                    statusCodeCol, execTimeCol, messageCol, resultCol, cmdStreamIdCol, probeRowsCol);
+        }
+    }
+
+    /**
+     * Lazy two-phase iterator for broad bounded {@code IS_NOT_EMPTY} queries:
+     * runs the Phase-1 top-K thin-tuple probe on first consumption (releasing
+     * the connection immediately) and delegates to the exact full-table
+     * direct-join query only if the probe was truncated before reaching
+     * {@code limit} matches.
+     */
+    static final class TopKProbeCommandStatusIterator implements Iterator<Entry<BigId, ICommandStatus>>, AutoCloseable {
+        private final Supplier<Connection> connectionSupplier;
+        private final ParameterizedQuery probeQuery;
+        private final long probeLimit;
+        private final ParameterizedQuery fallbackQuery;
+        private final long limit;
+        private final BiFunction<ResultSet, CommandStatusColumns, Entry<BigId, ICommandStatus>> rowMapper;
+
+        private boolean initialized = false;
+        private volatile boolean closed = false;
+        private Iterator<Entry<BigId, ICommandStatus>> bufferedDelegate;
+        private CommandStatusCursorIterator fallbackDelegate;
+
+        TopKProbeCommandStatusIterator(
+                Supplier<Connection> connectionSupplier,
+                ParameterizedQuery probeQuery,
+                long probeLimit,
+                ParameterizedQuery fallbackQuery,
+                long limit,
+                BiFunction<ResultSet, CommandStatusColumns, Entry<BigId, ICommandStatus>> rowMapper) {
+            this.connectionSupplier = connectionSupplier;
+            this.probeQuery = probeQuery;
+            this.probeLimit = probeLimit;
+            this.fallbackQuery = fallbackQuery;
+            this.limit = limit;
+            this.rowMapper = rowMapper;
+        }
+
+        private void initializeIfNeeded() {
+            if (initialized || closed) {
+                return;
+            }
+            initialized = true;
+            long[] observedProbeRows = {-1L};
+            List<Entry<BigId, ICommandStatus>> collected = new ArrayList<>((int) Math.min(limit, 256L));
+            try (CommandStatusCursorIterator probeIter = new CommandStatusCursorIterator(
+                    connectionSupplier,
+                    probeQuery,
+                    limit,
+                    0,
+                    (rs, cols) -> {
+                        if (observedProbeRows[0] < 0L && cols.probeRowsCol > 0) {
+                            try {
+                                long count = rs.getLong(cols.probeRowsCol);
+                                if (!rs.wasNull()) {
+                                    observedProbeRows[0] = count;
+                                }
+                            } catch (SQLException ignored) {
+                            }
+                        }
+                        return rowMapper.apply(rs, cols);
+                    },
+                    null)) {
+                while (!closed && probeIter.hasNext()) {
+                    collected.add(probeIter.next());
+                }
+            }
+            if (closed) {
+                return;
+            }
+            boolean exhaustive = collected.size() >= limit
+                    || (observedProbeRows[0] >= 0L && observedProbeRows[0] < probeLimit);
+            if (exhaustive) {
+                this.bufferedDelegate = collected.iterator();
+            } else {
+                this.fallbackDelegate = new CommandStatusCursorIterator(
+                        connectionSupplier, fallbackQuery, limit, 0, rowMapper, null);
+            }
+        }
+
+        @Override
+        public boolean hasNext() {
+            if (closed) {
+                return false;
+            }
+            initializeIfNeeded();
+            if (closed) {
+                return false;
+            }
+            if (bufferedDelegate != null) {
+                return bufferedDelegate.hasNext();
+            }
+            return fallbackDelegate != null && fallbackDelegate.hasNext();
+        }
+
+        @Override
+        public Entry<BigId, ICommandStatus> next() {
+            if (!hasNext()) {
+                throw new NoSuchElementException();
+            }
+            if (bufferedDelegate != null) {
+                return bufferedDelegate.next();
+            }
+            return fallbackDelegate.next();
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+            CommandStatusCursorIterator fb = fallbackDelegate;
+            fallbackDelegate = null;
+            bufferedDelegate = null;
+            if (fb != null) {
+                fb.close();
+            }
         }
     }
 

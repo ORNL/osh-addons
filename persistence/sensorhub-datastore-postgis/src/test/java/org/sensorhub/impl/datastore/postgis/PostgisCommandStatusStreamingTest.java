@@ -841,6 +841,190 @@ public class PostgisCommandStatusStreamingTest {
     }
 
     @Test
+    public void testNonEmptyJsonFieldTopKProbeSqlGenerationAndSelectivityGuards() {
+        QueryBuilderCommandStatusStore builder = createLinkedStatusBuilder();
+        Instant t1 = Instant.parse("2025-01-01T00:00:00Z");
+        Instant t2 = Instant.parse("2026-01-01T00:00:00Z");
+
+        // 1. Broad site-wide query (no CommandFilter) -> emits zero-index thin-tuple Top-K probe CTE
+        CommandStatusFilter siteWide = new CommandStatusFilter.Builder()
+                .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                .build();
+        ParameterizedQuery siteWideProbe = builder.createParameterizedSelectEntriesWithNonEmptyJsonFieldTopKProbeQuery(
+                siteWide, "vehicleId", true, 201L, 4096L);
+        assertNotNull(siteWideProbe);
+        String swSql = siteWideProbe.sql();
+        assertTrue("Expected thin-tuple recent_cs CTE: " + swSql,
+                swSql.startsWith("WITH recent_cs AS (SELECT cs.id, cs.commandID, cs.reportTime FROM cmdstatus cs"));
+        assertFalse("Top-K probe must never use MATERIALIZED: " + swSql,
+                swSql.toUpperCase(Locale.ROOT).contains("MATERIALIZED"));
+        assertTrue("Expected _oscar_probe_rows projection: " + swSql,
+                swSql.contains("(SELECT count(*) FROM recent_cs) AS _oscar_probe_rows"));
+        assertTrue("Expected LEFT JOIN when no CommandFilter: " + swSql,
+                swSql.contains("LEFT JOIN cmd c ON c.id = o.commandID"));
+        assertEquals("Every '?' placeholder must map 1:1 to a JDBC parameter (zero bare JSONB '?'): " + swSql,
+                countOccurrences(swSql, "?"), siteWideProbe.parameters().size());
+        assertFalse("Must never interpolate jsonFieldName into SQL: " + swSql, swSql.contains("vehicleId"));
+        assertTrue(siteWideProbe.parameters().contains(4096L));
+        assertEquals(201L, siteWideProbe.parameters().get(siteWideProbe.parameters().size() - 1));
+
+        // 2. Broad 8-stream multi-year filter + ASC order -> emits INNER JOIN Top-K probe query
+        List<BigId> eightStreams = new ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            eightStreams.add(BigId.fromLong(ID_SCOPE, 100L + i));
+        }
+        CommandStatusFilter eightStreamBroad = new CommandStatusFilter.Builder()
+                .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                .withCommands(new CommandFilter.Builder()
+                        .withCommandStreams(eightStreams)
+                        .withIssueTimeDuring(t1, t2)
+                        .build())
+                .build();
+        ParameterizedQuery multiLaneProbe = builder.createParameterizedSelectEntriesWithNonEmptyJsonFieldTopKProbeQuery(
+                eightStreamBroad, "vehicleId", false, 201L, 4096L);
+        assertNotNull(multiLaneProbe);
+        assertTrue(multiLaneProbe.sql().contains("INNER JOIN cmd c ON c.id = o.commandID"));
+        assertTrue(multiLaneProbe.sql().contains("c.commandStreamID = ANY (?::bigint[])"));
+        assertTrue(multiLaneProbe.sql().contains("ORDER BY o.reportTime ASC, o.id ASC LIMIT ?"));
+        assertEquals(countOccurrences(multiLaneProbe.sql(), "?"), multiLaneProbe.parameters().size());
+
+        // 3. Unbounded Instant.MIN..Instant.MAX issueTime does not overflow signed epoch arithmetic
+        CommandStatusFilter unboundedIssue = new CommandStatusFilter.Builder()
+                .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                .withCommands(new CommandFilter.Builder()
+                        .withCommandStreams(eightStreams)
+                        .withIssueTimeDuring(Instant.MIN, Instant.MAX)
+                        .build())
+                .build();
+        assertNotNull("Instant.MIN..Instant.MAX must be treated as broad without overflow",
+                builder.createParameterizedSelectEntriesWithNonEmptyJsonFieldTopKProbeQuery(
+                        unboundedIssue, "vehicleId", true, 50L, 4096L));
+
+        // 4. Selective filters and oversized limits return null so direct-join path runs
+        List<BigId> sevenStreams = eightStreams.subList(0, 7);
+        assertNull("Fewer than 8 command streams must skip Top-K probe",
+                builder.createParameterizedSelectEntriesWithNonEmptyJsonFieldTopKProbeQuery(
+                        new CommandStatusFilter.Builder()
+                                .withCommands(new CommandFilter.Builder().withCommandStreams(sevenStreams).build())
+                                .build(), "vehicleId", true, 50L, 4096L));
+        assertNull("Explicit commandIds must skip Top-K probe",
+                builder.createParameterizedSelectEntriesWithNonEmptyJsonFieldTopKProbeQuery(
+                        new CommandStatusFilter.Builder()
+                                .withCommands(new CommandFilter.Builder().withInternalIDs(BigId.fromLong(ID_SCOPE, 99L)).build())
+                                .build(), "vehicleId", true, 50L, 4096L));
+        assertNull("Narrow issueTime (< 30 days) must skip Top-K probe",
+                builder.createParameterizedSelectEntriesWithNonEmptyJsonFieldTopKProbeQuery(
+                        new CommandStatusFilter.Builder()
+                                .withCommands(new CommandFilter.Builder()
+                                        .withCommandStreams(eightStreams)
+                                        .withIssueTimeDuring(t1, t1.plus(7, ChronoUnit.DAYS))
+                                        .build())
+                                .build(), "vehicleId", true, 50L, 4096L));
+        assertNull("sqlLimit > 2000 must skip Top-K probe",
+                builder.createParameterizedSelectEntriesWithNonEmptyJsonFieldTopKProbeQuery(
+                        siteWide, "vehicleId", true, 2001L, 4096L));
+        assertNull("Unbounded sqlLimit must skip Top-K probe",
+                builder.createParameterizedSelectEntriesWithNonEmptyJsonFieldTopKProbeQuery(
+                        siteWide, "vehicleId", true, Long.MAX_VALUE, 4096L));
+        assertNull("Invalid field name must return null",
+                builder.createParameterizedSelectEntriesWithNonEmptyJsonFieldTopKProbeQuery(
+                        siteWide, "bad-field!", true, 50L, 4096L));
+    }
+
+    @Test
+    public void testNonEmptyJsonFieldTopKProbePhaseOneHitExhaustiveAndSparseFallback() throws Exception {
+        ICommandStreamInfo streamInfo = createTestCommandStreamInfo();
+        List<FakeStatusRow> rows = createStatusRows(6, streamInfo, true, -1);
+
+        List<BigId> eightStreams = new ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            eightStreams.add(BigId.fromLong(ID_SCOPE, STREAM_ID + i));
+        }
+        CommandStatusFilter broadFilter = new CommandStatusFilter.Builder()
+                .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                .withCommands(new CommandFilter.Builder().withCommandStreams(eightStreams).build())
+                .build();
+
+        // Case A: Phase-1 hit (matched == limit == 3, _oscar_probe_rows = 4096) -> 1 query only, zero fallback!
+        RecordingJdbcHarness hitHarness = RecordingJdbcHarness.withQueuedResponses(true, true,
+                new RecordingJdbcHarness.QueryResponse(rows.subList(0, 3), 4096L));
+        TestableCommandStatusStore hitStore = new TestableCommandStatusStore(hitHarness, streamInfo);
+        List<Map.Entry<BigId, ICommandStatus>> hitMatched;
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     hitStore.selectEntriesWithNonEmptyJsonField(broadFilter, "vehicleId", true, 3)) {
+            hitMatched = s.toList();
+        }
+        assertEquals(3, hitMatched.size());
+        assertEquals("Phase-1 hit must execute only 1 SQL query", 1, hitHarness.connectionsOpened.get());
+        assertTrue("Phase-1 must use recent_cs Top-K probe CTE", hitHarness.executedSqls.get(0).contains("WITH recent_cs AS"));
+        assertEquals(List.of("rs.close", "stmt.close", "array.free", "conn.close"), hitHarness.closeEvents);
+
+        // Case B: Phase-1 exhaustive (matched == 2 < limit == 10, _oscar_probe_rows == 500 < 4096) -> 1 query only!
+        RecordingJdbcHarness exhaustiveHarness = RecordingJdbcHarness.withQueuedResponses(true, true,
+                new RecordingJdbcHarness.QueryResponse(rows.subList(0, 2), 500L));
+        TestableCommandStatusStore exhaustiveStore = new TestableCommandStatusStore(exhaustiveHarness, streamInfo);
+        List<Map.Entry<BigId, ICommandStatus>> exhMatched;
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     exhaustiveStore.selectEntriesWithNonEmptyJsonField(broadFilter, "vehicleId", true, 10)) {
+            exhMatched = s.toList();
+        }
+        assertEquals(2, exhMatched.size());
+        assertEquals("Exhaustive Phase-1 (< probeLimit) must not trigger Phase-2 fallback",
+                1, exhaustiveHarness.connectionsOpened.get());
+        assertEquals(List.of("rs.close", "stmt.close", "array.free", "conn.close"), exhaustiveHarness.closeEvents);
+
+        // Case C: Phase-1 sparse truncation (matched == 2 < limit == 5, _oscar_probe_rows == 4096) -> Phase-2 fallback!
+        RecordingJdbcHarness fallbackHarness = RecordingJdbcHarness.withQueuedResponses(true, true,
+                new RecordingJdbcHarness.QueryResponse(rows.subList(0, 2), 4096L),
+                new RecordingJdbcHarness.QueryResponse(rows.subList(0, 5), null));
+        TestableCommandStatusStore fallbackStore = new TestableCommandStatusStore(fallbackHarness, streamInfo);
+        List<Map.Entry<BigId, ICommandStatus>> fbMatched;
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     fallbackStore.selectEntriesWithNonEmptyJsonField(broadFilter, "vehicleId", true, 5)) {
+            fbMatched = s.toList();
+        }
+        assertEquals(5, fbMatched.size());
+        assertEquals("Sparse Phase-1 truncation must seamlessly execute Phase-2 fallback",
+                2, fallbackHarness.connectionsOpened.get());
+        assertTrue(fallbackHarness.executedSqls.get(0).contains("WITH recent_cs AS"));
+        assertFalse("Phase-2 fallback must execute direct-join query without recent_cs CTE",
+                fallbackHarness.executedSqls.get(1).contains("recent_cs"));
+        assertEquals(2, fallbackHarness.arraysCreated.get());
+        assertEquals(
+                List.of("rs.close", "stmt.close", "array.free", "conn.close",
+                        "rs.close", "stmt.close", "array.free", "conn.close"),
+                fallbackHarness.closeEvents);
+
+        // Case D: Phase-1 returns 0 rows (observedProbeRows == -1) -> safely falls back to Phase-2
+        RecordingJdbcHarness zeroPhase1Harness = RecordingJdbcHarness.withQueuedResponses(true, true,
+                new RecordingJdbcHarness.QueryResponse(List.of(), 4096L),
+                new RecordingJdbcHarness.QueryResponse(List.of(), null));
+        TestableCommandStatusStore zeroPhase1Store = new TestableCommandStatusStore(zeroPhase1Harness, streamInfo);
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     zeroPhase1Store.selectEntriesWithNonEmptyJsonField(broadFilter, "vehicleId", true, 5)) {
+            assertTrue(s.toList().isEmpty());
+        }
+        assertEquals(2, zeroPhase1Harness.connectionsOpened.get());
+        assertEquals(
+                List.of("rs.close", "stmt.close", "array.free", "conn.close",
+                        "rs.close", "stmt.close", "array.free", "conn.close"),
+                zeroPhase1Harness.closeEvents);
+
+        // Case E: Early termination (findFirst) after Phase-1 hit closes cleanly with 1 query
+        RecordingJdbcHarness earlyHarness = RecordingJdbcHarness.withQueuedResponses(true, true,
+                new RecordingJdbcHarness.QueryResponse(rows.subList(0, 3), 4096L));
+        TestableCommandStatusStore earlyStore = new TestableCommandStatusStore(earlyHarness, streamInfo);
+        Optional<Map.Entry<BigId, ICommandStatus>> first;
+        try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                     earlyStore.selectEntriesWithNonEmptyJsonField(broadFilter, "vehicleId", true, 3)) {
+            first = s.findFirst();
+        }
+        assertTrue(first.isPresent());
+        assertEquals(1, earlyHarness.connectionsOpened.get());
+        assertEquals(List.of("rs.close", "stmt.close", "array.free", "conn.close"), earlyHarness.closeEvents);
+    }
+
+    @Test
     public void testSelectEntriesWithNonEmptyJsonFieldAgainstRealPostgres() throws Exception {
         String pgHostPort = "localhost:5432";
         String pgDb = "gis";
@@ -1140,6 +1324,34 @@ public class PostgisCommandStatusStreamingTest {
                          statusStore.selectEntriesWithNonEmptyJsonField(zeroLimit, "vehicleId", true, 25)) {
                 assertEquals(0L, s.count());
             }
+
+            // K. Broad 8-stream multi-lane filter exercises the real Phase-1 Top-K probe query against PostgreSQL
+            List<BigId> broadEightStreams = new ArrayList<>();
+            broadEightStreams.add(lane1Stream);
+            broadEightStreams.add(lane2Stream);
+            for (int i = 0; i < 6; i++) {
+                broadEightStreams.add(BigId.fromLong(ID_SCOPE, 900_000L + i));
+            }
+            CommandStatusFilter broadEightFilter = new CommandStatusFilter.Builder()
+                    .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                    .withCommands(new CommandFilter.Builder()
+                            .withCommandStreams(broadEightStreams)
+                            .build())
+                    .build();
+            try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                         statusStore.selectEntriesWithNonEmptyJsonField(broadEightFilter, "vehicleId", true, 3)) {
+                assertEquals(List.of(lane2Populated.get(9), lane2Populated.get(8), lane2Populated.get(7)),
+                        s.map(Map.Entry::getKey).toList());
+            }
+            try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                         statusStore.selectEntriesWithNonEmptyJsonField(broadEightFilter, "vehicleId", false, 2)) {
+                assertEquals(List.of(lane1Old, lane1Mid), s.map(Map.Entry::getKey).toList());
+            }
+            // Exhaustive (< probeLimit) broad 8-stream returns all 14 matching rows without truncation
+            try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                         statusStore.selectEntriesWithNonEmptyJsonField(broadEightFilter, "vehicleId", true, 100)) {
+                assertEquals(14L, s.count());
+            }
         } finally {
             try {
                 statusStore.drop();
@@ -1195,6 +1407,8 @@ public class PostgisCommandStatusStreamingTest {
                 sql.contains("c.commandStreamID AS _oscar_cmd_stream_id"));
         assertTrue("Expected fast COLLATE \"C\" LIKE prefilter: " + sql,
                 sql.contains("(cs.result::text COLLATE \"C\") LIKE ?"));
+        assertTrue("Expected CASE WHEN COLLATE \"C\" ILIKE + Unicode escape short-circuit before JSON parsing: " + sql,
+                sql.contains("CASE WHEN ((cs.result::text COLLATE \"C\") ILIKE ? OR (cs.result::text COLLATE \"C\") LIKE ? ESCAPE '!') THEN ("));
         String expectedFieldExpr =
                 "COALESCE(cs.result->'inlineRecords'->0->>?::text, cs.result->>?::text, '')";
         assertTrue("Expected separator-tolerant ILIKE prefilter on extracted JSON field: " + sql,
@@ -1217,6 +1431,8 @@ public class PostgisCommandStatusStreamingTest {
         assertTrue("LIMIT must appear strictly after commandStreamID filter: " + sql,
                 sql.indexOf("c.commandStreamID = ANY") < sql.lastIndexOf("LIMIT ?"));
         assertTrue(q.parameters().contains("%\"vehicleId\"%"));
+        assertTrue(q.parameters().contains("%\"vehicleId\"%O%L%U%0%"));
+        assertTrue(q.parameters().contains("%\\u%"));
         assertEquals(4L, q.parameters().stream().filter("vehicleId"::equals).count());
         assertTrue(q.parameters().contains("%O%L%U%0%"));
         assertTrue(q.parameters().contains("%OLU0%"));
@@ -1670,6 +1886,20 @@ public class PostgisCommandStatusStreamingTest {
                          statusStore.selectEntriesMatchingNormalizedJsonField(zeroLimit, "vehicleId", "OLU0", true, 25)) {
                 assertEquals(0L, s.count());
             }
+
+            // K. Unicode-escaped JSON string value bypasses raw-text ILIKE guard via backslash-u guard and matches cleanly
+            BigId cmdUnicodeEscaped = cmdStore.add(new CommandData.Builder()
+                    .withCommandStream(lane1Stream).withSender("op1")
+                    .withIssueTime(baseDay.plus(90, ChronoUnit.DAYS)).withParams(paramsBlock).build());
+            BigId unicodeEscapedMatch = insertRawStatusRow(pgHostPort, pgDb, pgUser, pgPass, statusStore.getDatastoreName(),
+                    cmdUnicodeEscaped, baseDay.plus(90, ChronoUnit.DAYS).plusSeconds(5),
+                    ICommandStatus.CommandStatusCode.COMPLETED,
+                    "{\"inlineRecords\":[{\"vehicleId\":\"\\u004f\\u004c\\u00550999\",\"feedback\":\"unicode escape\"}]}");
+            try (Stream<Map.Entry<BigId, ICommandStatus>> s =
+                         statusStore.selectEntriesMatchingNormalizedJsonField(completedAll, "vehicleId", "OLU0", true, 2)) {
+                assertEquals(List.of(unicodeEscapedMatch, lane2Matches.get(4)),
+                        s.map(Map.Entry::getKey).toList());
+            }
         } finally {
             try {
                 statusStore.drop();
@@ -1857,7 +2087,10 @@ public class PostgisCommandStatusStreamingTest {
     }
 
     private static final class RecordingJdbcHarness {
+        record QueryResponse(List<FakeStatusRow> rows, Long probeRowCount) {}
+
         private final List<FakeStatusRow> rows;
+        private final java.util.Deque<QueryResponse> queuedResponses;
         private final boolean includeProjectedCol;
         private final boolean initialAutoCommit;
 
@@ -1876,13 +2109,27 @@ public class PostgisCommandStatusStreamingTest {
         final AtomicInteger rsNextCalls = new AtomicInteger();
         final AtomicInteger arraysCreated = new AtomicInteger();
         final AtomicReference<String> lastSql = new AtomicReference<>();
+        final List<String> executedSqls = new ArrayList<>();
         final List<Object> boundParameters = new ArrayList<>();
         final List<String> closeEvents = new ArrayList<>();
 
         RecordingJdbcHarness(List<FakeStatusRow> rows, boolean includeProjectedCol, boolean initialAutoCommit) {
             this.rows = rows;
+            this.queuedResponses = null;
             this.includeProjectedCol = includeProjectedCol;
             this.initialAutoCommit = initialAutoCommit;
+        }
+
+        private RecordingJdbcHarness(boolean includeProjectedCol, boolean initialAutoCommit, QueryResponse... responses) {
+            this.rows = List.of();
+            this.queuedResponses = new java.util.ArrayDeque<>(List.of(responses));
+            this.includeProjectedCol = includeProjectedCol;
+            this.initialAutoCommit = initialAutoCommit;
+        }
+
+        static RecordingJdbcHarness withQueuedResponses(
+                boolean includeProjectedCol, boolean initialAutoCommit, QueryResponse... responses) {
+            return new RecordingJdbcHarness(includeProjectedCol, initialAutoCommit, responses);
         }
 
         Connection openConnection() {
@@ -1890,10 +2137,21 @@ public class PostgisCommandStatusStreamingTest {
             AtomicBoolean autoCommit = new AtomicBoolean(initialAutoCommit);
             AtomicBoolean executeCalled = new AtomicBoolean(false);
             AtomicBoolean connClosed = new AtomicBoolean(false);
+            QueryResponse activeResponse = queuedResponses != null
+                    ? queuedResponses.pollFirst()
+                    : new QueryResponse(rows, null);
+            List<FakeStatusRow> activeRows = activeResponse != null ? activeResponse.rows() : List.of();
+            Long probeRowCount = activeResponse != null ? activeResponse.probeRowCount() : null;
 
-            List<String> columnLabels = includeProjectedCol
-                    ? List.of("id", "commandid", "progress", "reporttime", "statuscode", "executiontime", "message", "result", "_oscar_cmd_stream_id")
-                    : List.of("id", "commandid", "progress", "reporttime", "statuscode", "executiontime", "message", "result");
+            List<String> columnLabels = new ArrayList<>(List.of(
+                    "id", "commandid", "progress", "reporttime", "statuscode", "executiontime", "message", "result"));
+            if (includeProjectedCol) {
+                columnLabels.add("_oscar_cmd_stream_id");
+            }
+            if (probeRowCount != null) {
+                columnLabels.add(QueryBuilderCommandStatusStore.PROBE_ROW_COUNT_COLUMN);
+            }
+            int probeColIdx = probeRowCount != null ? columnLabels.size() : -1;
 
             ResultSetMetaData metaData = (ResultSetMetaData) Proxy.newProxyInstance(
                     ResultSetMetaData.class.getClassLoader(),
@@ -1919,12 +2177,14 @@ public class PostgisCommandStatusStreamingTest {
                             yield null;
                         }
                         case "prepareStatement" -> {
-                            lastSql.set((String) args[0]);
+                            String sqlText = (String) args[0];
+                            lastSql.set(sqlText);
+                            executedSqls.add(sqlText);
                             if (args.length >= 3) {
                                 preparedResultSetType.set((Integer) args[1]);
                                 preparedResultSetConcurrency.set((Integer) args[2]);
                             }
-                            yield createPreparedStatement(metaData, autoCommit, executeCalled);
+                            yield createPreparedStatement(metaData, autoCommit, executeCalled, activeRows, probeRowCount, probeColIdx);
                         }
                         case "createArrayOf" -> {
                             arraysCreated.incrementAndGet();
@@ -1957,7 +2217,10 @@ public class PostgisCommandStatusStreamingTest {
         private PreparedStatement createPreparedStatement(
                 ResultSetMetaData metaData,
                 AtomicBoolean autoCommit,
-                AtomicBoolean executeCalled) {
+                AtomicBoolean executeCalled,
+                List<FakeStatusRow> activeRows,
+                Long probeRowCount,
+                int probeColIdx) {
             AtomicBoolean stmtClosed = new AtomicBoolean(false);
             return (PreparedStatement) Proxy.newProxyInstance(
                     PreparedStatement.class.getClassLoader(),
@@ -1983,7 +2246,7 @@ public class PostgisCommandStatusStreamingTest {
                             if (failOnExecuteQuery != null) {
                                 throw failOnExecuteQuery;
                             }
-                            yield createResultSet(metaData);
+                            yield createResultSet(metaData, activeRows, probeRowCount, probeColIdx);
                         }
                         case "close" -> {
                             stmtClosed.set(true);
@@ -1995,7 +2258,11 @@ public class PostgisCommandStatusStreamingTest {
                     });
         }
 
-        private ResultSet createResultSet(ResultSetMetaData metaData) {
+        private ResultSet createResultSet(
+                ResultSetMetaData metaData,
+                List<FakeStatusRow> activeRows,
+                Long probeRowCount,
+                int probeColIdx) {
             AtomicInteger cursorIndex = new AtomicInteger(-1);
             AtomicBoolean wasNull = new AtomicBoolean(false);
             AtomicBoolean rsClosed = new AtomicBoolean(false);
@@ -2014,7 +2281,7 @@ public class PostgisCommandStatusStreamingTest {
                                     throw new SQLException("simulated rs.next failure at call " + call);
                                 }
                                 int nextIdx = cursorIndex.incrementAndGet();
-                                return nextIdx < rows.size();
+                                return nextIdx < activeRows.size();
                             }
                             case "wasNull":
                                 return wasNull.get();
@@ -2025,7 +2292,7 @@ public class PostgisCommandStatusStreamingTest {
                             case "isClosed":
                                 return rsClosed.get();
                             case "getLong": {
-                                FakeStatusRow row = rows.get(cursorIndex.get());
+                                FakeStatusRow row = activeRows.get(cursorIndex.get());
                                 int col = (Integer) args[0];
                                 if (col == 1) {
                                     wasNull.set(false);
@@ -2040,11 +2307,14 @@ public class PostgisCommandStatusStreamingTest {
                                     }
                                     wasNull.set(false);
                                     return row.projectedCommandStreamId();
+                                } else if (col == probeColIdx && probeRowCount != null) {
+                                    wasNull.set(false);
+                                    return probeRowCount;
                                 }
                                 throw new SQLException("Unexpected getLong column index: " + col);
                             }
                             case "getInt": {
-                                FakeStatusRow row = rows.get(cursorIndex.get());
+                                FakeStatusRow row = activeRows.get(cursorIndex.get());
                                 int col = (Integer) args[0];
                                 if (col == 3) {
                                     wasNull.set(false);
@@ -2053,7 +2323,7 @@ public class PostgisCommandStatusStreamingTest {
                                 throw new SQLException("Unexpected getInt column index: " + col);
                             }
                             case "getTimestamp": {
-                                FakeStatusRow row = rows.get(cursorIndex.get());
+                                FakeStatusRow row = activeRows.get(cursorIndex.get());
                                 int col = (Integer) args[0];
                                 if (col == 4) {
                                     wasNull.set(row.reportTime() == null);
@@ -2062,7 +2332,7 @@ public class PostgisCommandStatusStreamingTest {
                                 throw new SQLException("Unexpected getTimestamp column index: " + col);
                             }
                             case "getString": {
-                                FakeStatusRow row = rows.get(cursorIndex.get());
+                                FakeStatusRow row = activeRows.get(cursorIndex.get());
                                 int col = (Integer) args[0];
                                 if (col == 5) {
                                     wasNull.set(row.statusCode() == null);
