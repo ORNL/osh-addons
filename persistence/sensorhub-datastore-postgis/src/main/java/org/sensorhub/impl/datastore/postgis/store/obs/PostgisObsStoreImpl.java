@@ -105,6 +105,11 @@ public class PostgisObsStoreImpl extends PostgisStore<QueryBuilderObsStore> impl
         this.init(url, dbName, login, password, queryBuilder.createInitializationQueries());
     }
 
+    protected PostgisObsStoreImpl(int idScope, IdProviderType dsIdProviderType,
+                                  QueryBuilderObsStore queryBuilderObsStore, boolean useBatch) {
+        super(idScope, dsIdProviderType, queryBuilderObsStore, useBatch);
+    }
+
     @Override
     protected void init(String url, String dbName, String login, String password, String[] initScripts) {
         super.init(url, dbName, login, password, initScripts);
@@ -246,14 +251,15 @@ public class PostgisObsStoreImpl extends PostgisStore<QueryBuilderObsStore> impl
         ObservationKeysetIterator<Entry<BigId, IObsData>> iterator =
                 new ObservationKeysetIterator<>(
                         query,
-                        connectionManager,
+                        this::openReadConnection,
                         initialPageSize,
                         STREAM_FETCH_SIZE,
                         filter.getLimit(),
                         descending,
                         (resultSet) -> resultSetToEntry(resultSet, parserFields),
-                        (entry) -> (filter.getValuePredicate() == null ||
-                                filter.getValuePredicate().test(entry.getValue())) &&
+                        (entry) -> entry != null &&
+                                (filter.getValuePredicate() == null ||
+                                        filter.getValuePredicate().test(entry.getValue())) &&
                                 (filter.getPhenomenonLocation() == null ||
                                         filter.testPhenomenonLocation(entry.getValue())),
                         hasJavaPostFilter);
@@ -292,7 +298,7 @@ public class PostgisObsStoreImpl extends PostgisStore<QueryBuilderObsStore> impl
         return WGS84_GEOMETRY_FACTORY.createPoint(coord);
     }
 
-    private Entry<BigId, IObsData> resultSetToEntry(ResultSet resultSet, Set<ObsField> fields) {
+    Entry<BigId, IObsData> resultSetToEntry(ResultSet resultSet, Set<ObsField> fields) {
         try {
             BigId id = BigId.fromLong(idScope, resultSet.getLong("id"));
             ObsData.Builder obsDataBuilder = new ObsData.Builder();
@@ -327,6 +333,11 @@ public class PostgisObsStoreImpl extends PostgisStore<QueryBuilderObsStore> impl
             // get datastream schema from datastreamId
             if (dataStreamId != null) {
                 IDataStreamInfo dataStreamInfo = getDataStreamInfo(dataStreamId);
+                if (dataStreamInfo == null || dataStreamInfo.getRecordStructure() == null) {
+                    logger.debug("Skipping observation {} because datastream {} is no longer present",
+                            id, dataStreamId);
+                    return null;
+                }
                 String resultJson = resultSet.getString(String.valueOf(RESULT));
                 DataBlock dataBlock = SerializerUtils.readDataBlockFromJson(dataStreamInfo.getRecordStructure(), resultJson);
                 Geometry loc = extractHotPhenomenonLocation(resultJson);
@@ -351,6 +362,8 @@ public class PostgisObsStoreImpl extends PostgisStore<QueryBuilderObsStore> impl
 
     /** Central schema lookup so a coordinated metadata mutation can pin it. */
     protected IDataStreamInfo getDataStreamInfo(BigId dataStreamId) {
+        if (dataStreamId == null || dataStreamStore == null)
+            return null;
         return dataStreamStore.get(new DataStreamKey(dataStreamId));
     }
 
@@ -391,6 +404,8 @@ public class PostgisObsStoreImpl extends PostgisStore<QueryBuilderObsStore> impl
         }
         // insert DataBlock
         IDataStreamInfo dataStreamInfo = getDataStreamInfo(obs.getDataStreamID());
+        if (dataStreamInfo == null || dataStreamInfo.getRecordStructure() == null)
+            throw new IllegalStateException("Unknown datastream with ID: " + obs.getDataStreamID());
         String serializedBlock = SerializerUtils.writeDataBlockToJson(dataStreamInfo.getRecordStructure(),
                 dataStreamInfo.getRecordEncoding(), obs.getResult());
 
@@ -440,6 +455,8 @@ public class PostgisObsStoreImpl extends PostgisStore<QueryBuilderObsStore> impl
 
     protected PreparedObservation prepareObservation(BigId id, long dataStreamKey, IObsData obs) {
         IDataStreamInfo dataStreamInfo = getDataStreamInfo(obs.getDataStreamID());
+        if (dataStreamInfo == null || dataStreamInfo.getRecordStructure() == null)
+            throw new IllegalStateException("Unknown datastream with ID: " + obs.getDataStreamID());
         String serializedBlock = SerializerUtils.writeDataBlockToJson(dataStreamInfo.getRecordStructure(),
                 dataStreamInfo.getRecordEncoding(), obs.getResult());
 
@@ -674,39 +691,49 @@ public class PostgisObsStoreImpl extends PostgisStore<QueryBuilderObsStore> impl
             throw new UnsupportedOperationException("Get operation is not supported with argument != BigId key, got=" + o.getClass());
         }
         BigId key = (BigId) o;
-        try (Connection connection = this.connectionManager.getConnection()) {
+        try (Connection connection = openReadConnection()) {
             try (PreparedStatement preparedStatement = connection.prepareStatement(queryBuilder.selectByIdQuery())) {
                 preparedStatement.setLong(1, key.getIdAsLong());
-                ResultSet resultSet = preparedStatement.executeQuery();
-                if (resultSet.next()) {
-                    ObsData.Builder obsDataBuilder = new ObsData.Builder();
+                try (ResultSet resultSet = preparedStatement.executeQuery()) {
+                    if (resultSet.next()) {
+                        ObsData.Builder obsDataBuilder = new ObsData.Builder();
 
-                    BigId dataStreamId = BigId.fromLong(idScope, resultSet.getLong(String.valueOf(DATASTREAM_ID)));
-                    obsDataBuilder = obsDataBuilder.withDataStream(dataStreamId);
+                        BigId dataStreamId = BigId.fromLong(idScope, resultSet.getLong(String.valueOf(DATASTREAM_ID)));
+                        obsDataBuilder = obsDataBuilder.withDataStream(dataStreamId);
 
-                    long foiId = resultSet.getLong(String.valueOf(FOI_ID));
-                    if (!resultSet.wasNull()) {
-                        obsDataBuilder = obsDataBuilder.withFoi(BigId.fromLong(idScope, foiId));
+                        long foiId = resultSet.getLong(String.valueOf(FOI_ID));
+                        if (!resultSet.wasNull()) {
+                            obsDataBuilder = obsDataBuilder.withFoi(BigId.fromLong(idScope, foiId));
+                        }
+
+                        Instant phenomenonTime = UtcJdbcTime.getInstant(resultSet, String.valueOf(PHENOMENON_TIME));
+                        if (phenomenonTime != null)
+                            obsDataBuilder = obsDataBuilder.withPhenomenonTime(phenomenonTime);
+                        Instant resultTime = UtcJdbcTime.getInstant(resultSet, String.valueOf(RESULT_TIME));
+                        if (resultTime != null)
+                            obsDataBuilder = obsDataBuilder.withResultTime(resultTime);
+
+                        // get datastream schema from datastreamId
+                        IDataStreamInfo dataStreamInfo = getDataStreamInfo(dataStreamId);
+                        if (dataStreamInfo == null || dataStreamInfo.getRecordStructure() == null) {
+                            logger.debug("Returning null for observation {} because datastream {} is no longer present",
+                                    key, dataStreamId);
+                            return null;
+                        }
+                        DataBlock dataBlock = SerializerUtils.readDataBlockFromJson(dataStreamInfo.getRecordStructure(), resultSet.getString(String.valueOf(RESULT)));
+                        return obsDataBuilder.withResult(dataBlock).build();
+                    } else {
+                        return null;
                     }
-
-                    Instant phenomenonTime = UtcJdbcTime.getInstant(resultSet, String.valueOf(PHENOMENON_TIME));
-                    if (phenomenonTime != null)
-                        obsDataBuilder = obsDataBuilder.withPhenomenonTime(phenomenonTime);
-                    Instant resultTime = UtcJdbcTime.getInstant(resultSet, String.valueOf(RESULT_TIME));
-                    if (resultTime != null)
-                        obsDataBuilder = obsDataBuilder.withResultTime(resultTime);
-
-                    // get datastream schema from datastreamId
-                    IDataStreamInfo dataStreamInfo = getDataStreamInfo(dataStreamId);
-                    DataBlock dataBlock = SerializerUtils.readDataBlockFromJson(dataStreamInfo.getRecordStructure(), resultSet.getString(String.valueOf(RESULT)));
-                    return obsDataBuilder.withResult(dataBlock).build();
-                } else {
-                    return null;
                 }
             }
         } catch (SQLException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    protected Connection openReadConnection() {
+        return this.connectionManager.getConnection();
     }
 
 
@@ -775,6 +802,8 @@ public class PostgisObsStoreImpl extends PostgisStore<QueryBuilderObsStore> impl
                 }
 
                 IDataStreamInfo dataStreamInfo = getDataStreamInfo(obs.getDataStreamID());
+                if (dataStreamInfo == null || dataStreamInfo.getRecordStructure() == null)
+                    throw new IllegalStateException("Unknown datastream with ID: " + obs.getDataStreamID());
                 String serializedBlock = SerializerUtils.writeDataBlockToJson(
                         dataStreamInfo.getRecordStructure(),
                         dataStreamInfo.getRecordEncoding(),

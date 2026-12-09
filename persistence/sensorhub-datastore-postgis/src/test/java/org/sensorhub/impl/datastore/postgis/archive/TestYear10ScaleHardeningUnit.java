@@ -19,13 +19,19 @@ import org.vast.swe.SWEHelper;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.Statement;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -942,5 +948,158 @@ public class TestYear10ScaleHardeningUnit {
                 UUID.randomUUID(), profile, windowStart, windowEnd,
                 root.relativize(object), ArchiveExporter.sha256(object),
                 rows.size(), minId, maxId, "SEALED", true);
+    }
+
+    @Test
+    public void dirtyDateTrackingSweepsTouchedHistoricalDatesAndThrottlesFullWalkToSevenDays() throws Exception {
+        assertEquals(Duration.ofDays(7), ArchiveCompactionManager.DEFAULT_FULL_PARTIAL_SWEEP_INTERVAL);
+
+        Path root = temporary.newFolder("dirty-date-sweep-root").toPath();
+        Path duckTmp = temporary.getRoot().toPath().resolve("dirty-date-sweep-ducktmp");
+        TieredArchiveConfig config = testArchiveConfig(root, duckTmp, 2, 128);
+        ParquetArchiveReader reader = new ParquetArchiveReader(root, config);
+
+        // Minimal mock JDBC connection where hasActiveExportingJobs() and isGenerationRegistered() return false
+        // (both queries execute `SELECT 1 ...` and return `resultSet.next()`).
+        ResultSet falseRs = (ResultSet) Proxy.newProxyInstance(
+                ResultSet.class.getClassLoader(),
+                new Class<?>[]{ResultSet.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "next", "getBoolean" -> false;
+                    case "close" -> null;
+                    default -> null;
+                });
+        PreparedStatement mockPs = (PreparedStatement) Proxy.newProxyInstance(
+                PreparedStatement.class.getClassLoader(),
+                new Class<?>[]{PreparedStatement.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "executeQuery" -> falseRs;
+                    case "close", "setString", "setInt", "setObject" -> null;
+                    default -> null;
+                });
+        Connection mockConn = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[]{Connection.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "prepareStatement" -> mockPs;
+                    case "close", "setReadOnly" -> null;
+                    default -> null;
+                });
+        ArchiveCatalog stubCatalog = new ArchiveCatalog(() -> mockConn, "obs", 4, config);
+        ArchiveCompactionManager manager = new ArchiveCompactionManager(
+                stubCatalog, reader, config, 4, "obs", "obs_datastreams", null);
+
+        Instant t0 = Instant.parse("2026-09-20T12:00:00Z");
+        Path obsRoot = root.resolve("datasets/observations");
+        Files.createDirectories(obsRoot);
+
+        // 1. Initial full-tree sweep at t0 records lastFullPartialSweepAt = t0.
+        assertEquals(0, manager.sweepStaleUnregisteredPartials(t0, new java.util.LinkedHashSet<>(), false, true));
+        assertEquals(1L, manager.getFullPartialSweepCountForTesting());
+        assertEquals(t0, manager.getLastFullPartialSweepAt());
+
+        // 2. Plant stale partials in:
+        //    (a) a dirty historical date (2023-07-15),
+        //    (b) an untouched historical date (2022-01-10),
+        //    (c) a dirty date with a FRESH (< 2h) partial (2024-04-02).
+        LocalDate dirtyStaleDate = LocalDate.parse("2023-07-15");
+        LocalDate untouchedHistDate = LocalDate.parse("2022-01-10");
+        LocalDate dirtyFreshDate = LocalDate.parse("2024-04-02");
+        Path dirtyStaleDir = obsRoot.resolve("date=" + dirtyStaleDate + "/profile=RAW_EVENTS");
+        Path untouchedHistDir = obsRoot.resolve("date=" + untouchedHistDate + "/profile=RAW_EVENTS");
+        Path dirtyFreshDir = obsRoot.resolve("date=" + dirtyFreshDate + "/profile=RAW_EVENTS");
+        Files.createDirectories(dirtyStaleDir);
+        Files.createDirectories(untouchedHistDir);
+        Files.createDirectories(dirtyFreshDir);
+
+        Instant t6h = t0.plus(6, ChronoUnit.HOURS);
+        Path dirtyStalePartial = dirtyStaleDir.resolve("generation-" + UUID.randomUUID() + ".parquet.partial");
+        Path untouchedHistPartial = untouchedHistDir.resolve("generation-" + UUID.randomUUID() + ".parquet.partial");
+        Path dirtyFreshPartial = dirtyFreshDir.resolve("generation-" + UUID.randomUUID() + ".parquet.partial");
+        Files.writeString(dirtyStalePartial, "stale-dirty");
+        Files.writeString(untouchedHistPartial, "stale-untouched");
+        Files.writeString(dirtyFreshPartial, "fresh-dirty");
+        Files.setLastModifiedTime(dirtyStalePartial, FileTime.from(t6h.minus(3, ChronoUnit.HOURS)));
+        Files.setLastModifiedTime(untouchedHistPartial, FileTime.from(t6h.minus(3, ChronoUnit.HOURS)));
+        Files.setLastModifiedTime(dirtyFreshPartial, FileTime.from(t6h.minus(30, ChronoUnit.MINUTES)));
+
+        manager.markDirtyDate(dirtyStaleDate);
+        manager.markDirtyDate(dirtyFreshDate);
+        assertTrue(manager.getTrackedDirtyDatesForTesting().contains(dirtyStaleDate));
+        assertTrue(manager.getTrackedDirtyDatesForTesting().contains(dirtyFreshDate));
+
+        // 3. Routine tick at t0 + 6h MUST stay targeted (no 6h full-tree walk!), sweep dirtyStaleDate,
+        //    preserve untouchedHistDate, and keep dirtyFreshDate tracked until its partial ages >= 2h.
+        assertEquals(1, manager.sweepStaleUnregisteredPartials(t6h, new java.util.LinkedHashSet<>(), false, true));
+        assertEquals("Routine tick at t0 + 6h must NOT trigger a full-tree sweep under 7-day default",
+                1L, manager.getFullPartialSweepCountForTesting());
+        assertEquals(1L, manager.getTargetedPartialSweepCountForTesting());
+        assertFalse("Dirty historical date stale partial must be removed by targeted sweep",
+                Files.exists(dirtyStalePartial));
+        assertFalse("Cleanly swept dirty date must be cleared from tracked dirty set",
+                manager.getTrackedDirtyDatesForTesting().contains(dirtyStaleDate));
+        assertTrue("Fresh (< 2h) partial in dirty date must not be deleted prematurely",
+                Files.exists(dirtyFreshPartial));
+        assertTrue("Dirty date with remaining fresh partial must stay tracked for a later targeted sweep",
+                manager.getTrackedDirtyDatesForTesting().contains(dirtyFreshDate));
+        assertTrue("Untouched historical date must not be walked before 7-day interval",
+                Files.exists(untouchedHistPartial));
+
+        // 4. Two hours later (t0 + 8h), targeted sweep cleans the now-stale partial in dirtyFreshDate and clears it.
+        Instant t8h = t0.plus(8, ChronoUnit.HOURS);
+        assertEquals(1, manager.sweepStaleUnregisteredPartials(t8h, new java.util.LinkedHashSet<>(), false, true));
+        assertEquals(1L, manager.getFullPartialSweepCountForTesting());
+        assertEquals(2L, manager.getTargetedPartialSweepCountForTesting());
+        assertFalse("Previously fresh partial must be swept once >= 2h old via retained dirty date",
+                Files.exists(dirtyFreshPartial));
+        assertFalse("Dirty date must be cleared once all partials are removed",
+                manager.getTrackedDirtyDatesForTesting().contains(dirtyFreshDate));
+        assertTrue("Untouched historical date still untouched at t0 + 8h", Files.exists(untouchedHistPartial));
+
+        // 5. At t0 + 6 days, routine tick STILL stays targeted (full sweep interval is 7 days).
+        Instant t6d = t0.plus(6, ChronoUnit.DAYS);
+        assertEquals(0, manager.sweepStaleUnregisteredPartials(t6d, new java.util.LinkedHashSet<>(), false, true));
+        assertEquals("Routine tick at t0 + 6d must remain targeted under 7-day interval",
+                1L, manager.getFullPartialSweepCountForTesting());
+        assertEquals(3L, manager.getTargetedPartialSweepCountForTesting());
+        assertTrue("Untouched historical date still untouched at t0 + 6d", Files.exists(untouchedHistPartial));
+
+        // 6. Explicit forceFullTree = true still cleans untouched historical partitions on demand.
+        Path forcedHistDir = obsRoot.resolve("date=2021-05-05/profile=RAW_EVENTS");
+        Files.createDirectories(forcedHistDir);
+        Path forcedHistPartial = forcedHistDir.resolve("generation-" + UUID.randomUUID() + ".parquet.partial");
+        Files.writeString(forcedHistPartial, "stale-forced");
+        Files.setLastModifiedTime(forcedHistPartial, FileTime.from(t6d.minus(4, ChronoUnit.HOURS)));
+        assertEquals(2, manager.sweepStaleUnregisteredPartials(t6d, new java.util.LinkedHashSet<>(), true, true));
+        assertEquals(2L, manager.getFullPartialSweepCountForTesting());
+        assertEquals(t6d, manager.getLastFullPartialSweepAt());
+        assertFalse(Files.exists(untouchedHistPartial));
+        assertFalse(Files.exists(forcedHistPartial));
+
+        // 7. Weekly interval from t6d triggers automatically at t6d + 7d.
+        Path weeklyHistDir = obsRoot.resolve("date=2020-02-02/profile=RAW_EVENTS");
+        Files.createDirectories(weeklyHistDir);
+        Path weeklyHistPartial = weeklyHistDir.resolve("generation-" + UUID.randomUUID() + ".parquet.partial");
+        Files.writeString(weeklyHistPartial, "stale-weekly");
+        Instant tWeekly = t6d.plus(7, ChronoUnit.DAYS);
+        Files.setLastModifiedTime(weeklyHistPartial, FileTime.from(tWeekly.minus(4, ChronoUnit.HOURS)));
+        assertEquals(1, manager.sweepStaleUnregisteredPartials(tWeekly, new java.util.LinkedHashSet<>(), false, true));
+        assertEquals(3L, manager.getFullPartialSweepCountForTesting());
+        assertEquals(tWeekly, manager.getLastFullPartialSweepAt());
+        assertFalse(Files.exists(weeklyHistPartial));
+
+        // 8. Dirty-date tracker stays strictly bounded to MAX_TRACKED_DIRTY_DATES.
+        LocalDate baseDate = LocalDate.parse("2020-01-01");
+        int totalInserted = ArchiveCompactionManager.MAX_TRACKED_DIRTY_DATES + 50;
+        for (int i = 0; i < totalInserted; i++) {
+            manager.markDirtyDate(baseDate.plusDays(i));
+        }
+        Set<LocalDate> tracked = manager.getTrackedDirtyDatesForTesting();
+        assertEquals("Dirty-date tracker must enforce bounded LRU cap",
+                ArchiveCompactionManager.MAX_TRACKED_DIRTY_DATES, tracked.size());
+        assertFalse("Oldest evicted date must not remain in bounded dirty-date set",
+                tracked.contains(baseDate));
+        assertTrue("Most recently marked date must be retained",
+                tracked.contains(baseDate.plusDays(totalInserted - 1)));
     }
 }

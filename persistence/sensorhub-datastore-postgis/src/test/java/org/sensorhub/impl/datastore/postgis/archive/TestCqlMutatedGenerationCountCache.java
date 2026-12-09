@@ -890,4 +890,77 @@ public class TestCqlMutatedGenerationCountCache {
             Instant phenomenonTime,
             Instant resultTime,
             String resultJson) {}
+
+    @Test
+    public void boundaryCqlCountDoesNotBlockBehindStageSealingWhileWideCountStaysBackgroundCapped() throws Exception {
+        assertEquals("cold-count", ParquetArchiveReader.cqlCountOperationName(1));
+        assertEquals("cold-count", ParquetArchiveReader.cqlCountOperationName(
+                ParquetArchiveReader.BOUNDARY_CQL_COUNT_INTERACTIVE_THRESHOLD));
+        assertEquals("cold-cql-count", ParquetArchiveReader.cqlCountOperationName(
+                ParquetArchiveReader.BOUNDARY_CQL_COUNT_INTERACTIVE_THRESHOLD + 1));
+        assertEquals("cold-count", ParquetArchiveReader.cqlIdCountOperationName(2, 16));
+        assertEquals("cold-cql-id-count", ParquetArchiveReader.cqlIdCountOperationName(
+                ParquetArchiveReader.BOUNDARY_CQL_COUNT_INTERACTIVE_THRESHOLD + 1, 16));
+        assertEquals("cold-cql-id-count", ParquetArchiveReader.cqlIdCountOperationName(
+                1, ParquetArchiveReader.BOUNDARY_CQL_ID_COUNT_INTERACTIVE_MAX_IDS + 1));
+
+        Path root = temporary.newFolder("seal-boundary-count-root").toPath();
+        Path duckTmp = temporary.getRoot().toPath().resolve("seal-boundary-count-ducktmp");
+        TieredArchiveConfig config = singleSessionConfig(root, duckTmp);
+        config.duckDbMaximumConcurrentSessions = 2;
+        config.duckDbSessionAcquireTimeoutSeconds = 1;
+        ParquetArchiveReader reader = new ParquetArchiveReader(root, config);
+
+        Instant baseStart = Instant.parse("2026-11-18T00:00:00Z");
+        List<ArchiveGeneration> allSix = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            Instant ws = baseStart.plusSeconds(i * 1_800L);
+            Instant we = ws.plusSeconds(1_800L);
+            long idBase = (i + 1L) * 100L;
+            List<FixtureRow> rows = List.of(
+                    new FixtureRow(idBase + 1L, 10L, ws.plusSeconds(10L), ws.plusSeconds(11L),
+                            "{\"gammaAlarm\":true,\"neutronAlarm\":false,\"maxGamma\":120}"),
+                    new FixtureRow(idBase + 2L, 10L, ws.plusSeconds(20L), ws.plusSeconds(21L),
+                            "{\"gammaAlarm\":false,\"neutronAlarm\":false,\"maxGamma\":12}"));
+            allSix.add(writeParquetGeneration(
+                    root, "datasets/observations/date=2026-11-18/seal-gen-" + i + ".parquet", ws, we, rows));
+        }
+
+        ObsFilter gammaAlarmFilter = new ObsFilter.Builder()
+                .withDataStreams(BigId.fromLong(4, 10L))
+                .withCQLFilter("gammaAlarm = true")
+                .build();
+
+        // Simulate HH:05/HH:35 stage sealing holding slot #1 across export, activation-stage, and parity-verify.
+        for (String sealOp : new String[]{"export", "activation-stage", "parity-verify"}) {
+            try (DuckDbResourcePolicy.Session sealing = "export".equals(sealOp)
+                    ? DuckDbResourcePolicy.openFileBacked(config, sealOp)
+                    : DuckDbResourcePolicy.open(config, sealOp)) {
+                assertNotEquals(null, sealing.connection());
+                // Boundary count (2 uncached generations remaining after PostgreSQL summary counters)
+                // must acquire interactive permit #2 immediately without blocking behind stage sealing.
+                List<ArchiveGeneration> boundaryPair = allSix.subList(0, 2);
+                ObsFilter uniqueFilter = new ObsFilter.Builder()
+                        .withDataStreams(BigId.fromLong(4, 10L))
+                        .withPhenomenonTimeDuring(
+                                baseStart.plusSeconds("export".equals(sealOp) ? 1L : "activation-stage".equals(sealOp) ? 2L : 3L),
+                                baseStart.plusSeconds(3_600L))
+                        .withCQLFilter("gammaAlarm = true")
+                        .build();
+                assertEquals("Boundary count must succeed immediately during " + sealOp,
+                        2L, reader.countCql(boundaryPair, uniqueFilter, Set.of(10L), null, Set.of()));
+            }
+        }
+
+        // Contrast: a wide unsummarized CQL count (> 4 uncached generations) must STILL classify as
+        // background cold-cql-count and defer while export holds slot #1, preserving #18/#24 isolation.
+        try (DuckDbResourcePolicy.Session exporting = DuckDbResourcePolicy.openFileBacked(config, "export")) {
+            assertNotEquals(null, exporting.connection());
+            IllegalStateException wideBlocked = org.junit.Assert.assertThrows(
+                    IllegalStateException.class,
+                    () -> reader.countCql(allSix, gammaAlarmFilter, Set.of(10L), null, Set.of()));
+            assertTrue("Wide unsummarized count must remain background-capped during export: " + wideBlocked,
+                    wideBlocked.getCause() instanceof java.sql.SQLTransientException);
+        }
+    }
 }

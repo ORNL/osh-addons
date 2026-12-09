@@ -77,7 +77,8 @@ public final class ArchiveCompactionManager {
     private static final long MAX_COMPACTION_CYCLE_NANOS = TimeUnit.SECONDS.toNanos(40);
     private static final int SOURCE_READ_CHUNK_ROWS = 50_000;
     private static final Duration STALE_PARTIAL_MIN_AGE = Duration.ofHours(2);
-    public static final Duration DEFAULT_FULL_PARTIAL_SWEEP_INTERVAL = Duration.ofHours(6);
+    public static final Duration DEFAULT_FULL_PARTIAL_SWEEP_INTERVAL = Duration.ofDays(7);
+    public static final int MAX_TRACKED_DIRTY_DATES = 512;
     private static final Pattern ARCHIVE_PARTIAL_FILE_PATTERN = Pattern.compile(
             "^generation-([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})" +
                     "\\.(?:parquet|schemas\\.json\\.gz|manifest\\.json)\\.partial.*$");
@@ -95,6 +96,9 @@ public final class ArchiveCompactionManager {
     private volatile Duration fullPartialSweepInterval = DEFAULT_FULL_PARTIAL_SWEEP_INTERVAL;
     private final java.util.concurrent.atomic.AtomicLong fullPartialSweepCount = new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.atomic.AtomicLong targetedPartialSweepCount = new java.util.concurrent.atomic.AtomicLong();
+    private final Object dirtyDatesLock = new Object();
+    private final java.util.concurrent.atomic.AtomicLong dirtyDateSequence = new java.util.concurrent.atomic.AtomicLong();
+    private final LinkedHashMap<LocalDate, Long> dirtyDates = new LinkedHashMap<>(64, 0.75f, true);
 
     public record CompactionCycleSummary(
             int daysCompacted,
@@ -925,6 +929,7 @@ public final class ArchiveCompactionManager {
             ProfileTargetSpec spec,
             PartAccumulator acc,
             List<Path> rollbackPaths) throws Exception {
+        markDirtyDate(spec.directoryDate());
         Path directory = root.resolve("datasets/observations/date=" + spec.directoryDate())
                 .resolve("profile=" + ArchiveExporter.safePathComponent(spec.targetProfile()));
         ArchivePathPolicy.prepareDirectory(root, directory);
@@ -1562,6 +1567,9 @@ public final class ArchiveCompactionManager {
                     if (target != null) {
                         if (target.getParent() != null)
                             allParentDirs.add(target.getParent());
+                        LocalDate unlinkedDate = extractDatePartitionFromPath(target);
+                        if (unlinkedDate != null)
+                            markDirtyDate(unlinkedDate);
                         Files.deleteIfExists(target);
                     }
                 } catch (IOException | RuntimeException ioError) {
@@ -1657,6 +1665,76 @@ public final class ArchiveCompactionManager {
         this.fullPartialSweepInterval = Objects.requireNonNull(interval, "interval");
     }
 
+    /**
+     * Records a UTC archive date partition touched by an active export,
+     * compaction, or generation unlink so routine targeted partial sweeps clean
+     * any orphaned {@code .partial} files in that partition without walking the
+     * entire multi-year archive tree.
+     */
+    public void markDirtyDate(LocalDate utcDate) {
+        if (utcDate == null)
+            return;
+        long token = dirtyDateSequence.incrementAndGet();
+        synchronized (dirtyDatesLock) {
+            dirtyDates.put(utcDate, token);
+            while (dirtyDates.size() > MAX_TRACKED_DIRTY_DATES) {
+                var eldest = dirtyDates.entrySet().iterator();
+                if (eldest.hasNext()) {
+                    eldest.next();
+                    eldest.remove();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    public void markDirtyDate(Instant timestamp) {
+        if (timestamp == null)
+            return;
+        markDirtyDate(LocalDate.ofInstant(timestamp, ZoneOffset.UTC));
+    }
+
+    Set<LocalDate> getTrackedDirtyDatesForTesting() {
+        synchronized (dirtyDatesLock) {
+            return Set.copyOf(dirtyDates.keySet());
+        }
+    }
+
+    private Map<LocalDate, Long> snapshotDirtyDates() {
+        synchronized (dirtyDatesLock) {
+            if (dirtyDates.isEmpty())
+                return Map.of();
+            return new LinkedHashMap<>(dirtyDates);
+        }
+    }
+
+    private void clearDirtyDateIfUnchanged(LocalDate date, long expectedToken) {
+        if (date == null)
+            return;
+        synchronized (dirtyDatesLock) {
+            Long current = dirtyDates.get(date);
+            if (current != null && current.longValue() == expectedToken) {
+                dirtyDates.remove(date);
+            }
+        }
+    }
+
+    private static LocalDate extractDatePartitionFromPath(Path path) {
+        if (path == null)
+            return null;
+        for (Path component : path) {
+            String name = component.toString();
+            if (name.startsWith("date=") && name.length() == 15) {
+                try {
+                    return LocalDate.parse(name.substring(5));
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
+        return null;
+    }
+
     public Instant getLastFullPartialSweepAt() {
         return lastFullPartialSweepAt;
     }
@@ -1703,6 +1781,8 @@ public final class ArchiveCompactionManager {
         Instant staleCutoff = now.minus(STALE_PARTIAL_MIN_AGE);
         int removed = 0;
         Map<UUID, Boolean> registrationCache = new HashMap<>();
+        Map<LocalDate, Long> dirtySnapshot = snapshotDirtyDates();
+        Set<LocalDate> datesWithRemainingPartials = new HashSet<>();
         try {
             Path realRoot = root.toRealPath();
             Path realObsDir = observationsDir.toRealPath();
@@ -1728,8 +1808,12 @@ public final class ArchiveCompactionManager {
                     Matcher m = ARCHIVE_PARTIAL_FILE_PATTERN.matcher(fileName);
                     if (!m.matches())
                         return FileVisitResult.CONTINUE;
-                    if (attrs.lastModifiedTime().toInstant().isAfter(staleCutoff))
+                    if (attrs.lastModifiedTime().toInstant().isAfter(staleCutoff)) {
+                        LocalDate fileDate = extractDatePartitionFromPath(file);
+                        if (fileDate != null)
+                            datesWithRemainingPartials.add(fileDate);
                         return FileVisitResult.CONTINUE;
+                    }
                     UUID genId = UUID.fromString(m.group(1));
                     boolean registered = registrationCache.computeIfAbsent(genId, id -> {
                         try {
@@ -1738,8 +1822,12 @@ public final class ArchiveCompactionManager {
                             return true; // fail closed when catalog check fails
                         }
                     });
-                    if (registered)
+                    if (registered) {
+                        LocalDate fileDate = extractDatePartitionFromPath(file);
+                        if (fileDate != null)
+                            datesWithRemainingPartials.add(fileDate);
                         return FileVisitResult.CONTINUE;
+                    }
                     try {
                         if (Files.deleteIfExists(file)) {
                             removedCount[0]++;
@@ -1747,6 +1835,9 @@ public final class ArchiveCompactionManager {
                                 touchedProfileDirs.add(file.getParent());
                         }
                     } catch (IOException | RuntimeException ignored) {
+                        LocalDate fileDate = extractDatePartitionFromPath(file);
+                        if (fileDate != null)
+                            datesWithRemainingPartials.add(fileDate);
                     }
                     return FileVisitResult.CONTINUE;
                 }
@@ -1761,16 +1852,26 @@ public final class ArchiveCompactionManager {
                 Files.walkFileTree(realObsDir, Collections.emptySet(), 3, visitor);
                 lastFullPartialSweepAt = now;
                 fullPartialSweepCount.incrementAndGet();
+                for (Map.Entry<LocalDate, Long> dirtyEntry : dirtySnapshot.entrySet()) {
+                    if (!datesWithRemainingPartials.contains(dirtyEntry.getKey())) {
+                        clearDirtyDateIfUnchanged(dirtyEntry.getKey(), dirtyEntry.getValue());
+                    }
+                }
             } else {
                 // Startup and routine lifecycle ticks sweep only today's and yesterday's UTC
-                // date partitions plus any profile directories touched by unlinked generations
-                // in this cycle, avoiding a 3,652-directory full-tree walk outside the
-                // throttled background reconciliation window.
+                // date partitions, any dirty dates touched by exports/compactions/unlinks, and
+                // any profile directories touched by unlinked generations in this cycle,
+                // avoiding a 3,652-directory full-tree walk across WSL 2 9p outside the
+                // weekly reconciliation window.
                 targetedPartialSweepCount.incrementAndGet();
                 LocalDate today = LocalDate.ofInstant(now, ZoneOffset.UTC);
                 LocalDate yesterday = today.minusDays(1);
-                List<Path> sweptDateDirs = new ArrayList<>(2);
-                for (LocalDate date : List.of(today, yesterday)) {
+                Set<LocalDate> targetDates = new LinkedHashSet<>(2 + dirtySnapshot.size());
+                targetDates.add(today);
+                targetDates.add(yesterday);
+                targetDates.addAll(dirtySnapshot.keySet());
+                List<Path> sweptDateDirs = new ArrayList<>(targetDates.size());
+                for (LocalDate date : targetDates) {
                     Path dateDir = realObsDir.resolve("date=" + date);
                     if (Files.isDirectory(dateDir, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(dateDir)) {
                         Path realDateDir = dateDir.toRealPath();
@@ -1778,6 +1879,10 @@ public final class ArchiveCompactionManager {
                             Files.walkFileTree(realDateDir, Collections.emptySet(), 2, visitor);
                             sweptDateDirs.add(realDateDir);
                         }
+                    }
+                    Long dirtyToken = dirtySnapshot.get(date);
+                    if (dirtyToken != null && !datesWithRemainingPartials.contains(date)) {
+                        clearDirtyDateIfUnchanged(date, dirtyToken);
                     }
                 }
                 if (touchedProfileDirs != null && !touchedProfileDirs.isEmpty()) {

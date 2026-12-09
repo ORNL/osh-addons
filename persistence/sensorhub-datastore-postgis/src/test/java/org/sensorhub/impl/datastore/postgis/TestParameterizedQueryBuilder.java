@@ -904,6 +904,64 @@ public class TestParameterizedQueryBuilder {
                 latestExecSql.contains("cmdstatus.executionTime DESC"));
     }
 
+    @Test
+    public void testCommandStatusResultTextQueryOmitsMaterializedCteAndBrinIndexDdlIsIdempotent() {
+        QueryBuilderCommandStatusStore defaultBuilder = new QueryBuilderCommandStatusStore();
+        assertEquals(
+                "CREATE INDEX IF NOT EXISTS commandstatus_reporttime_brin_idx ON commandstatus " +
+                        "USING brin (reporttime) WITH (pages_per_range = 32)",
+                defaultBuilder.createReportTimeBrinIndexQuery());
+
+        QueryBuilderCommandStatusStore customBuilder = new QueryBuilderCommandStatusStore("cmdstatus") {};
+        assertEquals(
+                "CREATE INDEX IF NOT EXISTS cmdstatus_reporttime_brin_idx ON cmdstatus " +
+                        "USING brin (reporttime) WITH (pages_per_range = 32)",
+                customBuilder.createReportTimeBrinIndexQuery());
+
+        customBuilder.linkTo((org.sensorhub.api.datastore.command.ICommandStreamStore) Proxy.newProxyInstance(
+                org.sensorhub.api.datastore.command.ICommandStreamStore.class.getClassLoader(),
+                new Class<?>[]{org.sensorhub.api.datastore.command.ICommandStreamStore.class},
+                (proxy, method, arguments) -> {
+                    if ("getDatastoreName".equals(method.getName()))
+                        return "cmdstreams";
+                    throw new UnsupportedOperationException(method.getName());
+                }));
+        customBuilder.linkTo((org.sensorhub.api.datastore.command.ICommandStore) Proxy.newProxyInstance(
+                org.sensorhub.api.datastore.command.ICommandStore.class.getClassLoader(),
+                new Class<?>[]{org.sensorhub.api.datastore.command.ICommandStore.class},
+                (proxy, method, arguments) -> {
+                    if ("getDatastoreName".equals(method.getName()))
+                        return "cmd";
+                    throw new UnsupportedOperationException(method.getName());
+                }));
+
+        Instant t1 = Instant.parse("2026-01-01T00:00:00Z");
+        Instant t2 = Instant.parse("2026-01-31T00:00:00Z");
+        CommandStatusFilter filter = new CommandStatusFilter.Builder()
+                .withStatus(ICommandStatus.CommandStatusCode.COMPLETED)
+                .withReportTimeDuring(t1, t2)
+                .withCommands(new org.sensorhub.api.datastore.command.CommandFilter.Builder()
+                        .withCommandStreams(BigId.fromLong(1, 42L))
+                        .withIssueTimeDuring(t1, t2)
+                        .build())
+                .build();
+        ParameterizedQuery resultTextQuery = customBuilder.createParameterizedSelectEntriesMatchingResultTextQuery(
+                filter, "%M%S%C%U%", true, 250L);
+        org.junit.Assert.assertNotNull(resultTextQuery);
+        String sql = resultTextQuery.sql();
+        assertFalse("Result-text pushdown must NOT emit AS MATERIALIZED CTE (prevents PG temp-disk spill): " + sql,
+                sql.toUpperCase(java.util.Locale.ROOT).contains("MATERIALIZED"));
+        assertTrue("Result-text pushdown must use direct INNER JOIN against command table: " + sql,
+                sql.contains("FROM cmdstatus cs INNER JOIN cmd c ON c.id = cs.commandID"));
+        assertTrue("Result-text pushdown must keep COLLATE \"C\" ILIKE ?: " + sql,
+                sql.contains("(cs.result::text COLLATE \"C\") ILIKE ?"));
+        assertTrue("Result-text pushdown must apply reportTime range predicate for BRIN pruning: " + sql,
+                sql.contains("cs.reportTime BETWEEN ?::timestamp AND ?::timestamp"));
+        assertTrue("Result-text pushdown must preserve newest-first ordering and LIMIT: " + sql,
+                sql.endsWith("ORDER BY cs.reportTime DESC, cs.id DESC LIMIT ?"));
+        assertPlaceholderCountMatchesParams(resultTextQuery);
+    }
+
     private static final class ExposedSelectFoiFilterQuery extends SelectFoiFilterQuery {
         ExposedSelectFoiFilterQuery(String tableName, SelectFilterQueryGenerator gen) {
             super(tableName, gen);

@@ -488,7 +488,8 @@ public class PostgisDataStreamStoreImpl extends PostgisStore<QueryBuilderDataStr
                     cache.invalidate(key.getInternalID().getIdAsLong());
                     return data;
                 } else {
-                    throw new RuntimeException("Cannot remove IDataStreamInfo " + data.getOutputName());
+                    throw new RuntimeException("Cannot remove IDataStreamInfo " +
+                            (data == null ? key.getInternalID() : data.getOutputName()));
                 }
             }
         } catch (SQLException e) {

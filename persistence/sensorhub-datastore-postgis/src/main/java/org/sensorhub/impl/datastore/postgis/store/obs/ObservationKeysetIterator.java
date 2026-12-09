@@ -28,6 +28,7 @@ import java.util.Iterator;
 import java.util.NoSuchElementException;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Bounded observation iterator using a stable {@code (phenomenontime,id)}
@@ -37,7 +38,7 @@ import java.util.function.Predicate;
  */
 final class ObservationKeysetIterator<T> implements Iterator<T>, AutoCloseable {
     private final ParameterizedQuery query;
-    private final ConnectionManager connections;
+    private final Supplier<Connection> connectionSupplier;
     private final int maxPageSize;
     private int currentPageSize;
     private final long resultLimit;
@@ -62,7 +63,7 @@ final class ObservationKeysetIterator<T> implements Iterator<T>, AutoCloseable {
                               Function<ResultSet, T> parser,
                               Predicate<T> predicate,
                               boolean predicateRequiresPostFiltering) {
-        this(query, connections, pageSize, pageSize, resultLimit, descending,
+        this(query, connections::getConnection, pageSize, pageSize, resultLimit, descending,
                 parser, predicate, predicateRequiresPostFiltering);
     }
 
@@ -75,12 +76,25 @@ final class ObservationKeysetIterator<T> implements Iterator<T>, AutoCloseable {
                               Function<ResultSet, T> parser,
                               Predicate<T> predicate,
                               boolean predicateRequiresPostFiltering) {
+        this(query, connections::getConnection, initialPageSize, maxPageSize, resultLimit, descending,
+                parser, predicate, predicateRequiresPostFiltering);
+    }
+
+    ObservationKeysetIterator(ParameterizedQuery query,
+                              Supplier<Connection> connectionSupplier,
+                              int initialPageSize,
+                              int maxPageSize,
+                              long resultLimit,
+                              boolean descending,
+                              Function<ResultSet, T> parser,
+                              Predicate<T> predicate,
+                              boolean predicateRequiresPostFiltering) {
         if (initialPageSize <= 0 || maxPageSize <= 0)
             throw new IllegalArgumentException("Observation page size must be positive");
         if (resultLimit < 0)
             throw new IllegalArgumentException("Observation result limit cannot be negative");
         this.query = query;
-        this.connections = connections;
+        this.connectionSupplier = connectionSupplier;
         this.maxPageSize = maxPageSize;
         this.currentPageSize = Math.min(initialPageSize, maxPageSize);
         this.resultLimit = resultLimit;
@@ -126,7 +140,7 @@ final class ObservationKeysetIterator<T> implements Iterator<T>, AutoCloseable {
         String pageSql = pageSql(query.sql(), hasContinuation, lastPhenomenonTime,
                 descending);
         int fetched = 0;
-        try (Connection connection = connections.getConnection();
+        try (Connection connection = connectionSupplier.get();
              PreparedStatement statement = connection.prepareStatement(pageSql)) {
             connection.setReadOnly(true);
             disableGenericPlanPromotion(statement);
@@ -149,7 +163,7 @@ final class ObservationKeysetIterator<T> implements Iterator<T>, AutoCloseable {
                     lastId = result.getLong("id");
                     hasContinuation = true;
                     T value = parser.apply(result);
-                    if (predicate.test(value)) {
+                    if (value != null && predicate.test(value)) {
                         ready.addLast(value);
                         accepted++;
                         if (accepted >= resultLimit)

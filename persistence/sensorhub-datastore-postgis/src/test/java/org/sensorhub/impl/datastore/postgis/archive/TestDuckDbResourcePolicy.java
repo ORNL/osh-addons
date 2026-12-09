@@ -971,8 +971,19 @@ public class TestDuckDbResourcePolicy {
 
         assertTrue(DuckDbResourcePolicy.isLifecycleOperation("export"));
         assertTrue(DuckDbResourcePolicy.isLifecycleOperation("export-verify"));
+        assertTrue(DuckDbResourcePolicy.isLifecycleOperation("activation-stage"));
         assertTrue(DuckDbResourcePolicy.isLifecycleOperation("parity-verify"));
         assertTrue(DuckDbResourcePolicy.isLifecycleOperation("hot-delete"));
+
+        // Verify activation-stage (stage-sealing phase) also reserves permit #2 for interactive work.
+        try (DuckDbResourcePolicy.Session activationSession = DuckDbResourcePolicy.open(config, "activation-stage")) {
+            SQLTransientException bgBlockedDuringActivation = assertThrows(SQLTransientException.class,
+                    () -> DuckDbResourcePolicy.open(config, "cold-cql-count"));
+            assertTrue(bgBlockedDuringActivation.getMessage().contains("capacity is busy"));
+            try (DuckDbResourcePolicy.Session interactiveCount = DuckDbResourcePolicy.open(config, "cold-count")) {
+                assertTrue(Files.isDirectory(interactiveCount.operationDirectory()));
+            }
+        }
 
         try (DuckDbResourcePolicy.Session exportSession = DuckDbResourcePolicy.openFileBacked(config, "export")) {
             // While an export holds permit #1, a background count or wide telemetry scan

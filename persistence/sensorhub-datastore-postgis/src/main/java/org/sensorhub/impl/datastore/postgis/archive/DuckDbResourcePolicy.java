@@ -75,6 +75,7 @@ final class DuckDbResourcePolicy {
         return "archive-export".equals(operation)
                 || "export".equals(operation)
                 || "export-verify".equals(operation)
+                || "activation-stage".equals(operation)
                 || "parity-verify".equals(operation)
                 || "hot-delete".equals(operation);
     }
