@@ -356,6 +356,8 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
         liveOnlyDataStreams.remove(dataStreamId);
         immutableDataStreamCache.remove(dataStreamId);
         eventOnlyProfileStreamCache.remove(dataStreamId);
+        liveOverlaySchemas.invalidate(dataStreamId);
+        legacyColdLatestCache.asMap().keySet().removeIf(k -> k.streamId() == dataStreamId);
         dataStreamCacheVersion.incrementAndGet();
         cachedDataStreamSchemas = null;
     }
@@ -364,6 +366,8 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
         liveOnlyDataStreams.clear();
         immutableDataStreamCache.clear();
         eventOnlyProfileStreamCache.clear();
+        liveOverlaySchemas.invalidateAll();
+        legacyColdLatestCache.invalidateAll();
         dataStreamCacheVersion.incrementAndGet();
         cachedDataStreamSchemas = null;
     }
@@ -419,6 +423,8 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
 
     @Override
     protected IDataStreamInfo getDataStreamInfo(BigId dataStreamId) {
+        if (dataStreamId == null)
+            return null;
         Map<Long, IDataStreamInfo> schemas = pinnedDataStreamSchemas.get();
         IDataStreamInfo pinned = schemas == null ? null :
                 schemas.get(dataStreamId.getIdAsLong());
@@ -496,6 +502,8 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
     }
 
     public java.util.Optional<ArchiveGeneration> archiveWindow(Instant start, Instant end, String profile) {
+        if (archiveCompaction != null && start != null)
+            archiveCompaction.markDirtyDate(start);
         return archiveExporter.exportWindow(start, end, profile);
     }
 
@@ -1741,6 +1749,8 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
         Instant minResultTime = minResultTimeBound(filter);
         Map<Long, Instant> hotTimeByStream = new HashMap<>();
         for (Entry<BigId, IObsData> entry : hotEntries) {
+            if (entry == null || entry.getValue() == null || entry.getValue().getDataStreamID() == null)
+                continue;
             long streamId = entry.getValue().getDataStreamID().getIdAsLong();
             if (!dataStreams.contains(streamId))
                 continue;
@@ -1921,8 +1931,11 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                                 try (Stream<Entry<BigId, IObsData>> s = streamColdBasesFromCandidates(
                                         orderedMissing, filter, Long.MAX_VALUE, stillUnresolved, fois, hasMutations,
                                         MutationFilteringIterator.LOOKUP_BATCH_SIZE)) {
-                                    s.forEach(e -> resolvedByStream.put(
-                                            e.getValue().getDataStreamID().getIdAsLong(), e));
+                                    s.forEach(e -> {
+                                        if (e != null && e.getValue() != null && e.getValue().getDataStreamID() != null) {
+                                            resolvedByStream.put(e.getValue().getDataStreamID().getIdAsLong(), e);
+                                        }
+                                    });
                                 }
                                 for (Long streamId : stillUnresolved) {
                                     java.util.Optional<Entry<BigId, IObsData>> val =
@@ -3039,6 +3052,9 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
     private DataBlock decodeArchivedResult(Connection transaction, UUID generationId,
                                            String overlaySchemaJson, ArchivedObservation archived) {
         IDataStreamInfo schema = resolveArchivedSchema(transaction, generationId, overlaySchemaJson, archived);
+        if (schema.getRecordStructure() == null)
+            throw new IllegalStateException("Archived datastream schema has no record structure for datastream "
+                    + archived.dataStreamId());
         decodedArchivedResultCount.incrementAndGet();
         return SerializerUtils.readDataBlockFromJson(schema.getRecordStructure(), archived.resultJson());
     }
@@ -3163,7 +3179,9 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
         // datastreams, rather than the number of archived observations.
         Map<BigId, Entry<BigId, IObsData>> latest;
         try (entries) {
-            latest = entries.collect(Collectors.toMap(
+            latest = entries
+                    .filter(entry -> entry != null && entry.getValue() != null && entry.getValue().getDataStreamID() != null)
+                    .collect(Collectors.toMap(
                     entry -> entry.getValue().getDataStreamID(), Function.identity(), (left, right) -> {
                         Instant leftTime = latestResult ? left.getValue().getResultTime() :
                                 left.getValue().getPhenomenonTime();

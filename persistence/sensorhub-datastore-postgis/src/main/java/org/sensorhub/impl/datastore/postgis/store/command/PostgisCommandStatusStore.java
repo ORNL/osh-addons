@@ -75,18 +75,26 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
     protected void init(PostgisCommandStoreImpl commandStore, String url, String dbName, String login, String password) {
         super.init(url, dbName, login, password, new String[]{
                 queryBuilder.createTableQuery(),
-                queryBuilder.createCommandReportTimeIndexQuery()
+                queryBuilder.createCommandReportTimeIndexQuery(),
+                queryBuilder.createReportTimeBrinIndexQuery()
         });
         // PostgisStore.init runs creation scripts only for new tables. Existing
-        // deployments also need the lookup index after an upgrade.
+        // deployments also need the lookup and constant-size BRIN indexes after an upgrade.
         try (Connection connection = connectionManager.getConnection()) {
-            PostgisUtils.executeQueries(connection, new String[]{queryBuilder.createCommandReportTimeIndexQuery()});
+            ensureLookupIndexes(connection);
         } catch (SQLException error) {
-            throw new IllegalStateException("Cannot create command status lookup index", error);
+            throw new IllegalStateException("Cannot create command status lookup indexes", error);
         }
         this.commandStore = commandStore;
         queryBuilder.linkTo(this.commandStore);
         queryBuilder.linkTo(this.commandStore.getCommandStreams());
+    }
+
+    protected void ensureLookupIndexes(Connection connection) throws SQLException {
+        PostgisUtils.executeQueries(connection, new String[]{
+                queryBuilder.createCommandReportTimeIndexQuery(),
+                queryBuilder.createReportTimeBrinIndexQuery()
+        });
     }
 
     @Override
@@ -148,14 +156,15 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
 
     /**
      * Zero-index SQL pushdown for case- and separator-insensitive alphanumeric
-     * substring search against {@code commandstatus.result::text}. Evaluates the
-     * {@code commandstatus} predicates inside a {@code MATERIALIZED} CTE before
-     * joining {@code command} so PostgreSQL probes {@code cmd_pkey} only for
-     * surviving matches instead of hashing the full command table.
+     * substring search against {@code commandstatus.result::text}. Joins
+     * {@code command} directly without a {@code MATERIALIZED} CTE so PostgreSQL
+     * streams a zero-spill parallel scan (eliminating temp-disk spills on broad
+     * multi-year searches) while projecting {@code command.commandStreamID} for
+     * N+1-free result deserialization.
      *
      * <p>Falls back cleanly to {@link #selectEntries(CommandStatusFilter)} when
      * {@code normalizedAlnumToken} is invalid or when {@code filter} contains
-     * clauses not handled by the materialized fast path.</p>
+     * clauses not handled by the pushdown fast path.</p>
      */
     public Stream<Entry<BigId, ICommandStatus>> selectEntriesMatchingResultText(
             CommandStatusFilter filter,
@@ -183,8 +192,8 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
             logger.debug(query.sql());
         }
         // Use non-cursor mode (fetchSize = 0, keeping autoCommit = true) so
-        // PostgreSQL enables Parallel Seq Scan on the MATERIALIZED CTE instead
-        // of forcing a single-worker server-side portal cursor.
+        // PostgreSQL enables Parallel Seq Scan + top-N heapsort instead of
+        // forcing a single-worker server-side portal cursor.
         CommandStatusCursorIterator iterator = new CommandStatusCursorIterator(
                 this::openCursorConnection,
                 query,
@@ -282,8 +291,8 @@ public class PostgisCommandStatusStore extends PostgisStore<QueryBuilderCommandS
      * <p>Unlike {@link #selectEntriesMatchingResultText}, matching is confined
      * to {@code jsonFieldName} rather than the entire serialized JSON payload,
      * eliminating false-positive matches against unrelated JSON keys and values
-     * (such as {@code occupancyObsId} or {@code inlineRecords}) and avoiding
-     * temp-disk spills from a {@code MATERIALIZED} CTE.</p>
+     * (such as {@code occupancyObsId} or {@code inlineRecords}) while likewise
+     * using a zero-spill direct-join plan without a {@code MATERIALIZED} CTE.</p>
      *
      * <p>Falls back cleanly to {@link #selectEntries(CommandStatusFilter)} when
      * {@code jsonFieldName} or {@code normalizedAlnumToken} is invalid or when

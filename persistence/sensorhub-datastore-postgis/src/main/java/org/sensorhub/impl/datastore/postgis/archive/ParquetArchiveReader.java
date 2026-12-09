@@ -1304,6 +1304,30 @@ public final class ParquetArchiveReader {
     }
 
     public static final int WIDE_RAW_TELEMETRY_GENERATION_THRESHOLD = 96;
+    static final int BOUNDARY_CQL_COUNT_INTERACTIVE_THRESHOLD = 4;
+    static final int BOUNDARY_CQL_ID_COUNT_INTERACTIVE_MAX_IDS = 64;
+
+    /**
+     * Classifies CQL count scans: tiny boundary scans (&lt;= 4 uncached
+     * generations, such as the 1–2 start/end files remaining after PostgreSQL
+     * {@code oscar_archive_schema} summarizes interior generations for Dashboard,
+     * Report, or {@code StatisticsOutput} counts) use the interactive
+     * {@code cold-count} permit so they never block behind active
+     * {@code HH:05}/{@code HH:35} stage-sealing lifecycle permits; wider
+     * unsummarized scans stay background-capped ({@code cold-cql-count}).
+     */
+    static String cqlCountOperationName(int uncachedGenerationCount) {
+        return uncachedGenerationCount <= BOUNDARY_CQL_COUNT_INTERACTIVE_THRESHOLD
+                ? "cold-count"
+                : "cold-cql-count";
+    }
+
+    static String cqlIdCountOperationName(int generationCount, int targetIdCount) {
+        return generationCount <= BOUNDARY_CQL_COUNT_INTERACTIVE_THRESHOLD
+                && targetIdCount <= BOUNDARY_CQL_ID_COUNT_INTERACTIVE_MAX_IDS
+                ? "cold-count"
+                : "cold-cql-id-count";
+    }
 
     private static String queryOperationName(ObsFilter filter) {
         return filter != null
@@ -1657,6 +1681,14 @@ public final class ParquetArchiveReader {
                     ? Collections.emptyNavigableSet()
                     : new TreeSet<>(exclusions);
 
+            int remainingCandidateCount = 0;
+            for (ArchiveGeneration gen : generations) {
+                if (!isGuaranteedZeroMatch(gen, filter.getCQLFilter(), summariesByGeneration)) {
+                    remainingCandidateCount++;
+                }
+            }
+            String countOperation = cqlCountOperationName(remainingCandidateCount);
+
             long total = 0;
             DuckDbResourcePolicy.Session duckSession = null;
             try {
@@ -1695,7 +1727,7 @@ public final class ParquetArchiveReader {
                     }
                     try {
                         if (duckSession == null) {
-                            duckSession = DuckDbResourcePolicy.open(config, "cold-cql-count");
+                            duckSession = DuckDbResourcePolicy.open(config, countOperation);
                             cqlCountDuckDbSessionOpens.incrementAndGet();
                         }
                         cqlCountScannedGenerations.addAndGet(unprunedMap.size());
@@ -1904,6 +1936,7 @@ public final class ParquetArchiveReader {
                 ? excludedNav
                 : (exclusions.isEmpty() ? Collections.emptyNavigableSet() : new TreeSet<>(exclusions));
 
+        String countOperation = cqlCountOperationName(uncached.size());
         DuckDbResourcePolicy.Session duckSession = null;
         try {
             for (List<ArchiveGeneration> batch : partitionAndBatchForCountCql(uncached, filter)) {
@@ -1936,7 +1969,7 @@ public final class ParquetArchiveReader {
                 }
                 try {
                     if (duckSession == null) {
-                        duckSession = DuckDbResourcePolicy.open(config, "cold-cql-count");
+                        duckSession = DuckDbResourcePolicy.open(config, countOperation);
                         cqlCountDuckDbSessionOpens.incrementAndGet();
                         if (!cacheKeyByGenId.isEmpty()) {
                             Iterator<Map.Entry<String, ArchiveGeneration>> recheck = batchMap.entrySet().iterator();
@@ -2179,7 +2212,9 @@ public final class ParquetArchiveReader {
                         .toList();
                 if (sortedIds.isEmpty())
                     continue;
-                accumulateMatchingIdsCqlBatch(batch, sortedIds, filter, allowedDataStreams, allowedFois, countsByGen);
+                String idCountOperation = cqlIdCountOperationName(generations.size(), sortedIds.size());
+                accumulateMatchingIdsCqlBatch(
+                        batch, sortedIds, filter, allowedDataStreams, allowedFois, countsByGen, idCountOperation);
             }
             return countsByGen;
         }
@@ -2191,11 +2226,12 @@ public final class ParquetArchiveReader {
             ObsFilter filter,
             Set<Long> allowedDataStreams,
             Set<Long> allowedFois,
-            Map<UUID, Long> countsByGen) {
+            Map<UUID, Long> countsByGen,
+            String operationName) {
         AuthorizedObjects objects = authorize(generations);
         if (objects.byFilename().isEmpty())
             return;
-        try (DuckDbResourcePolicy.Session duckSession = DuckDbResourcePolicy.open(config, "cold-cql-id-count")) {
+        try (DuckDbResourcePolicy.Session duckSession = DuckDbResourcePolicy.open(config, operationName)) {
             if (shouldProactivelyStage(objects, duckSession.operationDirectory())) {
                 AuthorizedObjects staged = stageAuthorizedObjectsLocally(objects, duckSession.operationDirectory());
                 try {

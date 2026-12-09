@@ -541,12 +541,12 @@ public class PostgisCommandStatusStreamingTest {
                 fullFilter, "%E%G%H%U%3%9%7%2%6%9%4%", true, 250L);
         assertNotNull(q);
         String sql = q.sql();
-        assertTrue("Expected MATERIALIZED CTE: " + sql,
-                sql.startsWith("WITH matched_cs AS MATERIALIZED (SELECT cs.* FROM cmdstatus cs WHERE "));
+        assertFalse("Must NOT use MATERIALIZED CTE (prevents PG temp-disk spill): " + sql,
+                sql.toUpperCase(Locale.ROOT).contains("MATERIALIZED"));
+        assertTrue("Expected direct INNER JOIN on cmd_pkey: " + sql,
+                sql.contains("FROM cmdstatus cs INNER JOIN cmd c ON c.id = cs.commandID"));
         assertTrue("Expected COLLATE \"C\" ILIKE pushdown: " + sql,
                 sql.contains("(cs.result::text COLLATE \"C\") ILIKE ?"));
-        assertTrue("Expected INNER JOIN on cmd_pkey: " + sql,
-                sql.contains("INNER JOIN cmd c ON c.id = cs.commandID"));
         assertTrue("Expected projected commandStreamID alias: " + sql,
                 sql.contains("c.commandStreamID AS _oscar_cmd_stream_id"));
         assertTrue("Expected commandStreamID ANY array filter: " + sql,
@@ -554,14 +554,18 @@ public class PostgisCommandStatusStreamingTest {
         assertTrue("Expected newest-first ordering: " + sql,
                 sql.contains("ORDER BY cs.reportTime DESC, cs.id DESC"));
         assertTrue("Expected parameterized LIMIT: " + sql, sql.endsWith("LIMIT ?"));
+        assertEquals("Every '?' placeholder must map 1:1 to a JDBC parameter: " + sql,
+                countOccurrences(sql, "?"), q.parameters().size());
         assertTrue(q.parameters().contains("%E%G%H%U%3%9%7%2%6%9%4%"));
         assertTrue(q.parameters().contains(new ParameterizedQuery.BigIntArray(new Long[]{42L, 43L})));
         assertEquals(250L, q.parameters().get(q.parameters().size() - 1));
 
-        // 2. Without CommandFilter -> LEFT JOIN + projection, no WHERE on outer query
+        // 2. Without CommandFilter -> direct LEFT JOIN + projection, no ORDER BY / LIMIT
         ParameterizedQuery noCmd = builder.createParameterizedSelectEntriesMatchingResultTextQuery(
                 new CommandStatusFilter.Builder().build(), "%A%B%", false, Long.MAX_VALUE);
         assertNotNull(noCmd);
+        assertFalse("Must NOT emit MATERIALIZED CTE without CommandFilter: " + noCmd.sql(),
+                noCmd.sql().toUpperCase(Locale.ROOT).contains("MATERIALIZED"));
         assertTrue(noCmd.sql().contains("LEFT JOIN cmd c ON c.id = cs.commandID"));
         assertFalse(noCmd.sql().contains("ORDER BY"));
         assertFalse(noCmd.sql().contains("LIMIT"));
@@ -599,8 +603,8 @@ public class PostgisCommandStatusStreamingTest {
                         .build())
                 .build();
 
-        // 1. Valid lowercase/padded token uses MATERIALIZED CTE in non-cursor parallel mode
-        //    (fetchSize=0, autoCommit untouched), binds %E%G%H%U%1%, and frees JDBC Array cleanly
+        // 1. Valid lowercase/padded token uses direct-join pushdown (no MATERIALIZED CTE) in non-cursor
+        //    parallel mode (fetchSize=0, autoCommit untouched), binds %E%G%H%U%1%, and frees JDBC Array cleanly
         RecordingJdbcHarness okHarness = new RecordingJdbcHarness(rows, true, true);
         TestableCommandStatusStore okStore = new TestableCommandStatusStore(okHarness, streamInfo);
         List<Map.Entry<BigId, ICommandStatus>> matched;
@@ -609,7 +613,10 @@ public class PostgisCommandStatusStreamingTest {
             matched = s.toList();
         }
         assertEquals(3, matched.size());
-        assertTrue(okHarness.lastSql.get().startsWith("WITH matched_cs AS MATERIALIZED"));
+        assertFalse("Result-text pushdown must not emit MATERIALIZED CTE: " + okHarness.lastSql.get(),
+                okHarness.lastSql.get().toUpperCase(Locale.ROOT).contains("MATERIALIZED"));
+        assertTrue("Result-text pushdown must use direct join + COLLATE \"C\" ILIKE: " + okHarness.lastSql.get(),
+                okHarness.lastSql.get().contains("(cs.result::text COLLATE \"C\") ILIKE ?"));
         assertTrue(okHarness.boundParameters.contains("%E%G%H%U%1%"));
         assertEquals("Non-cursor pushdown must not toggle autoCommit", 0, okHarness.setAutoCommitCalls.get());
         assertFalse("autoCommit must remain true before executeQuery for Parallel Seq Scan",
@@ -671,8 +678,8 @@ public class PostgisCommandStatusStreamingTest {
             List<Map.Entry<BigId, ICommandStatus>> fbRows =
                     fbStore.selectEntriesMatchingResultText(streamScoped, badToken, true, 2).toList();
             assertEquals("Fallback must not truncate via maxRows before caller token check", 5, fbRows.size());
-            assertFalse("Fallback must use standard selectEntries SQL, not MATERIALIZED CTE: " + fbHarness.lastSql.get(),
-                    fbHarness.lastSql.get().contains("matched_cs"));
+            assertFalse("Fallback must use standard selectEntries SQL, not pushdown ILIKE: " + fbHarness.lastSql.get(),
+                    fbHarness.lastSql.get().contains("COLLATE \"C\""));
             assertEquals(0, fbHarness.arraysCreated.get());
             assertTrue("Fallback selectEntries must retain cursor autoCommit=false",
                     fbHarness.autoCommitFalseBeforeExecute.get());
@@ -682,6 +689,49 @@ public class PostgisCommandStatusStreamingTest {
                     List.of("rs.close", "stmt.close", "conn.rollback", "conn.setAutoCommit(true)", "conn.close"),
                     fbHarness.closeEvents);
         }
+    }
+
+    @Test
+    public void testCommandStatusBrinIndexDdlAndUpgradeExecution() throws Exception {
+        QueryBuilderCommandStatusStore defaultBuilder = new QueryBuilderCommandStatusStore();
+        assertEquals(
+                "CREATE INDEX IF NOT EXISTS commandstatus_reporttime_brin_idx ON commandstatus "
+                        + "USING brin (reporttime) WITH (pages_per_range = 32)",
+                defaultBuilder.createReportTimeBrinIndexQuery());
+
+        List<String> executedDdls = new ArrayList<>();
+        java.sql.Statement ddlStmt = (java.sql.Statement) Proxy.newProxyInstance(
+                java.sql.Statement.class.getClassLoader(),
+                new Class<?>[]{java.sql.Statement.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "execute" -> {
+                        executedDdls.add((String) args[0]);
+                        yield false;
+                    }
+                    case "close" -> null;
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+        Connection ddlConn = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[]{Connection.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "createStatement" -> ddlStmt;
+                    case "close" -> null;
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+
+        TestableCommandStatusStore store = new TestableCommandStatusStore(
+                new RecordingJdbcHarness(List.of(), true, true), createTestCommandStreamInfo());
+        store.runEnsureLookupIndexes(ddlConn);
+
+        assertEquals(2, executedDdls.size());
+        assertEquals(
+                "CREATE INDEX IF NOT EXISTS cmdstatus_cmd_report_idx ON cmdstatus (commandid, reportTime DESC)",
+                executedDdls.get(0));
+        assertEquals(
+                "CREATE INDEX IF NOT EXISTS cmdstatus_reporttime_brin_idx ON cmdstatus "
+                        + "USING brin (reporttime) WITH (pages_per_range = 32)",
+                executedDdls.get(1));
     }
 
     @Test
@@ -2083,6 +2133,10 @@ public class PostgisCommandStatusStreamingTest {
         @Override
         protected int commandStreamIdScope() {
             return ID_SCOPE;
+        }
+
+        void runEnsureLookupIndexes(Connection connection) throws SQLException {
+            ensureLookupIndexes(connection);
         }
     }
 

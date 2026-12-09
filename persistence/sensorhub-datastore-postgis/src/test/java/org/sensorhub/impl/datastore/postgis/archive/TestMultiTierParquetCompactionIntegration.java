@@ -3390,13 +3390,13 @@ public class TestMultiTierParquetCompactionIntegration {
 
         // Routine tick at t0 + 1h MUST run targeted sweep only: sweeps today + yesterday, skips unrelated oldDir2!
         compaction.drainDeletingGenerations(t1);
-        assertEquals("Routine tick within 6h must NOT increment full sweep count",
+        assertEquals("Routine tick within 7d must NOT increment full sweep count",
                 fullCountAfterT0, compaction.getFullPartialSweepCountForTesting());
-        assertEquals("Routine tick within 6h must increment targeted sweep count",
+        assertEquals("Routine tick within 7d must increment targeted sweep count",
                 targetedCountAfterT0 + 1L, compaction.getTargetedPartialSweepCountForTesting());
         assertFalse("Routine tick must sweep stale partial in today's UTC dir", Files.exists(todayPartial));
         assertFalse("Routine tick must sweep stale partial in yesterday's UTC dir", Files.exists(yestPartial));
-        assertTrue("Routine tick must NOT walk unrelated historical date dirs before 6h interval",
+        assertTrue("Routine tick must NOT walk unrelated historical date dirs before 7d interval",
                 Files.exists(oldPartial2));
 
         // Targeted tick ALSO sweeps an explicit touched parentDir passed via touchedProfileDirs!
@@ -3409,15 +3409,30 @@ public class TestMultiTierParquetCompactionIntegration {
         compaction.sweepStaleUnregisteredPartials(t1.plus(5, ChronoUnit.MINUTES), touchedSet, false);
         assertFalse("Targeted tick must sweep stale partial inside touched parent directory",
                 Files.exists(touchedOldPartial));
-        assertTrue("Unrelated old dir still untouched before 6h", Files.exists(oldPartial2));
+        assertTrue("Unrelated old dir still untouched before 7d", Files.exists(oldPartial2));
 
-        // Tick at t0 + 6h triggers the next full-tree sweep and cleans up oldPartial2!
+        // Targeted tick ALSO sweeps tracked dirty UTC dates while skipping unrelated historical dirs even at t0 + 6h!
         Instant t6h = t0.plus(6, ChronoUnit.HOURS);
+        Path dirtyOldDir = archiveRoot.resolve("datasets/observations/date=2026-04-10/profile=RAW_EVENTS");
+        Files.createDirectories(dirtyOldDir);
+        Path dirtyOldPartial = dirtyOldDir.resolve("generation-" + UUID.randomUUID() + ".parquet.partial");
+        Files.writeString(dirtyOldPartial, "stale-dirty-old");
+        Files.setLastModifiedTime(dirtyOldPartial, FileTime.from(t6h.minus(3, ChronoUnit.HOURS)));
+        compaction.markDirtyDate(LocalDate.parse("2026-04-10"));
         compaction.drainDeletingGenerations(t6h);
-        assertEquals("Tick at >= 6h must run full-tree sweep",
+        assertEquals("Tick at t0 + 6h must remain targeted under 7-day default full-sweep interval",
+                fullCountAfterT0, compaction.getFullPartialSweepCountForTesting());
+        assertFalse("Tracked dirty historical date must be swept during routine targeted tick",
+                Files.exists(dirtyOldPartial));
+        assertTrue("Unrelated old dir must still be untouched at t0 + 6h", Files.exists(oldPartial2));
+
+        // Tick at t0 + 7d triggers the weekly full-tree sweep and cleans up oldPartial2!
+        Instant t7d = t0.plus(7, ChronoUnit.DAYS);
+        compaction.drainDeletingGenerations(t7d);
+        assertEquals("Tick at >= 7d must run full-tree sweep",
                 fullCountAfterT0 + 1L, compaction.getFullPartialSweepCountForTesting());
-        assertEquals(t6h, compaction.getLastFullPartialSweepAt());
-        assertFalse("Full-tree sweep at 6h must remove stale partial in historical dir",
+        assertEquals(t7d, compaction.getLastFullPartialSweepAt());
+        assertFalse("Full-tree sweep at 7d must remove stale partial in historical dir",
                 Files.exists(oldPartial2));
     }
 

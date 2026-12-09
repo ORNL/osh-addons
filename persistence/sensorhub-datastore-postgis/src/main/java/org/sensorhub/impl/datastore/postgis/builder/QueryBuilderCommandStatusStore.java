@@ -76,6 +76,18 @@ public class QueryBuilderCommandStatusStore extends QueryBuilder {
                 "_cmd_report_idx ON " + getStoreTableName() + " (commandid, reportTime DESC)";
     }
 
+    /**
+     * Builds the idempotent constant-size (~32 KiB) BRIN index DDL on
+     * {@code reporttime} so bounded time-range scans (e.g. 7–90 day windows)
+     * prune heap block ranges in O(1) index space instead of Skip-Scanning or
+     * Seq-Scanning the full {@code commandstatus} table.
+     */
+    public String createReportTimeBrinIndexQuery() {
+        return "CREATE INDEX IF NOT EXISTS " + getStoreTableName() +
+                "_reporttime_brin_idx ON " + getStoreTableName() +
+                " USING brin (reporttime) WITH (pages_per_range = 32)";
+    }
+
     public String insertCommandQuery() {
         return "INSERT INTO "+this.getStoreTableName()+" " +
                 "(commandid, progress, reportTime, statusCode, executionTime, message, result) " +
@@ -280,10 +292,11 @@ public class QueryBuilderCommandStatusStore extends QueryBuilder {
 
     /**
      * Builds a zero-index SQL pushdown query that evaluates {@code commandstatus}
-     * predicates and {@code (cs.result::text COLLATE "C") ILIKE ?} inside a
-     * {@code MATERIALIZED} CTE before joining {@code command} on {@code c.id = cs.commandID},
-     * projecting {@code c.commandStreamID AS _oscar_cmd_stream_id} for N+1-free
-     * result deserialization.
+     * predicates and {@code (cs.result::text COLLATE "C") ILIKE ?} using a direct
+     * join against {@code command} on {@code c.id = cs.commandID} (avoiding a
+     * {@code MATERIALIZED} CTE temp-disk spill), projecting
+     * {@code c.commandStreamID AS _oscar_cmd_stream_id} for N+1-free result
+     * deserialization.
      *
      * <p>Returns {@code null} whenever {@code filter} includes clauses that must
      * fall back to the general {@link #createParameterizedSelectEntriesQuery} path
@@ -304,56 +317,13 @@ public class QueryBuilderCommandStatusStore extends QueryBuilder {
         }
 
         List<Object> params = new ArrayList<>();
-        List<String> cteConditions = new ArrayList<>();
-        appendStatusTablePredicates(criteria, cteConditions, params);
-        cteConditions.add("cs." + RESULT + " IS NOT NULL");
-        cteConditions.add("(cs." + RESULT + "::text COLLATE \"C\") ILIKE ?");
+        List<String> conditions = new ArrayList<>();
+        appendStatusTablePredicates(criteria, conditions, params);
+        conditions.add("cs." + RESULT + " IS NOT NULL");
+        conditions.add("(cs." + RESULT + "::text COLLATE \"C\") ILIKE ?");
         params.add(ilikePattern);
 
-        StringBuilder sql = new StringBuilder();
-        sql.append("WITH matched_cs AS MATERIALIZED (SELECT cs.* FROM ")
-                .append(this.getStoreTableName())
-                .append(" cs WHERE ")
-                .append(String.join(" AND ", cteConditions))
-                .append(") ");
-
-        String commandTableName = criteria.commandTableName();
-        boolean hasCommandTable = commandTableName != null && !commandTableName.isBlank();
-        if (hasCommandTable) {
-            sql.append("SELECT cs.*, c.")
-                    .append(ICommandStore.CommandField.COMMANDSTREAM_ID)
-                    .append(" AS ")
-                    .append(PROJECTED_COMMAND_STREAM_ID_COLUMN)
-                    .append(" FROM matched_cs cs ")
-                    .append(criteria.hasCommandFilter() ? "INNER JOIN " : "LEFT JOIN ")
-                    .append(commandTableName)
-                    .append(" c ON c.id = cs.")
-                    .append(COMMAND_ID);
-        } else {
-            sql.append("SELECT cs.* FROM matched_cs cs");
-        }
-
-        List<String> outerConditions = new ArrayList<>();
-        if (criteria.commandStreamIds() != null) {
-            outerConditions.add("c." + ICommandStore.CommandField.COMMANDSTREAM_ID + " = ANY (?::bigint[])");
-            params.add(new ParameterizedQuery.BigIntArray(criteria.commandStreamIds()));
-        }
-        if (criteria.issueTime() != null) {
-            outerConditions.add("c." + ICommandStore.CommandField.ISSUE_TIME + " BETWEEN ?::timestamp AND ?::timestamp");
-            params.add(PostgisUtils.checkAndGetValidInstant(criteria.issueTime().getMin()));
-            params.add(PostgisUtils.checkAndGetValidInstant(criteria.issueTime().getMax()));
-        }
-        if (!outerConditions.isEmpty()) {
-            sql.append(" WHERE ").append(String.join(" AND ", outerConditions));
-        }
-        if (orderedNewestFirst) {
-            sql.append(" ORDER BY cs.").append(REPORT_TIME).append(" DESC, cs.id DESC");
-        }
-        if (sqlLimit > 0L && sqlLimit < Long.MAX_VALUE) {
-            sql.append(" LIMIT ?");
-            params.add(sqlLimit);
-        }
-        return new ParameterizedQuery(sql.toString(), Collections.unmodifiableList(params));
+        return buildDirectJoinPushdownQuery(criteria, conditions, params, orderedNewestFirst, false, sqlLimit);
     }
 
     /**
@@ -362,8 +332,7 @@ public class QueryBuilderCommandStatusStore extends QueryBuilder {
      * {@code jsonFieldName} either under {@code inlineRecords[0].<field>} or at
      * top level {@code <field>}.
      *
-     * <p>Unlike {@link #createParameterizedSelectEntriesMatchingResultTextQuery},
-     * non-empty JSON field scans can match a large fraction of the table
+     * <p>Non-empty JSON field scans can match a large fraction of the table
      * (e.g., {@code ~79%} of 10-year adjudications), so this query intentionally
      * avoids a {@code MATERIALIZED} CTE (which would spill hundreds of megabytes
      * to disk). Joining {@code command} directly lets PostgreSQL stream a
@@ -563,8 +532,8 @@ public class QueryBuilderCommandStatusStore extends QueryBuilder {
      * <p>Unlike {@link #createParameterizedSelectEntriesMatchingResultTextQuery},
      * predicates target only the extracted JSON field rather than the full JSON
      * payload (eliminating false positives when short tokens match unrelated JSON
-     * keys such as {@code occupancyObsId} or {@code inlineRecords}), and
-     * intentionally omit a {@code MATERIALIZED} CTE so PostgreSQL can stream a
+     * keys such as {@code occupancyObsId} or {@code inlineRecords}), while
+     * likewise omitting any {@code MATERIALIZED} CTE so PostgreSQL can stream a
      * zero-spill parallel scan with direct {@code command} join and outer
      * {@code ORDER BY ... LIMIT ?} evaluated strictly <em>after</em> joining and
      * filtering {@code command.commandStreamID} and {@code command.issueTime}.</p>
@@ -628,6 +597,16 @@ public class QueryBuilderCommandStatusStore extends QueryBuilder {
             List<Object> params,
             boolean orderedNewestFirst,
             long sqlLimit) {
+        return buildDirectJoinPushdownQuery(criteria, conditions, params, orderedNewestFirst, true, sqlLimit);
+    }
+
+    private ParameterizedQuery buildDirectJoinPushdownQuery(
+            PushdownFilterCriteria criteria,
+            List<String> conditions,
+            List<Object> params,
+            boolean orderedNewestFirst,
+            boolean orderOldestFirstWhenUnordered,
+            long sqlLimit) {
         String commandTableName = criteria.commandTableName();
         boolean hasCommandTable = commandTableName != null && !commandTableName.isBlank();
 
@@ -662,7 +641,7 @@ public class QueryBuilderCommandStatusStore extends QueryBuilder {
         sql.append(" WHERE ").append(String.join(" AND ", conditions));
         if (orderedNewestFirst) {
             sql.append(" ORDER BY cs.").append(REPORT_TIME).append(" DESC, cs.id DESC");
-        } else {
+        } else if (orderOldestFirstWhenUnordered) {
             sql.append(" ORDER BY cs.").append(REPORT_TIME).append(" ASC, cs.id ASC");
         }
         if (sqlLimit > 0L && sqlLimit < Long.MAX_VALUE) {
