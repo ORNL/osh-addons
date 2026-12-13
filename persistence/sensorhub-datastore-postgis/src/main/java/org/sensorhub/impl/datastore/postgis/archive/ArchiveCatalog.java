@@ -7342,9 +7342,29 @@ public final class ArchiveCatalog {
                 null, null, reason, policy, holds);
     }
 
+    /**
+     * Extracts the public {@code eventId} string stored in
+     * {@code oscar_event_locator.public_id} from an observation result JSON
+     * document, or {@code null} when the observation does not carry one.
+     */
+    public static String extractEventId(String resultJson) {
+        return ProjectedEventColumns.extract(resultJson).eventId();
+    }
+
     public boolean tombstoneIfAbsent(Connection connection, long observationId,
                                      UUID generationId, Long dataStreamId,
                                      Integer unmutatedBaseSummaryMask, Long unmutatedBaseFoiId,
+                                     String reason, String policy,
+                                     ActiveRemovalHolds holds)
+            throws SQLException {
+        return tombstoneIfAbsent(connection, observationId, generationId, dataStreamId,
+                unmutatedBaseSummaryMask, unmutatedBaseFoiId, false, null, reason, policy, holds);
+    }
+
+    public boolean tombstoneIfAbsent(Connection connection, long observationId,
+                                     UUID generationId, Long dataStreamId,
+                                     Integer unmutatedBaseSummaryMask, Long unmutatedBaseFoiId,
+                                     boolean eventIdKnown, String eventId,
                                      String reason, String policy,
                                      ActiveRemovalHolds holds)
             throws SQLException {
@@ -7420,7 +7440,7 @@ public final class ArchiveCatalog {
             statement.setInt(19, idScope);
             int inserted = statement.executeUpdate();
             if (inserted == 1) {
-                deleteFromLatestIfPresent(connection, observationId);
+                deleteFromLatestIfPresent(connection, observationId, dataStreamId, eventIdKnown, eventId);
                 invalidateMutationBreakdownCache();
                 return true;
             }
@@ -7445,19 +7465,47 @@ public final class ArchiveCatalog {
     }
 
     private void deleteFromLatestIfPresent(Connection connection, long observationId) throws SQLException {
-        try (PreparedStatement delete = connection.prepareStatement(
-                "DELETE FROM oscar_obs_latest WHERE store_key=? AND id_scope=? AND observation_id=?")) {
-            delete.setString(1, storeKey);
-            delete.setInt(2, idScope);
-            delete.setLong(3, observationId);
-            delete.executeUpdate();
+        deleteFromLatestIfPresent(connection, observationId, null, false, null);
+    }
+
+    private void deleteFromLatestIfPresent(Connection connection, long observationId,
+                                           Long dataStreamId, boolean eventIdKnown, String eventId)
+            throws SQLException {
+        if (dataStreamId != null) {
+            try (PreparedStatement delete = connection.prepareStatement(
+                    "DELETE FROM oscar_obs_latest WHERE store_key=? AND id_scope=? AND datastream_id=? AND observation_id=?")) {
+                delete.setString(1, storeKey);
+                delete.setInt(2, idScope);
+                delete.setLong(3, dataStreamId);
+                delete.setLong(4, observationId);
+                delete.executeUpdate();
+            }
+        } else {
+            try (PreparedStatement delete = connection.prepareStatement(
+                    "DELETE FROM oscar_obs_latest WHERE store_key=? AND id_scope=? AND observation_id=?")) {
+                delete.setString(1, storeKey);
+                delete.setInt(2, idScope);
+                delete.setLong(3, observationId);
+                delete.executeUpdate();
+            }
         }
-        try (PreparedStatement deleteLocator = connection.prepareStatement(
-                "DELETE FROM oscar_event_locator WHERE store_key=? AND id_scope=? AND observation_id=?")) {
-            deleteLocator.setString(1, storeKey);
-            deleteLocator.setInt(2, idScope);
-            deleteLocator.setLong(3, observationId);
-            deleteLocator.executeUpdate();
+        if (eventId != null && !eventId.isBlank()) {
+            try (PreparedStatement deleteLocator = connection.prepareStatement(
+                    "DELETE FROM oscar_event_locator WHERE store_key=? AND id_scope=? AND public_id=? AND observation_id=?")) {
+                deleteLocator.setString(1, storeKey);
+                deleteLocator.setInt(2, idScope);
+                deleteLocator.setString(3, eventId);
+                deleteLocator.setLong(4, observationId);
+                deleteLocator.executeUpdate();
+            }
+        } else if (!eventIdKnown) {
+            try (PreparedStatement deleteLocator = connection.prepareStatement(
+                    "DELETE FROM oscar_event_locator WHERE store_key=? AND id_scope=? AND observation_id=?")) {
+                deleteLocator.setString(1, storeKey);
+                deleteLocator.setInt(2, idScope);
+                deleteLocator.setLong(3, observationId);
+                deleteLocator.executeUpdate();
+            }
         }
     }
 
