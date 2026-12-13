@@ -1102,4 +1102,66 @@ public class TestYear10ScaleHardeningUnit {
         assertTrue("Most recently marked date must be retained",
                 tracked.contains(baseDate.plusDays(totalInserted - 1)));
     }
+
+    @Test
+    public void tombstoneUsesPrimaryKeyScopedLocatorAndLatestCleanup() throws Exception {
+        assertEquals("EVT-42", ArchiveCatalog.extractEventId("{\"eventId\":\"EVT-42\",\"gammaAlarm\":true}"));
+        assertNull(ArchiveCatalog.extractEventId("{\"gammaCount\":120}"));
+        assertNull(ArchiveCatalog.extractEventId(null));
+
+        Path root = temporary.newFolder("pk-locator-delete-root").toPath();
+        Path duckTmp = temporary.getRoot().toPath().resolve("pk-locator-delete-ducktmp");
+        TieredArchiveConfig config = testArchiveConfig(root, duckTmp, 2, 128);
+
+        List<String> executedSql = new ArrayList<>();
+        PreparedStatement mockPs = (PreparedStatement) Proxy.newProxyInstance(
+                PreparedStatement.class.getClassLoader(),
+                new Class<?>[]{PreparedStatement.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "executeUpdate" -> 1;
+                    case "close", "setString", "setInt", "setLong", "setNull", "setObject" -> null;
+                    default -> null;
+                });
+        Connection mockConn = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[]{Connection.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getAutoCommit" -> false;
+                    case "prepareStatement" -> {
+                        executedSql.add((String) args[0]);
+                        yield mockPs;
+                    }
+                    case "close" -> null;
+                    default -> null;
+                });
+
+        ArchiveCatalog catalog = new ArchiveCatalog(() -> mockConn, "obs", 4, config);
+        ArchiveCatalog.ActiveRemovalHolds noHolds = new ArchiveCatalog.ActiveRemovalHolds(Set.of(), Set.of());
+        UUID genId = UUID.randomUUID();
+
+        // 1. Known eventId -> PK-scoped DELETE on both oscar_obs_latest and oscar_event_locator
+        executedSql.clear();
+        assertTrue(catalog.tombstoneIfAbsent(mockConn, 100L, genId, 7L, null, null,
+                true, "EVT-42", "test", "POLICY", noHolds));
+        assertTrue("Expected datastream-scoped latest delete",
+                executedSql.stream().anyMatch(s -> s.contains("DELETE FROM oscar_obs_latest") && s.contains("datastream_id=?")));
+        assertTrue("Expected PK-scoped event locator delete",
+                executedSql.stream().anyMatch(s -> s.contains("DELETE FROM oscar_event_locator") && s.contains("public_id=?")));
+
+        // 2. Known non-event observation (eventIdKnown=true, eventId=null) -> skips oscar_event_locator scan completely
+        executedSql.clear();
+        assertTrue(catalog.tombstoneIfAbsent(mockConn, 101L, genId, 7L, null, null,
+                true, null, "test", "POLICY", noHolds));
+        assertTrue("Expected datastream-scoped latest delete",
+                executedSql.stream().anyMatch(s -> s.contains("DELETE FROM oscar_obs_latest") && s.contains("datastream_id=?")));
+        assertFalse("Non-event observation must not scan oscar_event_locator",
+                executedSql.stream().anyMatch(s -> s.contains("oscar_event_locator")));
+
+        // 3. Unknown eventId (eventIdKnown=false) -> conservative observation_id fallback cleanup
+        executedSql.clear();
+        assertTrue(catalog.tombstoneIfAbsent(mockConn, 102L, genId, 7L, null, null,
+                false, null, "test", "POLICY", noHolds));
+        assertTrue("Expected fallback locator cleanup when eventId is unknown",
+                executedSql.stream().anyMatch(s -> s.contains("DELETE FROM oscar_event_locator") && !s.contains("public_id=?")));
+    }
 }

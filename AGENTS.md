@@ -4,7 +4,9 @@ This repository provides OpenSensorHub storage, MQTT/WebSocket, and FFmpeg/HLS a
 
 Both human maintainers and AI coding agents **must** uphold the non-negotiable invariants below before proposing or modifying any code in this repository. For the full cross-repository contract, see [`ORNL/oscar/AGENTS.md`](https://github.com/ORNL/oscar/blob/main/AGENTS.md) and [`persistence/sensorhub-datastore-postgis/PARQUET_PRIMARY.md`](persistence/sensorhub-datastore-postgis/PARQUET_PRIMARY.md).
 
-> **Default Branch:** The default branch of `ORNL/osh-addons` is **`OSCAR`** (not `main`). Always branch from and target `OSCAR`.
+> **Default Branch & Fork PR Guardrail (NON-NEGOTIABLE):** `ORNL/osh-addons` is a GitHub fork of upstream `opensensorhub/osh-addons` whose default branch is **`OSCAR`** (not `main` or `master`). **NEVER** open a pull request against upstream `opensensorhub/osh-addons` and never push branches to any `opensensorhub/*` remote. Always run `gh repo set-default ORNL/osh-addons`, push only to `origin` (`ORNL/osh-addons`), and pass explicit `-R ORNL/osh-addons --base OSCAR` on every `gh pr create`, `gh pr checks`, and `gh pr merge` command.
+>
+> **Maintained Module Scope:** This fork retains only the eight modules actively built and maintained for OSCAR (`comm/sensorhub-comm-mqtt`, `persistence/sensorhub-datastore-postgis`, `processing/sensorhub-process-ffmpeg`, `sensors/video/sensorhub-driver-ffmpeg`, `sensors/video/sensorhub-driver-videocam`, `services/sensorhub-service-consys-mqtt`, `services/sensorhub-service-fileserver`, and `services/sensorhub-service-mqtt-hivemq`). Do not re-introduce unused upstream drivers or services.
 
 ---
 

@@ -4577,9 +4577,13 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                             ? null
                             : JsonCqlEvaluator.computeSummaryMask(previous.resultJson());
                     Long baseFoi = previous.fromOverlay() ? null : previous.foiId();
+                    String eventId = ArchiveCatalog.extractEventId(previous.resultJson());
+                    boolean eventIdKnown = (eventId != null)
+                            || (!previous.fromOverlay() && previous.resultJson() != null);
                     archiveCatalog.tombstoneIfAbsent(connection, observationId,
                             previous.generationId(), previous.dataStreamId(),
                             baseMask, baseFoi,
+                            eventIdKnown, eventId,
                             "Removed through IObsStore",
                             "USER_OR_SYSTEM_DELETE", holds);
                     if (!archiveConfig.enabled) {
@@ -5035,9 +5039,13 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                                     ? null
                                     : JsonCqlEvaluator.computeSummaryMask(current.resultJson());
                             Long baseFoi = current.fromOverlay() ? null : current.foiId();
+                            String eventId = ArchiveCatalog.extractEventId(current.resultJson());
+                            boolean eventIdKnown = (eventId != null)
+                                    || (!current.fromOverlay() && current.resultJson() != null);
                             boolean tombstoned = archiveCatalog.tombstoneIfAbsent(connection, id,
                                     current.generationId(), current.dataStreamId(),
                                     baseMask, baseFoi,
+                                    eventIdKnown, eventId,
                                     "Removed through IObsStore filter",
                                     "USER_OR_SYSTEM_DELETE", holds);
                             if (!archiveConfig.enabled) {
@@ -5073,8 +5081,11 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                             heldObservationIds.add(id);
                             continue;
                         }
+                        String overlayEventId = ArchiveCatalog.extractEventId(overlayCurrent.resultJson());
                         if (archiveCatalog.tombstoneIfAbsent(connection, id,
                                 overlayCurrent.generationId(), overlayCurrent.dataStreamId(),
+                                null, null,
+                                overlayEventId != null, overlayEventId,
                                 "Removed through IObsStore filter",
                                 "USER_OR_SYSTEM_DELETE", holds)) {
                             removed = Math.addExact(removed, 1L);
