@@ -191,6 +191,41 @@ public class TestMqttAuthSecurity
     }
 
 
+    @Test
+    public void testOshAuthenticatorRateLimitsRepeatedFailedPasswordsAndRecoversAfterWindow()
+    {
+        Map<String, IUserInfo> users = new HashMap<>();
+        users.put("operator", new StubUserInfo("operator", "op-pass", Collections.emptyMap()));
+        ISecurityManager secMgr = mockSecurityManager(users, true);
+
+        long[] now = new long[] { 1_000_000L };
+        OshAuthenticator auth = new OshAuthenticator(
+            secMgr, () -> true, LoggerFactory.getLogger(TestMqttAuthSecurity.class), () -> now[0]);
+
+        for (int i = 0; i < OshAuthenticator.MAX_FAILED_PASSWORD_ATTEMPTS; i++)
+        {
+            AuthResult failed = invokeAuth(auth, "operator", "wrong-" + i, loopback);
+            assertFalse("Wrong password attempt " + i + " must fail", failed.succeeded);
+        }
+
+        // Immediately after threshold, even the right password from same peer+user is temporarily throttled
+        AuthResult throttled = invokeAuth(auth, "operator", "op-pass", loopback);
+        assertFalse("Attempts over threshold within window must be throttled", throttled.succeeded);
+
+        // Proxy-token authentication and a different peer IP remain unaffected
+        String proxyToken = WebSocketProxyAuth.register(loopback, "operator");
+        AuthResult proxyOk = invokeAuth(auth, proxyToken, null, loopback);
+        assertTrue("Verified proxy token must not be blocked by password failures", proxyOk.succeeded);
+        AuthResult otherPeerOk = invokeAuth(auth, "operator", "op-pass", otherIp);
+        assertTrue("Distinct peer IP must not be blocked", otherPeerOk.succeeded);
+
+        // After the rate-limit window elapses, valid password succeeds again and clears history
+        now[0] += OshAuthenticator.FAILED_PASSWORD_WINDOW_MS + 1L;
+        AuthResult recovered = invokeAuth(auth, "operator", "op-pass", loopback);
+        assertTrue("Valid password must succeed after rate-limit window expires", recovered.succeeded);
+    }
+
+
     private static byte[] buildMqttConnectPacket(int protoLevel, int flags, String clientId,
                                                  String username, String password, boolean mqtt5Props)
     {

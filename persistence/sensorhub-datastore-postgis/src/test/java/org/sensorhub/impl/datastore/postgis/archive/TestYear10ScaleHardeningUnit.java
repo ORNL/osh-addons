@@ -1164,4 +1164,44 @@ public class TestYear10ScaleHardeningUnit {
         assertTrue("Expected fallback locator cleanup when eventId is unknown",
                 executedSql.stream().anyMatch(s -> s.contains("DELETE FROM oscar_event_locator") && !s.contains("public_id=?")));
     }
+
+    @Test
+    public void compactionDeleteTargetRejectsIntermediateDirectorySymlinks() throws Exception {
+        Path root = temporary.newFolder("compaction-symlink-root").toPath();
+        Path outside = temporary.newFolder("compaction-symlink-outside").toPath();
+        Path outsideFile = outside.resolve("protected.parquet");
+        Files.writeString(outsideFile, "do-not-delete");
+
+        Path validDir = root.resolve("datasets/observations/date=2026-01-01/profile=RAW_EVENTS");
+        Files.createDirectories(validDir);
+        Path validFile = validDir.resolve("generation-valid.parquet");
+        Files.writeString(validFile, "ok");
+
+        Path symlinkDir = root.resolve("datasets/observations/date=2026-01-02");
+        Files.createSymbolicLink(symlinkDir, outside);
+
+        Path duckTmp = temporary.getRoot().toPath().resolve("compaction-symlink-ducktmp");
+        TieredArchiveConfig config = testArchiveConfig(root, duckTmp, 2, 128);
+        Connection dummyConn = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[]{Connection.class},
+                (proxy, method, args) -> null);
+        ArchiveCatalog catalog = new ArchiveCatalog(() -> dummyConn, "obs", 4, config);
+        ParquetArchiveReader reader = new ParquetArchiveReader(root, config);
+        ArchiveCompactionManager mgr = new ArchiveCompactionManager(
+                catalog, reader, config, 4, "obs", "obs_datastreams", null);
+
+        Path resolvedValid = mgr.resolveSafeRegularDeleteTarget(
+                Path.of("datasets/observations/date=2026-01-01/profile=RAW_EVENTS/generation-valid.parquet"));
+        assertEquals(validFile.toRealPath(), resolvedValid);
+
+        try {
+            mgr.resolveSafeRegularDeleteTarget(
+                    Path.of("datasets/observations/date=2026-01-02/protected.parquet"));
+            org.junit.Assert.fail("Expected IOException when traversing intermediate symbolic link directory");
+        } catch (java.io.IOException expected) {
+            assertTrue(expected.getMessage().contains("symbolic link"));
+        }
+        assertTrue("Outside file must remain intact", Files.exists(outsideFile));
+    }
 }

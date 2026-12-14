@@ -18,10 +18,14 @@ import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.Arrays;
+import java.util.Deque;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 import org.eclipse.jetty.util.security.Credential;
 import org.sensorhub.api.security.ISecurityManager;
 import org.sensorhub.api.security.IUserInfo;
@@ -38,11 +42,23 @@ public class OshAuthenticator implements SimpleAuthenticator
     final static String MQTT_USER_PROP = "MQTT_USER";
     final static int AUTH_TIMEOUT_MS = 5000;
     final static String FED_SERVICE_USER_PREFIX = "svc-fed-";
+    static final int MAX_FAILED_PASSWORD_ATTEMPTS = 10;
+    static final long FAILED_PASSWORD_WINDOW_MS = 60_000L;
+    private static final int MAX_TRACKED_FAILURE_KEYS = 4_096;
     
     final OshExtension oshExt;
     final ISecurityManager securityMgr;
     final BooleanSupplier requireAuthSupplier;
     final Logger log;
+    private final LongSupplier clockMillis;
+    private final Map<String, Deque<Long>> failedPasswordAttempts = new LinkedHashMap<>(64, 0.75f, true)
+    {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Deque<Long>> eldest)
+        {
+            return size() > MAX_TRACKED_FAILURE_KEYS;
+        }
+    };
     
     
     OshAuthenticator(OshExtension oshExt)
@@ -51,15 +67,23 @@ public class OshAuthenticator implements SimpleAuthenticator
         this.securityMgr = oshExt.service.getParentHub().getSecurityManager();
         this.requireAuthSupplier = () -> oshExt.service.getConfiguration().requireAuth;
         this.log = oshExt.log;
+        this.clockMillis = System::currentTimeMillis;
     }
 
 
     OshAuthenticator(ISecurityManager securityMgr, BooleanSupplier requireAuthSupplier, Logger log)
     {
+        this(securityMgr, requireAuthSupplier, log, System::currentTimeMillis);
+    }
+
+
+    OshAuthenticator(ISecurityManager securityMgr, BooleanSupplier requireAuthSupplier, Logger log, LongSupplier clockMillis)
+    {
         this.oshExt = null;
         this.securityMgr = securityMgr;
         this.requireAuthSupplier = requireAuthSupplier;
         this.log = log;
+        this.clockMillis = clockMillis != null ? clockMillis : System::currentTimeMillis;
     }
 
 
@@ -123,6 +147,15 @@ public class OshAuthenticator implements SimpleAuthenticator
                     return;
                 }
 
+                String rateLimitKey = buildFailureRateLimitKey(authInput, userID);
+                if (isPasswordAuthRateLimited(rateLimitKey))
+                {
+                    if (log != null)
+                        log.warn("Temporarily throttled repeated failed MQTT authentication attempts for '{}'", userID);
+                    authOutput.failAuthentication(ConnackReasonCode.BAD_USER_NAME_OR_PASSWORD);
+                    return;
+                }
+
                 var user = securityMgr.getUserInfo(userID);
                 if (user != null && isUserEnabled(user))
                 {
@@ -132,12 +165,14 @@ public class OshAuthenticator implements SimpleAuthenticator
                         Credential storedCredential = Credential.getCredential(storedPassword);
                         if (storedCredential != null && storedCredential.check(pwd))
                         {
+                            clearFailedPasswordAttempts(rateLimitKey);
                             authInput.getConnectionInformation().getConnectionAttributeStore().putAsString(MQTT_USER_PROP, userID);
                             authOutput.authenticateSuccessfully();
                             return;
                         }
                     }
                 }
+                recordFailedPasswordAttempt(rateLimitKey);
             }
             else if (!requireAuthSupplier.getAsBoolean())
             {
@@ -151,6 +186,59 @@ public class OshAuthenticator implements SimpleAuthenticator
         finally
         {
             Arrays.fill(pwd, '\0');
+        }
+    }
+
+
+    private static String buildFailureRateLimitKey(SimpleAuthInput authInput, String userID)
+    {
+        String peer = authInput.getConnectionInformation().getInetAddress()
+            .map(addr -> addr.getHostAddress())
+            .orElse("unknown");
+        return peer + "|" + userID.trim().toLowerCase(Locale.ROOT);
+    }
+
+
+    private boolean isPasswordAuthRateLimited(String key)
+    {
+        long now = clockMillis.getAsLong();
+        long cutoff = now - FAILED_PASSWORD_WINDOW_MS;
+        synchronized (failedPasswordAttempts)
+        {
+            Deque<Long> window = failedPasswordAttempts.get(key);
+            if (window == null)
+                return false;
+            while (!window.isEmpty() && window.peekFirst() <= cutoff)
+                window.pollFirst();
+            if (window.isEmpty())
+            {
+                failedPasswordAttempts.remove(key);
+                return false;
+            }
+            return window.size() >= MAX_FAILED_PASSWORD_ATTEMPTS;
+        }
+    }
+
+
+    private void recordFailedPasswordAttempt(String key)
+    {
+        long now = clockMillis.getAsLong();
+        long cutoff = now - FAILED_PASSWORD_WINDOW_MS;
+        synchronized (failedPasswordAttempts)
+        {
+            Deque<Long> window = failedPasswordAttempts.computeIfAbsent(key, k -> new ArrayDeque<>());
+            while (!window.isEmpty() && window.peekFirst() <= cutoff)
+                window.pollFirst();
+            window.addLast(now);
+        }
+    }
+
+
+    private void clearFailedPasswordAttempts(String key)
+    {
+        synchronized (failedPasswordAttempts)
+        {
+            failedPasswordAttempts.remove(key);
         }
     }
 
