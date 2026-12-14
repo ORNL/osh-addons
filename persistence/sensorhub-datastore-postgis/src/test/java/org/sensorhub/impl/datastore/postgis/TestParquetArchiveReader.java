@@ -1822,6 +1822,53 @@ public class TestParquetArchiveReader {
         assertEquals(0, reader.getOpenCursorCount());
     }
 
+    @Test
+    public void readerCachesAreBoundedAndPreStageBeforeDuckDbOpenAcrossBatchPaths() throws Exception {
+        Path root = temporary.newFolder("prestage-and-bounded-caches").toPath();
+        Path localCacheDir = temporary.newFolder("prestage-local-cache").toPath();
+        Instant start = Instant.parse("2026-09-02T00:00:00Z");
+        Instant end = start.plusSeconds(1800L);
+        ArchiveGeneration gen = writeV2Generation(
+                root,
+                "datasets/observations/date=2026-09-02/profile=RAW_TELEMETRY/gen-0.parquet",
+                TieredArchiveConfig.PROFILE_RAW_TELEMETRY,
+                start, end, false, 8_192,
+                new TestRow[]{
+                        new TestRow(9_001L, 11L, start.plusSeconds(10L).toString(), "{\"gammaRate\":950,\"neutronRate\":1}"),
+                        new TestRow(9_002L, 11L, start.plusSeconds(20L).toString(), "{\"gammaRate\":50,\"neutronRate\":1}")
+                });
+
+        ParquetArchiveReader reader = new ParquetArchiveReader(root);
+        reader.setLocalStageCacheForTestingPublic(localCacheDir, 64L * 1024L * 1024L, false);
+        reader.setForceProactiveLocalStagingForTesting(true);
+
+        // Exercise all four pre-staged batch methods against the local 9p cache:
+        List<ArchiveGeneration> newer = reader.generationsPotentiallyNewerThanResultTime(List.of(gen), start);
+        assertEquals(1, newer.size());
+
+        List<Long> metaIds = new java.util.ArrayList<>();
+        reader.forEachMetadata(List.of(gen), new ObsFilter.Builder().build(), null, null, 10L,
+                row -> metaIds.add(row.id()));
+        assertEquals(List.of(9_001L, 9_002L), metaIds);
+
+        long totalCount = reader.count(List.of(gen), new ObsFilter.Builder().build(), null, null);
+        assertEquals(2L, totalCount);
+
+        ObsFilter alarmCql = new ObsFilter.Builder().withCQLFilter("gammaRate > 500").build();
+        java.util.Map<java.util.UUID, Long> cqlCounts = reader.countMatchingIdsCqlByGeneration(
+                List.of(gen), java.util.Map.of(gen.id(), java.util.Set.of(9_001L, 9_002L)), alarmCql, null, null);
+        assertEquals(Long.valueOf(1L), cqlCounts.get(gen.id()));
+
+        // Verify both verification and maxResultTime caches are backed by bounded Guava Caches.
+        java.lang.reflect.Field verifiedCacheField = ParquetArchiveReader.class.getDeclaredField("verifiedObjectsCache");
+        verifiedCacheField.setAccessible(true);
+        assertTrue(verifiedCacheField.get(reader) instanceof com.google.common.cache.Cache);
+        java.lang.reflect.Field maxResultCacheField = ParquetArchiveReader.class.getDeclaredField("maxResultTimeCache");
+        maxResultCacheField.setAccessible(true);
+        assertTrue(maxResultCacheField.get(reader) instanceof com.google.common.cache.Cache);
+        assertEquals(0, reader.getOpenCursorCount());
+    }
+
     private record TestRow(long id, long dataStreamId, String time, String resultJson) {
         private TestRow(long id, long dataStreamId, String time) {
             this(id, dataStreamId, time, "{\"value\":" + id + "}");

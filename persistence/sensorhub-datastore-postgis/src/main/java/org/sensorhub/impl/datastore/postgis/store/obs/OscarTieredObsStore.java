@@ -5566,6 +5566,7 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
 
         private void runWorkerLoop(CompletableFuture<?> ownFuture) {
             boolean registered = true;
+            boolean interruptedDuringCoalesce = false;
             try {
                 while (true) {
                     List<PendingColdRead> drained = new ArrayList<>();
@@ -5582,7 +5583,7 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                                 try {
                                     lock.wait(ms, ns);
                                 } catch (InterruptedException interrupted) {
-                                    Thread.currentThread().interrupt();
+                                    interruptedDuringCoalesce = true;
                                     break;
                                 }
                             }
@@ -5646,6 +5647,9 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
                         activeWorkers--;
                     }
                 }
+                if (interruptedDuringCoalesce) {
+                    Thread.currentThread().interrupt();
+                }
             }
         }
     }
@@ -5672,39 +5676,49 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
         }
 
         private void runWorkerLoop() {
-            while (true) {
-                List<PendingPut> batch = new ArrayList<>();
-                synchronized (lock) {
-                    while (!queue.isEmpty() && batch.size() < OVERLAY_WRITE_COALESCER_BATCH) {
-                        batch.add(queue.removeFirst());
-                    }
-                    if (batch.isEmpty()) {
-                        workerActive = false;
-                        return;
-                    }
-                }
-                if (batch.size() == 1) {
-                    PendingPut single = batch.get(0);
-                    try {
-                        single.future().complete(putSingleDirect(single.key(), single.observation()));
-                    } catch (Throwable failure) {
-                        single.future().completeExceptionally(failure);
-                    }
-                    continue;
-                }
-                try {
-                    List<IObsData> results = putBatchDirect(batch);
-                    for (int i = 0; i < batch.size(); i++)
-                        batch.get(i).future().complete(results.get(i));
-                } catch (Throwable batchFailure) {
-                    // Isolate per-caller validation or missing-key failures so a
-                    // bad update cannot fail unrelated concurrent callers.
-                    for (PendingPut item : batch) {
-                        try {
-                            item.future().complete(putSingleDirect(item.key(), item.observation()));
-                        } catch (Throwable individualFailure) {
-                            item.future().completeExceptionally(individualFailure);
+            boolean registered = true;
+            try {
+                while (true) {
+                    List<PendingPut> batch = new ArrayList<>();
+                    synchronized (lock) {
+                        while (!queue.isEmpty() && batch.size() < OVERLAY_WRITE_COALESCER_BATCH) {
+                            batch.add(queue.removeFirst());
                         }
+                        if (batch.isEmpty()) {
+                            workerActive = false;
+                            registered = false;
+                            return;
+                        }
+                    }
+                    if (batch.size() == 1) {
+                        PendingPut single = batch.get(0);
+                        try {
+                            single.future().complete(putSingleDirect(single.key(), single.observation()));
+                        } catch (Throwable failure) {
+                            single.future().completeExceptionally(failure);
+                        }
+                        continue;
+                    }
+                    try {
+                        List<IObsData> results = putBatchDirect(batch);
+                        for (int i = 0; i < batch.size(); i++)
+                            batch.get(i).future().complete(results.get(i));
+                    } catch (Throwable batchFailure) {
+                        // Isolate per-caller validation or missing-key failures so a
+                        // bad update cannot fail unrelated concurrent callers.
+                        for (PendingPut item : batch) {
+                            try {
+                                item.future().complete(putSingleDirect(item.key(), item.observation()));
+                            } catch (Throwable individualFailure) {
+                                item.future().completeExceptionally(individualFailure);
+                            }
+                        }
+                    }
+                }
+            } finally {
+                if (registered) {
+                    synchronized (lock) {
+                        workerActive = false;
                     }
                 }
             }

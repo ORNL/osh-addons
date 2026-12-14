@@ -29,6 +29,7 @@ import org.sensorhub.impl.datastore.postgis.IdProviderType;
 import org.sensorhub.impl.datastore.postgis.store.PostgisStore;
 import org.sensorhub.impl.datastore.postgis.builder.IteratorResultSet;
 import org.sensorhub.impl.datastore.postgis.builder.ParameterizedQuery;
+import org.sensorhub.impl.datastore.postgis.archive.UtcJdbcTime;
 import org.sensorhub.impl.datastore.postgis.builder.QueryBuilderCommandStore;
 import org.sensorhub.impl.datastore.postgis.utils.SerializerUtils;
 import org.slf4j.Logger;
@@ -36,6 +37,7 @@ import org.slf4j.LoggerFactory;
 import org.vast.data.DataBlockByte;
 
 import java.sql.*;
+import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -277,9 +279,9 @@ public class PostgisCommandStoreImpl extends PostgisStore<QueryBuilderCommandSto
                 }
             }
             // required
-            Timestamp issueTimestamp = resultSet.getTimestamp(String.valueOf(ISSUE_TIME), UTC_LOCAL);
-            if (!resultSet.wasNull()) {
-                commandDataBuilder = commandDataBuilder.withIssueTime(issueTimestamp.toInstant());
+            Instant issueInstant = UtcJdbcTime.getInstant(resultSet, String.valueOf(ISSUE_TIME));
+            if (issueInstant != null) {
+                commandDataBuilder = commandDataBuilder.withIssueTime(issueInstant);
             }
 
             if (!noFields || fields.contains(SENDER_ID)) {
@@ -353,7 +355,7 @@ public class PostgisCommandStoreImpl extends PostgisStore<QueryBuilderCommandSto
 
                 // insert issueTime as timestamp
                 if (cmd.getIssueTime() != null) {
-                    preparedStatement.setTimestamp(4, Timestamp.from(cmd.getIssueTime()), UTC_LOCAL);
+                    UtcJdbcTime.setInstant(preparedStatement, 4, cmd.getIssueTime());
                 } else {
                     preparedStatement.setNull(4, Types.TIMESTAMP_WITH_TIMEZONE);
                 }
@@ -418,9 +420,9 @@ public class PostgisCommandStoreImpl extends PostgisStore<QueryBuilderCommandSto
                         cmdDataBuilder = cmdDataBuilder.withSender(senderId);
                     }
 
-                    Timestamp issueTimestamp = resultSet.getTimestamp(String.valueOf(ISSUE_TIME), UTC_LOCAL);
-                    if (!resultSet.wasNull()) {
-                        cmdDataBuilder = cmdDataBuilder.withIssueTime(issueTimestamp.toInstant());
+                    Instant issueInstant = UtcJdbcTime.getInstant(resultSet, String.valueOf(ISSUE_TIME));
+                    if (issueInstant != null) {
+                        cmdDataBuilder = cmdDataBuilder.withIssueTime(issueInstant);
                     }
 
                     // get datastream schema from datastreamId
@@ -458,7 +460,7 @@ public class PostgisCommandStoreImpl extends PostgisStore<QueryBuilderCommandSto
                 }
 
                 if (value.getIssueTime() != null) {
-                    preparedStatement.setTimestamp(4, Timestamp.from(value.getIssueTime()), UTC_LOCAL);
+                    UtcJdbcTime.setInstant(preparedStatement, 4, value.getIssueTime());
                 } else {
                     preparedStatement.setNull(4, Types.TIMESTAMP_WITH_TIMEZONE);
                 }
@@ -569,13 +571,12 @@ public class PostgisCommandStoreImpl extends PostgisStore<QueryBuilderCommandSto
             if (transientStreamIds.isEmpty()) {
                 return 0;
             }
-            Timestamp cutoffTs = Timestamp.from(cutoff);
             List<Long> candidateIds = new ArrayList<>();
             java.sql.Array transientStreamArray = connection.createArrayOf(
                     "bigint", transientStreamIds.toArray(new Long[0]));
             try (PreparedStatement selectStmt = connection.prepareStatement(selectCandidatesSql)) {
                 selectStmt.setArray(1, transientStreamArray);
-                selectStmt.setTimestamp(2, cutoffTs, UTC_LOCAL);
+                UtcJdbcTime.setInstant(selectStmt, 2, cutoff);
                 selectStmt.setInt(3, maxBatchSize);
                 try (ResultSet rs = selectStmt.executeQuery()) {
                     while (rs.next()) {
