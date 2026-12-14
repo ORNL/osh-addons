@@ -1928,18 +1928,30 @@ public final class ArchiveCompactionManager {
         }
     }
 
-    private Path resolveSafeRegularDeleteTarget(Path relative) throws IOException {
+    Path resolveSafeRegularDeleteTarget(Path relative) throws IOException {
         if (relative == null || relative.isAbsolute())
             return null;
-        Path normalized = root.resolve(relative).normalize();
-        if (!normalized.startsWith(root) || normalized.equals(root))
+        Path realRoot = root.toRealPath();
+        Path normalized = realRoot.resolve(relative).normalize();
+        if (!normalized.startsWith(realRoot) || normalized.equals(realRoot))
             throw new IOException("Refusing to unlink path outside archive root: " + relative);
-        if (!Files.exists(normalized, LinkOption.NOFOLLOW_LINKS))
-            return normalized;
+        Path current = realRoot;
+        for (Path part : realRoot.relativize(normalized)) {
+            current = current.resolve(part);
+            if (!Files.exists(current, LinkOption.NOFOLLOW_LINKS))
+                return normalized;
+            BasicFileAttributes partAttrs = Files.readAttributes(
+                    current, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (partAttrs.isSymbolicLink())
+                throw new IOException("Refusing to traverse symbolic link under archive root: " + current);
+        }
         BasicFileAttributes attrs = Files.readAttributes(
                 normalized, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
         if (attrs.isSymbolicLink() || !attrs.isRegularFile())
             throw new IOException("Refusing to unlink non-regular archive entry: " + normalized);
+        Path parent = normalized.getParent();
+        if (parent == null || !parent.toRealPath().startsWith(realRoot))
+            throw new IOException("Refusing to unlink path resolving outside archive root: " + normalized);
         return normalized;
     }
 
