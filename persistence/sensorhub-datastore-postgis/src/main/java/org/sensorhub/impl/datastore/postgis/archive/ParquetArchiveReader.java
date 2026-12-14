@@ -171,11 +171,20 @@ public final class ParquetArchiveReader {
     private static final Map<Path, java.util.Optional<Local9pParquetCache>> SHARED_LOCAL_9P_CACHES =
             new ConcurrentHashMap<>();
 
+    private static final long MAX_VERIFIED_OBJECT_CACHE_ENTRIES = 65_536L;
+    private static final long MAX_RESULT_TIME_CACHE_ENTRIES = 65_536L;
+
     private final Path root;
     private final TieredArchiveConfig config;
-    private final Map<Path, VerificationStamp> verifiedObjects = new ConcurrentHashMap<>();
+    private final Cache<Path, VerificationStamp> verifiedObjectsCache = CacheBuilder.newBuilder()
+            .maximumSize(MAX_VERIFIED_OBJECT_CACHE_ENTRIES)
+            .build();
+    private final Map<Path, VerificationStamp> verifiedObjects = verifiedObjectsCache.asMap();
     private final Object[] verificationLocks = createVerificationLocks();
-    private final Map<String, java.util.Optional<Instant>> maxResultTimeBySha256 = new ConcurrentHashMap<>();
+    private final Cache<String, java.util.Optional<Instant>> maxResultTimeCache = CacheBuilder.newBuilder()
+            .maximumSize(MAX_RESULT_TIME_CACHE_ENTRIES)
+            .build();
+    private final Map<String, java.util.Optional<Instant>> maxResultTimeBySha256 = maxResultTimeCache.asMap();
     private final Cache<CqlGenerationCountKey, Long> cqlGenerationCounts = CacheBuilder.newBuilder()
             .maximumSize(MAX_CQL_COUNT_CACHE_ENTRIES)
             .build();
@@ -1225,32 +1234,42 @@ public final class ParquetArchiveReader {
         if (objects.byFilename().isEmpty())
             return;
         Map<String, java.util.Optional<Instant>> discovered = new HashMap<>();
-        try (DuckDbResourcePolicy.Session duckSession = DuckDbResourcePolicy.open(config, "metadata-max-result")) {
-            if (shouldProactivelyStage(objects, duckSession.operationDirectory())) {
-                AuthorizedObjects staged = stageAuthorizedObjectsLocally(objects, duckSession.operationDirectory());
-                try {
-                    executeMaxResultTimesQuery(duckSession, staged, false, discovered);
-                } finally {
-                    cleanupStagedBatchObjects(staged);
-                }
-            } else {
-                try {
-                    executeMaxResultTimesQuery(duckSession, objects, true, discovered);
-                } catch (Exception directError) {
-                    if (!isTransientReadMemoryError(directError))
-                        throw directError;
+        AuthorizedObjects preStaged = null;
+        try {
+            if (shouldProactivelyStageIntoLocalCache(objects)) {
+                preStaged = stageAuthorizedObjectsLocally(objects, null);
+            }
+            try (DuckDbResourcePolicy.Session duckSession = DuckDbResourcePolicy.open(config, "metadata-max-result")) {
+                if (preStaged != null) {
+                    executeMaxResultTimesQuery(duckSession, preStaged, false, discovered);
+                } else if (shouldProactivelyStage(objects, duckSession.operationDirectory())) {
                     AuthorizedObjects staged = stageAuthorizedObjectsLocally(objects, duckSession.operationDirectory());
                     try {
-                        discovered.clear();
                         executeMaxResultTimesQuery(duckSession, staged, false, discovered);
                     } finally {
                         cleanupStagedBatchObjects(staged);
+                    }
+                } else {
+                    try {
+                        executeMaxResultTimesQuery(duckSession, objects, true, discovered);
+                    } catch (Exception directError) {
+                        if (!isTransientReadMemoryError(directError))
+                            throw directError;
+                        AuthorizedObjects staged = stageAuthorizedObjectsLocally(objects, duckSession.operationDirectory());
+                        try {
+                            discovered.clear();
+                            executeMaxResultTimesQuery(duckSession, staged, false, discovered);
+                        } finally {
+                            cleanupStagedBatchObjects(staged);
+                        }
                     }
                 }
             }
         } catch (Exception e) {
             throw new IllegalStateException("Cannot inspect max result_time from " + uncached.size() +
                     " archive generation(s)", e);
+        } finally {
+            cleanupStagedBatchObjects(preStaged);
         }
         for (ArchiveGeneration generation : uncached) {
             maxResultTimeBySha256.putIfAbsent(
@@ -1501,22 +1520,16 @@ public final class ParquetArchiveReader {
                 auth, filter, allowedDataStreams, allowedFois, false, true, limit,
                 limit != Long.MAX_VALUE);
         boolean[] emittedAny = {false};
-        try (DuckDbResourcePolicy.Session duckSession = DuckDbResourcePolicy.open(config, "metadata-query")) {
-            if (shouldProactivelyStage(objects, duckSession.operationDirectory())) {
-                AuthorizedObjects staged = stageAuthorizedObjectsLocally(objects, duckSession.operationDirectory());
-                try {
+        AuthorizedObjects preStaged = null;
+        try {
+            if (shouldProactivelyStageIntoLocalCache(objects)) {
+                preStaged = stageAuthorizedObjectsLocally(objects, null);
+            }
+            try (DuckDbResourcePolicy.Session duckSession = DuckDbResourcePolicy.open(config, "metadata-query")) {
+                if (preStaged != null) {
                     executeForEachMetadataPlan(
-                            duckSession, planFactory.apply(staged), staged, false, consumer, emittedAny);
-                } finally {
-                    cleanupStagedBatchObjects(staged);
-                }
-            } else {
-                try {
-                    executeForEachMetadataPlan(
-                            duckSession, planFactory.apply(objects), objects, true, consumer, emittedAny);
-                } catch (Exception directError) {
-                    if (emittedAny[0] || !isTransientReadMemoryError(directError))
-                        throw directError;
+                            duckSession, planFactory.apply(preStaged), preStaged, false, consumer, emittedAny);
+                } else if (shouldProactivelyStage(objects, duckSession.operationDirectory())) {
                     AuthorizedObjects staged = stageAuthorizedObjectsLocally(objects, duckSession.operationDirectory());
                     try {
                         executeForEachMetadataPlan(
@@ -1524,11 +1537,28 @@ public final class ParquetArchiveReader {
                     } finally {
                         cleanupStagedBatchObjects(staged);
                     }
+                } else {
+                    try {
+                        executeForEachMetadataPlan(
+                                duckSession, planFactory.apply(objects), objects, true, consumer, emittedAny);
+                    } catch (Exception directError) {
+                        if (emittedAny[0] || !isTransientReadMemoryError(directError))
+                            throw directError;
+                        AuthorizedObjects staged = stageAuthorizedObjectsLocally(objects, duckSession.operationDirectory());
+                        try {
+                            executeForEachMetadataPlan(
+                                    duckSession, planFactory.apply(staged), staged, false, consumer, emittedAny);
+                        } finally {
+                            cleanupStagedBatchObjects(staged);
+                        }
+                    }
                 }
             }
         } catch (Exception e) {
             throw new IllegalStateException("Cannot scan metadata from " + generations.size() +
                     " archive generation(s)", e);
+        } finally {
+            cleanupStagedBatchObjects(preStaged);
         }
     }
 
@@ -2231,24 +2261,17 @@ public final class ParquetArchiveReader {
         AuthorizedObjects objects = authorize(generations);
         if (objects.byFilename().isEmpty())
             return;
-        try (DuckDbResourcePolicy.Session duckSession = DuckDbResourcePolicy.open(config, operationName)) {
-            if (shouldProactivelyStage(objects, duckSession.operationDirectory())) {
-                AuthorizedObjects staged = stageAuthorizedObjectsLocally(objects, duckSession.operationDirectory());
-                try {
+        AuthorizedObjects preStaged = null;
+        try {
+            if (shouldProactivelyStageIntoLocalCache(objects)) {
+                preStaged = stageAuthorizedObjectsLocally(objects, null);
+            }
+            try (DuckDbResourcePolicy.Session duckSession = DuckDbResourcePolicy.open(config, operationName)) {
+                if (preStaged != null) {
                     executeAccumulateMatchingIdsCql(
-                            duckSession, staged, sortedTargetIds, filter, allowedDataStreams, allowedFois,
+                            duckSession, preStaged, sortedTargetIds, filter, allowedDataStreams, allowedFois,
                             countsByGen, false);
-                } finally {
-                    cleanupStagedBatchObjects(staged);
-                }
-            } else {
-                try {
-                    executeAccumulateMatchingIdsCql(
-                            duckSession, objects, sortedTargetIds, filter, allowedDataStreams, allowedFois,
-                            countsByGen, true);
-                } catch (Exception directError) {
-                    if (!isTransientReadMemoryError(directError))
-                        throw directError;
+                } else if (shouldProactivelyStage(objects, duckSession.operationDirectory())) {
                     AuthorizedObjects staged = stageAuthorizedObjectsLocally(objects, duckSession.operationDirectory());
                     try {
                         executeAccumulateMatchingIdsCql(
@@ -2257,6 +2280,23 @@ public final class ParquetArchiveReader {
                     } finally {
                         cleanupStagedBatchObjects(staged);
                     }
+                } else {
+                    try {
+                        executeAccumulateMatchingIdsCql(
+                                duckSession, objects, sortedTargetIds, filter, allowedDataStreams, allowedFois,
+                                countsByGen, true);
+                    } catch (Exception directError) {
+                        if (!isTransientReadMemoryError(directError))
+                            throw directError;
+                        AuthorizedObjects staged = stageAuthorizedObjectsLocally(objects, duckSession.operationDirectory());
+                        try {
+                            executeAccumulateMatchingIdsCql(
+                                    duckSession, staged, sortedTargetIds, filter, allowedDataStreams, allowedFois,
+                                    countsByGen, false);
+                        } finally {
+                            cleanupStagedBatchObjects(staged);
+                        }
+                    }
                 }
             }
         } catch (IllegalStateException | IllegalArgumentException e) {
@@ -2264,6 +2304,8 @@ public final class ParquetArchiveReader {
         } catch (Exception e) {
             throw new IllegalStateException("Cannot count targeted CQL matches from " + generations.size() +
                     " archive generation(s)", e);
+        } finally {
+            cleanupStagedBatchObjects(preStaged);
         }
     }
 
@@ -2523,6 +2565,8 @@ public final class ParquetArchiveReader {
     }
 
     private static void cleanupStagedBatchObjects(AuthorizedObjects staged) {
+        if (staged == null)
+            return;
         Path parent = null;
         for (String filename : staged.byFilename().keySet()) {
             try {
@@ -2785,29 +2829,40 @@ public final class ParquetArchiveReader {
         ObsFilter unbounded = ObsFilter.Builder.from(filter).withLimit(Long.MAX_VALUE).build();
         Function<AuthorizedObjects, QueryPlan> planFactory = auth -> queryPlan(
                 auth, unbounded, allowedDataStreams, allowedFois, false, true, Long.MAX_VALUE, false);
-        try (DuckDbResourcePolicy.Session duckSession = DuckDbResourcePolicy.open(config, "cold-count")) {
-            if (shouldProactivelyStage(objects, duckSession.operationDirectory())) {
-                AuthorizedObjects staged = stageAuthorizedObjectsLocally(objects, duckSession.operationDirectory());
-                try {
-                    return executeCountPlan(duckSession, planFactory.apply(staged), staged, filter, false);
-                } finally {
-                    cleanupStagedBatchObjects(staged);
-                }
+        AuthorizedObjects preStaged = null;
+        try {
+            if (shouldProactivelyStageIntoLocalCache(objects)) {
+                preStaged = stageAuthorizedObjectsLocally(objects, null);
             }
-            try {
-                return executeCountPlan(duckSession, planFactory.apply(objects), objects, filter, true);
-            } catch (Exception directError) {
-                if (!isTransientReadMemoryError(directError))
-                    throw directError;
-                AuthorizedObjects staged = stageAuthorizedObjectsLocally(objects, duckSession.operationDirectory());
+            try (DuckDbResourcePolicy.Session duckSession = DuckDbResourcePolicy.open(config, "cold-count")) {
+                if (preStaged != null) {
+                    return executeCountPlan(duckSession, planFactory.apply(preStaged), preStaged, filter, false);
+                }
+                if (shouldProactivelyStage(objects, duckSession.operationDirectory())) {
+                    AuthorizedObjects staged = stageAuthorizedObjectsLocally(objects, duckSession.operationDirectory());
+                    try {
+                        return executeCountPlan(duckSession, planFactory.apply(staged), staged, filter, false);
+                    } finally {
+                        cleanupStagedBatchObjects(staged);
+                    }
+                }
                 try {
-                    return executeCountPlan(duckSession, planFactory.apply(staged), staged, filter, false);
-                } finally {
-                    cleanupStagedBatchObjects(staged);
+                    return executeCountPlan(duckSession, planFactory.apply(objects), objects, filter, true);
+                } catch (Exception directError) {
+                    if (!isTransientReadMemoryError(directError))
+                        throw directError;
+                    AuthorizedObjects staged = stageAuthorizedObjectsLocally(objects, duckSession.operationDirectory());
+                    try {
+                        return executeCountPlan(duckSession, planFactory.apply(staged), staged, filter, false);
+                    } finally {
+                        cleanupStagedBatchObjects(staged);
+                    }
                 }
             }
         } catch (Exception e) {
             throw new IllegalStateException("Cannot count " + generations.size() + " archive generation(s)", e);
+        } finally {
+            cleanupStagedBatchObjects(preStaged);
         }
     }
 
