@@ -179,9 +179,7 @@ public class VideoTranscoder implements ISOSCustomSerializer
                 // init FFMPEG objects
                 av_log_set_level(log.isDebugEnabled() ? AV_LOG_INFO : AV_LOG_FATAL);
                 dec_pkt = av_packet_alloc();
-                av_init_packet(dec_pkt);
                 enc_pkt = av_packet_alloc();
-                av_init_packet(enc_pkt);
                 av_frame = av_frame_alloc();
                 sws_frame = av_frame_alloc();
 
@@ -377,11 +375,9 @@ public class VideoTranscoder implements ISOSCustomSerializer
                 av_frame_free(sws_frame);
             }
             if (decode_ctx != null) {
-                avcodec_close(decode_ctx);
                 avcodec_free_context(decode_ctx);
             }
             if (encode_ctx != null) {
-                avcodec_close(encode_ctx);
                 avcodec_free_context(encode_ctx);
             }
             if (sws_ctx != null) {
