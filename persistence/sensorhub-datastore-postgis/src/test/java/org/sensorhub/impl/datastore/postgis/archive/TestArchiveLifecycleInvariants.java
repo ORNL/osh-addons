@@ -86,7 +86,7 @@ public class TestArchiveLifecycleInvariants {
     }
 
     @Test
-    public void mutationLocksUseOneOrderedSetBasedStatementForLargeBatches() throws Exception {
+    public void mutationLocksUseOneOrderedSetBasedStatementForBoundedBatches() throws Exception {
         List<String> sql = new ArrayList<>();
         AtomicInteger executions = new AtomicInteger();
         AtomicReference<List<Long>> boundIds = new AtomicReference<>();
@@ -117,10 +117,11 @@ public class TestArchiveLifecycleInvariants {
                     default -> defaultValue(method.getReturnType());
                 });
 
-        List<Long> requested = new ArrayList<>(10_001);
-        for (long id = 10_000; id >= 1; id--)
+        int batchSize = ArchiveCatalog.OBSERVATION_LOCK_ESCALATION_THRESHOLD;
+        List<Long> requested = new ArrayList<>(batchSize + 1);
+        for (long id = batchSize; id >= 1; id--)
             requested.add(id);
-        requested.add(5_000L); // duplicates must not request the same xact lock twice
+        requested.add(500L); // duplicates must not request the same xact lock twice
 
         ArchiveCatalog catalog = new ArchiveCatalog(
                 () -> { throw new AssertionError("provider must not be used"); }, "lock_probe", 7);
@@ -131,10 +132,46 @@ public class TestArchiveLifecycleInvariants {
         assertTrue(sql.get(0).contains("pg_advisory_xact_lock_shared"));
         assertTrue(sql.get(1).contains("WITH ORDINALITY"));
         assertTrue(sql.get(1).contains("ORDER BY ordinal"));
-        assertEquals(10_000, boundIds.get().size());
+        assertEquals(batchSize, boundIds.get().size());
         for (int index = 0; index < boundIds.get().size(); index++)
             assertEquals(index + 1L, boundIds.get().get(index).longValue());
         assertTrue(arrayFreed.get());
+    }
+
+    @Test
+    public void mutationLocksEscalateLargeBatchesToSingleExclusiveStoreLock() throws Exception {
+        List<String> sql = new ArrayList<>();
+        AtomicInteger executions = new AtomicInteger();
+        AtomicBoolean arrayCreated = new AtomicBoolean();
+
+        Connection connection = (Connection) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[]{Connection.class}, (proxy, method, arguments) -> switch (method.getName()) {
+                    case "getAutoCommit" -> false;
+                    case "createArrayOf" -> {
+                        arrayCreated.set(true);
+                        throw new AssertionError("Escalated lock must not allocate per-ID bigint array");
+                    }
+                    case "prepareStatement" -> {
+                        String statementSql = (String) arguments[0];
+                        sql.add(statementSql);
+                        yield preparedStatement(executions, new AtomicReference<>(List.of()));
+                    }
+                    default -> defaultValue(method.getReturnType());
+                });
+
+        List<Long> requested = new ArrayList<>(10_000);
+        for (long id = 10_000; id >= 1; id--)
+            requested.add(id);
+
+        ArchiveCatalog catalog = new ArchiveCatalog(
+                () -> { throw new AssertionError("provider must not be used"); }, "lock_escalation_probe", 7);
+        catalog.lockForMutation(connection, requested);
+
+        assertEquals("Escalated large batch must acquire exactly one exclusive store lock", 1, executions.get());
+        assertEquals(1, sql.size());
+        assertTrue(sql.get(0).contains("pg_advisory_xact_lock("));
+        assertFalse(sql.get(0).contains("pg_advisory_xact_lock_shared"));
+        assertFalse(arrayCreated.get());
     }
 
     @Test

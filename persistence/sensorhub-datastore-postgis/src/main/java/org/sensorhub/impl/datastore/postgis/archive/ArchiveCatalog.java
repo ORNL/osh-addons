@@ -246,6 +246,16 @@ public final class ArchiveCatalog {
         return idScope;
     }
 
+    /**
+     * Above this distinct observation count, {@link #lockForMutation(Connection, Collection)}
+     * escalates directly to {@link #lockForActivation(Connection)} (one exclusive store-level
+     * advisory lock) before acquiring the shared store lock. This prevents large batch writes,
+     * removals, or swaps from exhausting PostgreSQL's shared lock table
+     * ({@code max_locks_per_transaction}, default 64 x max_connections) while avoiding
+     * shared-to-exclusive lock-upgrade deadlocks.
+     */
+    static final int OBSERVATION_LOCK_ESCALATION_THRESHOLD = 1024;
+
     public void lockForActivation(Connection connection) throws SQLException {
         requireTransaction(connection);
         try (PreparedStatement statement = connection.prepareStatement(
@@ -261,12 +271,16 @@ public final class ArchiveCatalog {
 
     public void lockForMutation(Connection connection, Collection<Long> observationIds) throws SQLException {
         requireTransaction(connection);
+        List<Long> ordered = observationIds.stream().distinct().sorted().toList();
+        if (ordered.size() > OBSERVATION_LOCK_ESCALATION_THRESHOLD) {
+            lockForActivation(connection);
+            return;
+        }
         try (PreparedStatement storeLock = connection.prepareStatement(
                 "SELECT pg_advisory_xact_lock_shared(hashtextextended(?, 0))")) {
             storeLock.setString(1, storeMutationLockKey());
             storeLock.execute();
         }
-        List<Long> ordered = observationIds.stream().distinct().sorted().toList();
         if (ordered.isEmpty())
             return;
         java.sql.Array ids = connection.createArrayOf("bigint", ordered.toArray(Long[]::new));
@@ -275,11 +289,10 @@ public final class ArchiveCatalog {
                         "SELECT pg_advisory_xact_lock(hashtextextended(? || observation_id::text, 0)) " +
                         "FROM unnest(?::bigint[]) WITH ORDINALITY requested(observation_id, ordinal) " +
                         "ORDER BY ordinal) acquired")) {
-            // One server round trip acquires every per-ID lock.  The Java-side
-            // sort plus WITH ORDINALITY makes the evaluation order explicit;
-            // the volatile lock call cannot be elided from the ordered derived
-            // table.  This preserves deadlock avoidance without turning a
-            // 10,000-row JDBC batch into 10,000 network round trips.
+            // One server round trip acquires every per-ID lock for batches up to
+            // OBSERVATION_LOCK_ESCALATION_THRESHOLD. The Java-side sort plus WITH ORDINALITY
+            // makes the evaluation order explicit; the volatile lock call cannot be elided
+            // from the ordered derived table.
             observationLock.setString(1, observationMutationLockPrefix());
             observationLock.setArray(2, ids);
             try (ResultSet result = observationLock.executeQuery()) {
@@ -9142,11 +9155,12 @@ public final class ArchiveCatalog {
             connection.setAutoCommit(false);
             try {
                 lockForActivation(connection);
+                // lockForActivation holds the exclusive store-wide advisory lock, which
+                // strictly excludes every concurrent lockForMutation (they acquire the
+                // shared store-wide lock first). Acquiring per-observation locks here is
+                // redundant and overflows PostgreSQL's max_locks_per_transaction shared
+                // memory table on large multi-year compaction swaps.
                 Set<Long> allReferencedUnderLock = queryReferencedObservationIds(connection, sourceGenerationIds);
-                Set<Long> lockObsIds = new HashSet<>(allReferencedUnderLock);
-                if (foldedOverlays != null)
-                    lockObsIds.addAll(foldedOverlays.keySet());
-                lockForMutation(connection, lockObsIds);
                 try (Statement holdLock = connection.createStatement()) {
                     holdLock.execute("LOCK TABLE oscar_retention_hold IN SHARE ROW EXCLUSIVE MODE");
                 }
