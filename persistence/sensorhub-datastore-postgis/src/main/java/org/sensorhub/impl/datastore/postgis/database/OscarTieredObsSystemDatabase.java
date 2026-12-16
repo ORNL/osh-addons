@@ -148,16 +148,21 @@ public class OscarTieredObsSystemDatabase extends PostgisObsSystemDatabase {
             store.compactDrainedMutableHotTables();
             store.reindexMutableHotTables();
         }
-        var compactionSummary = store.runCompactionCycle(Instant.now());
-        if (compactionSummary.daysCompacted() > 0 ||
-                compactionSummary.monthsConsolidated() > 0 ||
-                compactionSummary.monthlyGenerationsDefragmented() > 0 ||
-                compactionSummary.deletingGenerationsDrained() > 0) {
-            getLogger().info("OSCAR archive compaction cycle: days={}, months={}, defrag={}, drained={}",
-                    compactionSummary.daysCompacted(),
-                    compactionSummary.monthsConsolidated(),
-                    compactionSummary.monthlyGenerationsDefragmented(),
-                    compactionSummary.deletingGenerationsDrained());
+        try {
+            var compactionSummary = store.runCompactionCycle(Instant.now());
+            if (compactionSummary.daysCompacted() > 0 ||
+                    compactionSummary.monthsConsolidated() > 0 ||
+                    compactionSummary.monthlyGenerationsDefragmented() > 0 ||
+                    compactionSummary.deletingGenerationsDrained() > 0) {
+                getLogger().info("OSCAR archive compaction cycle: days={}, months={}, defrag={}, drained={}",
+                        compactionSummary.daysCompacted(),
+                        compactionSummary.monthsConsolidated(),
+                        compactionSummary.monthlyGenerationsDefragmented(),
+                        compactionSummary.deletingGenerationsDrained());
+            }
+        } catch (Throwable compactionErr) {
+            getLogger().error("Parquet archive compaction failed; hot data and uncompacted Parquet generations were retained",
+                    compactionErr);
         }
         if (commandStore != null) {
             int prunedCommands = commandStore.purgeCompletedTransientCommandsBefore(
@@ -173,6 +178,17 @@ public class OscarTieredObsSystemDatabase extends PostgisObsSystemDatabase {
                         "oldest row was received {} minutes ago; raw data is retained until " +
                         "a verified Parquet generation can be activated", residence.toMinutes());
         });
+    }
+
+    public org.sensorhub.impl.datastore.postgis.archive.ArchiveCompactionManager.CompactionHealthSnapshot getCompactionHealthSnapshot() {
+        if (!(obsStore instanceof OscarTieredObsStore store))
+            return null;
+        return store.getCompactionHealthSnapshot();
+    }
+
+    public java.util.Map<String, Object> getCompactionHealthMap() {
+        var snapshot = getCompactionHealthSnapshot();
+        return snapshot != null ? snapshot.toMap() : null;
     }
 
     /** Anchors every normal generation to a stable UTC Hive partition window. */
