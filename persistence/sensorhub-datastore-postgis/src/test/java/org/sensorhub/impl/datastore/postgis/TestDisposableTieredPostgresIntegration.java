@@ -6211,6 +6211,37 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
         assertEquals(0, sandbox.countMatchingEntries(new ObsFilter.Builder().build()));
     }
 
+    @Test
+    public void largeObservationLockBatchEscalatesWithoutSharedMemoryExhaustion() throws Exception {
+        ArchiveCatalog catalog = new ArchiveCatalog(() -> {
+            throw new AssertionError("provider must not be used when caller passes Connection");
+        }, TABLE, 1);
+        List<Long> ids = new ArrayList<>(12_000);
+        for (long id = 1L; id <= 12_000L; id++) {
+            ids.add(id);
+        }
+        try (Connection connection = open()) {
+            connection.setAutoCommit(false);
+            try {
+                // Exceeds PostgreSQL default max_locks_per_transaction * max_connections (~6,400);
+                // escalation to a single exclusive store-wide advisory lock must succeed cleanly.
+                catalog.lockForMutation(connection, ids);
+                try (Statement st = connection.createStatement();
+                     ResultSet rs = st.executeQuery(
+                             "SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory'")) {
+                    assertTrue(rs.next());
+                    assertEquals("Escalated batch must hold exactly one advisory lock", 1L, rs.getLong(1));
+                }
+                connection.commit();
+            } catch (Exception e) {
+                connection.rollback();
+                throw e;
+            } finally {
+                connection.setAutoCommit(true);
+            }
+        }
+    }
+
     private static String toPostgresPositionalSql(String jdbcSql) {
         StringBuilder out = new StringBuilder();
         int index = 1;
