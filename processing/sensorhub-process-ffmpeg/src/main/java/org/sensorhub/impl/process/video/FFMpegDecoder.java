@@ -203,7 +203,6 @@ public class FFMpegDecoder extends ExecutableProcessImpl
             // init FFMPEG objects
             av_log_set_level(getLogger().isDebugEnabled() ? AV_LOG_INFO : AV_LOG_FATAL);
             dec_pkt = av_packet_alloc();
-            av_init_packet(dec_pkt);
             av_frame = av_frame_alloc();
             sws_frame = av_frame_alloc();
             nativeFrameData = new BytePointer((long)50*1024);
@@ -323,7 +322,6 @@ public class FFMpegDecoder extends ExecutableProcessImpl
         }
 
         if (decode_ctx != null) {
-            avcodec_close(decode_ctx);
             avcodec_free_context(decode_ctx);
             decode_ctx = null;
         }

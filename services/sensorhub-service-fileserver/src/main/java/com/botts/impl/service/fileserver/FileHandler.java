@@ -24,6 +24,7 @@ import javax.servlet.ServletException;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.util.regex.Pattern;
 
 import static javax.servlet.http.HttpServletResponse.SC_FORBIDDEN;
 import static javax.servlet.http.HttpServletResponse.SC_UNAUTHORIZED;
@@ -34,6 +35,10 @@ public class FileHandler extends ResourceHandler {
     static final String INTERNAL_ERROR_MSG = "Internal server error";
     static final String INTERNAL_ERROR_LOG_MSG = INTERNAL_ERROR_MSG + " while processing request " + LOG_REQUEST_MSG;
     static final String ACCESS_DENIED_ERROR_MSG = "Permission denied";
+    public static final String TRUST_PROXY_HEADERS_PROP = "org.vast.ows.trustProxyHeaders";
+    private static final Pattern LOG_CONTROL_CHARS = Pattern.compile("[\\r\\n\\t\\p{Cntrl}]+");
+    private static final Pattern SENSITIVE_QUERY_PARAM = Pattern.compile(
+            "(?i)(^|&)(password|passwd|pwd|token|access_token|id_token|refresh_token|secret|api_key|apikey|key|auth|authorization|credential|credentials|session|sessionid|sig|signature)=([^&]*)");
 
     FileServerSecurity security;
     Logger log;
@@ -142,31 +147,56 @@ public class FileHandler extends ResourceHandler {
     {
         String method = req.getMethod();
         String url = req.getRequestURI();
-        String ip = req.getRemoteAddr();
+        String ip = resolveLoggedClientIp(req);
         String user = req.getRemoteUser() != null ? req.getRemoteUser() : "anonymous";
-
-        // if proxy header present, use source ip instead of proxy ip
-        String proxyHeader = req.getHeader("X-Forwarded-For");
-        if (proxyHeader != null)
-        {
-            String[] ips = proxyHeader.split(",");
-            if (ips.length >= 1)
-                ip = ips[0];
-        }
 
         // detect websocket upgrade
         if ("websocket".equalsIgnoreCase(req.getHeader("Upgrade")))
             method += "/Websocket";
 
-        // append decoded request if any
+        // append redacted query string if any
         String query = "";
         if (req.getQueryString() != null)
-            query = "?" + req.getQueryString();
+            query = "?" + redactSensitiveQueryParams(req.getQueryString());
 
         if (error != null)
-            log.error(INTERNAL_ERROR_LOG_MSG, method, url, query, ip, user, error);
+            log.error(INTERNAL_ERROR_LOG_MSG,
+                    sanitizeForLog(method), sanitizeForLog(url), sanitizeForLog(query),
+                    sanitizeForLog(ip), sanitizeForLog(user), error);
         else
-            log.info(LOG_REQUEST_MSG, method, url, query, ip, user);
+            log.info(LOG_REQUEST_MSG,
+                    sanitizeForLog(method), sanitizeForLog(url), sanitizeForLog(query),
+                    sanitizeForLog(ip), sanitizeForLog(user));
+    }
+
+    static String resolveLoggedClientIp(HttpServletRequest req)
+    {
+        String ip = req.getRemoteAddr();
+        if (Boolean.getBoolean(TRUST_PROXY_HEADERS_PROP))
+        {
+            String proxyHeader = req.getHeader("X-Forwarded-For");
+            if (proxyHeader != null && !proxyHeader.isBlank())
+            {
+                String[] ips = proxyHeader.split(",");
+                if (ips.length >= 1 && !ips[0].isBlank())
+                    ip = ips[0].trim();
+            }
+        }
+        return sanitizeForLog(ip);
+    }
+
+    static String redactSensitiveQueryParams(String queryString)
+    {
+        if (queryString == null || queryString.isEmpty())
+            return "";
+        return SENSITIVE_QUERY_PARAM.matcher(queryString).replaceAll("$1$2=[REDACTED]");
+    }
+
+    static String sanitizeForLog(String value)
+    {
+        if (value == null)
+            return "";
+        return LOG_CONTROL_CHARS.matcher(value).replaceAll("_");
     }
 
 }
