@@ -9955,6 +9955,31 @@ public final class ArchiveCatalog {
     }
 
     /**
+     * Counts currently uncompacted {@code RAW_EVENTS} generations in {@code ACTIVE} or
+     * {@code SEALED} state using the existing catalog table (zero additional indexes).
+     */
+    public long countPendingUncompactedEventGenerations() {
+        String sql = "SELECT COUNT(*) FROM oscar_archive_generation " +
+                "WHERE store_key = ? AND id_scope = ? AND profile = ? AND state IN ('ACTIVE', 'SEALED')";
+        try (Connection connection = connections.open()) {
+            boolean oldReadOnly = connection.isReadOnly();
+            connection.setReadOnly(true);
+            try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+                stmt.setString(1, storeKey);
+                stmt.setInt(2, idScope);
+                stmt.setString(3, TieredArchiveConfig.PROFILE_RAW_EVENTS);
+                try (ResultSet rs = stmt.executeQuery()) {
+                    return rs.next() ? rs.getLong(1) : 0L;
+                }
+            } finally {
+                connection.setReadOnly(oldReadOnly);
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot count uncompacted RAW_EVENTS generations", e);
+        }
+    }
+
+    /**
      * Retires the oldest unheld, unreferenced {@code SEALED} {@code RAW_TELEMETRY} or
      * {@code DAILY_TELEMETRY} generations older than {@code windowEndCutoff} into the
      * standard {@code DELETING} state so {@link ArchiveCompactionManager#drainDeletingGenerations}

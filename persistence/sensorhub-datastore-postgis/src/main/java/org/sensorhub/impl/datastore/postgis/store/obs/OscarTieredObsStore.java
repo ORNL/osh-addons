@@ -315,6 +315,12 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
         return archiveCompaction.runCompactionCycle(now);
     }
 
+    public ArchiveCompactionManager.CompactionHealthSnapshot getCompactionHealthSnapshot() {
+        if (archiveCompaction == null)
+            return null;
+        return archiveCompaction.getHealthSnapshot();
+    }
+
     public int drainDeletingGenerations(Instant now) {
         if (archiveCompaction == null)
             return 0;

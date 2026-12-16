@@ -71,6 +71,11 @@ public final class ArchiveCompactionManager {
     public static final int DEFAULT_MAX_UTC_DAYS_PER_CYCLE = 4;
     public static final int DEFAULT_MAX_MONTHLY_JOBS_PER_CYCLE = 1;
     public static final int MONTHLY_DEFRAG_OVERLAY_THRESHOLD = 64;
+    public static final int DEFAULT_MAX_SOURCE_FILES_PER_CYCLE = 512;
+    public static final long DEFAULT_MAX_SOURCE_BYTES_PER_CYCLE = 512L * 1024L * 1024L;
+    public static final long MIN_COMPACTION_FREE_BYTES = 256L * 1024L * 1024L;
+    public static final long MAX_REQUIRED_HEADROOM_BYTES = 2L * 1024L * 1024L * 1024L;
+    private static final int MAX_ERROR_SUMMARY_LENGTH = 240;
 
     private static final int DAILY_EVENTS_ROW_GROUP_SIZE = 8_192;
     private static final int MONTHLY_EVENTS_ROW_GROUP_SIZE = 16_384;
@@ -92,6 +97,7 @@ public final class ArchiveCompactionManager {
     private final Path root;
     private final Consumer<Collection<UUID>> retiredGenerationHook;
     private volatile boolean lastJobDeferredBusy;
+    private volatile boolean lastJobDeferredLowDisk;
     private volatile Instant lastFullPartialSweepAt;
     private volatile Duration fullPartialSweepInterval = DEFAULT_FULL_PARTIAL_SWEEP_INTERVAL;
     private final java.util.concurrent.atomic.AtomicLong fullPartialSweepCount = new java.util.concurrent.atomic.AtomicLong();
@@ -99,6 +105,46 @@ public final class ArchiveCompactionManager {
     private final Object dirtyDatesLock = new Object();
     private final java.util.concurrent.atomic.AtomicLong dirtyDateSequence = new java.util.concurrent.atomic.AtomicLong();
     private final LinkedHashMap<LocalDate, Long> dirtyDates = new LinkedHashMap<>(64, 0.75f, true);
+    private volatile java.util.function.LongSupplier freeSpaceProbe;
+    private final Object healthLock = new Object();
+    private int consecutiveFailures;
+    private long totalFailures;
+    private long totalCyclesSucceeded;
+    private Instant lastSuccessAt;
+    private Instant lastFailureAt;
+    private String lastErrorSummary;
+    private long pendingUncompactedEventFiles = -1L;
+    private boolean deferredLowDisk;
+    private long lastObservedFreeBytes = -1L;
+    private long lastRequiredHeadroomBytes = MIN_COMPACTION_FREE_BYTES;
+
+    public record CompactionHealthSnapshot(
+            int consecutiveFailures,
+            long totalFailures,
+            long totalCyclesSucceeded,
+            Instant lastSuccessAt,
+            Instant lastFailureAt,
+            String lastErrorSummary,
+            long pendingUncompactedEventFiles,
+            boolean deferredLowDisk,
+            long lastObservedFreeBytes,
+            long requiredHeadroomBytes) {
+        public Map<String, Object> toMap() {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("available", true);
+            out.put("consecutiveFailures", consecutiveFailures);
+            out.put("totalFailures", totalFailures);
+            out.put("totalCyclesSucceeded", totalCyclesSucceeded);
+            out.put("lastSuccessAt", lastSuccessAt != null ? lastSuccessAt.toString() : null);
+            out.put("lastFailureAt", lastFailureAt != null ? lastFailureAt.toString() : null);
+            out.put("lastErrorSummary", lastErrorSummary);
+            out.put("pendingUncompactedEventFiles", pendingUncompactedEventFiles >= 0L ? pendingUncompactedEventFiles : null);
+            out.put("deferredLowDisk", deferredLowDisk);
+            out.put("lastObservedFreeBytes", lastObservedFreeBytes >= 0L ? lastObservedFreeBytes : null);
+            out.put("requiredHeadroomBytes", requiredHeadroomBytes);
+            return out;
+        }
+    }
 
     public record CompactionCycleSummary(
             int daysCompacted,
@@ -134,6 +180,150 @@ public final class ArchiveCompactionManager {
         return DuckDbResourcePolicy.hasInteractiveWaiters();
     }
 
+    public CompactionHealthSnapshot getHealthSnapshot() {
+        synchronized (healthLock) {
+            return new CompactionHealthSnapshot(
+                    consecutiveFailures,
+                    totalFailures,
+                    totalCyclesSucceeded,
+                    lastSuccessAt,
+                    lastFailureAt,
+                    lastErrorSummary,
+                    pendingUncompactedEventFiles,
+                    deferredLowDisk,
+                    lastObservedFreeBytes,
+                    lastRequiredHeadroomBytes);
+        }
+    }
+
+    void setFreeSpaceProbeForTesting(java.util.function.LongSupplier probe) {
+        this.freeSpaceProbe = probe;
+    }
+
+    static long computeRequiredHeadroomBytes(long sourceBytes) {
+        long safeSource = Math.max(0L, sourceBytes);
+        long doubled = safeSource > (Long.MAX_VALUE / 2L) ? MAX_REQUIRED_HEADROOM_BYTES : safeSource * 2L;
+        return Math.max(MIN_COMPACTION_FREE_BYTES, Math.min(MAX_REQUIRED_HEADROOM_BYTES, doubled));
+    }
+
+    private long probeAvailableCompactionBytes() {
+        java.util.function.LongSupplier custom = this.freeSpaceProbe;
+        if (custom != null) {
+            return Math.max(0L, custom.getAsLong());
+        }
+        long minUsable = Long.MAX_VALUE;
+        try {
+            if (Files.exists(root)) {
+                FileStore archiveStore = Files.getFileStore(root);
+                minUsable = Math.min(minUsable, Math.max(0L, archiveStore.getUsableSpace()));
+            }
+        } catch (IOException | RuntimeException ignored) {
+        }
+        try {
+            Path scratchBase = (config.duckDbTemporaryDirectory != null && !config.duckDbTemporaryDirectory.isBlank())
+                    ? Path.of(config.duckDbTemporaryDirectory).toAbsolutePath().normalize()
+                    : root.resolve(".duckdb-tmp");
+            Path probeTarget = Files.exists(scratchBase) ? scratchBase : scratchBase.getParent();
+            if (probeTarget != null && Files.exists(probeTarget)) {
+                FileStore scratchStore = Files.getFileStore(probeTarget);
+                minUsable = Math.min(minUsable, Math.max(0L, scratchStore.getUsableSpace()));
+            }
+        } catch (IOException | RuntimeException ignored) {
+        }
+        return minUsable == Long.MAX_VALUE ? -1L : minUsable;
+    }
+
+    private long estimateSourceBytes(List<ArchiveGeneration> sources) {
+        long total = 0L;
+        for (ArchiveGeneration src : sources) {
+            if (src == null || src.objectPath() == null) {
+                continue;
+            }
+            try {
+                Path candidate = root.resolve(src.objectPath().normalize()).normalize();
+                if (Files.isRegularFile(candidate, LinkOption.NOFOLLOW_LINKS)) {
+                    total += Math.max(0L, Files.size(candidate));
+                    continue;
+                }
+            } catch (IOException | RuntimeException ignored) {
+            }
+            total += Math.max(0L, src.rowCount()) * 256L;
+        }
+        return total;
+    }
+
+    private boolean hasSufficientDiskHeadroom(List<ArchiveGeneration> sources, Instant jobWindowStart, Instant jobWindowEnd) {
+        long sourceBytes = estimateSourceBytes(sources);
+        long required = computeRequiredHeadroomBytes(sourceBytes);
+        long freeBytes = probeAvailableCompactionBytes();
+        synchronized (healthLock) {
+            lastObservedFreeBytes = freeBytes;
+            lastRequiredHeadroomBytes = required;
+        }
+        if (freeBytes >= 0L && freeBytes < required) {
+            lastJobDeferredLowDisk = true;
+            String summary = "Compaction deferred: low free disk headroom (" +
+                    (freeBytes / (1024L * 1024L)) + " MiB free < " +
+                    (required / (1024L * 1024L)) + " MiB required)";
+            synchronized (healthLock) {
+                deferredLowDisk = true;
+                lastErrorSummary = summary;
+            }
+            LOG.warn("{} for compaction window [{}, {})", summary, jobWindowStart, jobWindowEnd);
+            return false;
+        }
+        return true;
+    }
+
+    private void recordCycleSuccess(Instant now) {
+        long pending = -1L;
+        try {
+            pending = catalog.countPendingUncompactedEventGenerations();
+        } catch (RuntimeException ignored) {
+        }
+        synchronized (healthLock) {
+            consecutiveFailures = 0;
+            totalCyclesSucceeded++;
+            lastSuccessAt = now;
+            if (pending >= 0L) {
+                pendingUncompactedEventFiles = pending;
+            }
+            if (!lastJobDeferredLowDisk) {
+                deferredLowDisk = false;
+                lastErrorSummary = null;
+            }
+        }
+    }
+
+    void recordCycleFailure(Throwable error, Instant now) {
+        String summary = sanitizeErrorSummary(error);
+        synchronized (healthLock) {
+            consecutiveFailures++;
+            totalFailures++;
+            lastFailureAt = now;
+            lastErrorSummary = summary;
+        }
+    }
+
+    static String sanitizeErrorSummary(Throwable error) {
+        if (error == null) {
+            return "Unknown compaction error";
+        }
+        Throwable rootCause = error;
+        int depth = 0;
+        while (rootCause.getCause() != null && rootCause.getCause() != rootCause && depth++ < 8) {
+            rootCause = rootCause.getCause();
+        }
+        String rawMsg = rootCause.getMessage();
+        String combined = rootCause.getClass().getSimpleName() +
+                (rawMsg != null && !rawMsg.isBlank() ? ": " + rawMsg : "");
+        String singleLine = combined.replace('\r', ' ').replace('\n', ' ').replaceAll("\\s+", " ").trim();
+        if (singleLine.length() > MAX_ERROR_SUMMARY_LENGTH) {
+            return singleLine.substring(0, MAX_ERROR_SUMMARY_LENGTH - 3) + "...";
+        }
+        return singleLine;
+    }
+
     public CompactionCycleSummary runCompactionCycle(Instant now) {
         return runCompactionCycle(
                 now,
@@ -146,68 +336,86 @@ public final class ArchiveCompactionManager {
         Objects.requireNonNull(now, "now");
         long cycleStartNanos = System.nanoTime();
         lastJobDeferredBusy = false;
-        int drainedBefore = drainDeletingGenerations(now);
-        int daysCompacted = 0;
-        int monthsConsolidated = 0;
-        int defragmented = 0;
+        lastJobDeferredLowDisk = false;
+        try {
+            int drainedBefore = drainDeletingGenerations(now);
+            int daysCompacted = 0;
+            int monthsConsolidated = 0;
+            int defragmented = 0;
+            int sourceFilesProcessed = 0;
+            long sourceBytesProcessed = 0L;
 
-        if (maxUtcDays > 0) {
-            List<ArchiveCatalog.CompactionWindowCandidate> eligibleDays =
-                    catalog.findEligibleUtcDaysForCompaction(now, observationTable, maxUtcDays);
-            for (ArchiveCatalog.CompactionWindowCandidate day : eligibleDays) {
-                if (daysCompacted > 0 &&
-                        (DuckDbResourcePolicy.hasInteractiveWaiters() ||
-                         System.nanoTime() - cycleStartNanos >= MAX_COMPACTION_CYCLE_NANOS))
-                    break;
-                if (compactUtcDay(day, now))
-                    daysCompacted++;
-                else if (lastJobDeferredBusy)
-                    break;
-            }
-        }
-
-        if (!lastJobDeferredBusy &&
-                maxMonthlyJobs > 0 &&
-                !DuckDbResourcePolicy.hasInteractiveWaiters()) {
-            List<ArchiveCatalog.CompactionWindowCandidate> eligibleMonths =
-                    catalog.findEligibleUtcMonthsForConsolidation(now, observationTable, maxMonthlyJobs);
-            for (ArchiveCatalog.CompactionWindowCandidate month : eligibleMonths) {
-                if (monthsConsolidated > 0 && DuckDbResourcePolicy.hasInteractiveWaiters())
-                    break;
-                if (consolidateUtcMonth(month, now))
-                    monthsConsolidated++;
-                else if (lastJobDeferredBusy)
-                    break;
-            }
-            int remainingMonthlyBudget = maxMonthlyJobs - monthsConsolidated;
-            if (!lastJobDeferredBusy &&
-                    remainingMonthlyBudget > 0 &&
-                    !DuckDbResourcePolicy.hasInteractiveWaiters()) {
-                List<ArchiveCatalog.CompactionWindowCandidate> defragCandidates =
-                        catalog.findEligibleMonthlyGenerationsForDefrag(
-                                now, observationTable, MONTHLY_DEFRAG_OVERLAY_THRESHOLD, remainingMonthlyBudget);
-                for (ArchiveCatalog.CompactionWindowCandidate candidate : defragCandidates) {
-                    if (defragmented > 0 && DuckDbResourcePolicy.hasInteractiveWaiters())
+            if (maxUtcDays > 0) {
+                List<ArchiveCatalog.CompactionWindowCandidate> eligibleDays =
+                        catalog.findEligibleUtcDaysForCompaction(now, observationTable, maxUtcDays);
+                for (ArchiveCatalog.CompactionWindowCandidate day : eligibleDays) {
+                    if (daysCompacted > 0 &&
+                            (DuckDbResourcePolicy.hasInteractiveWaiters() ||
+                             System.nanoTime() - cycleStartNanos >= MAX_COMPACTION_CYCLE_NANOS ||
+                             sourceFilesProcessed >= DEFAULT_MAX_SOURCE_FILES_PER_CYCLE ||
+                             sourceBytesProcessed >= DEFAULT_MAX_SOURCE_BYTES_PER_CYCLE))
                         break;
-                    if (defragmentMonthlyGeneration(candidate, now))
-                        defragmented++;
-                    else if (lastJobDeferredBusy)
+                    if (compactUtcDay(day, now)) {
+                        daysCompacted++;
+                        sourceFilesProcessed += day.sourceGenerations().size();
+                        sourceBytesProcessed += estimateSourceBytes(day.sourceGenerations());
+                    } else if (lastJobDeferredBusy || lastJobDeferredLowDisk) {
                         break;
+                    }
                 }
             }
-        }
 
-        int drainedAfter = drainDeletingGenerations(now);
-        return new CompactionCycleSummary(
-                daysCompacted,
-                monthsConsolidated,
-                defragmented,
-                drainedBefore + drainedAfter);
+            if (!lastJobDeferredBusy &&
+                    !lastJobDeferredLowDisk &&
+                    maxMonthlyJobs > 0 &&
+                    !DuckDbResourcePolicy.hasInteractiveWaiters()) {
+                List<ArchiveCatalog.CompactionWindowCandidate> eligibleMonths =
+                        catalog.findEligibleUtcMonthsForConsolidation(now, observationTable, maxMonthlyJobs);
+                for (ArchiveCatalog.CompactionWindowCandidate month : eligibleMonths) {
+                    if (monthsConsolidated > 0 && DuckDbResourcePolicy.hasInteractiveWaiters())
+                        break;
+                    if (consolidateUtcMonth(month, now))
+                        monthsConsolidated++;
+                    else if (lastJobDeferredBusy || lastJobDeferredLowDisk)
+                        break;
+                }
+                int remainingMonthlyBudget = maxMonthlyJobs - monthsConsolidated;
+                if (!lastJobDeferredBusy &&
+                        !lastJobDeferredLowDisk &&
+                        remainingMonthlyBudget > 0 &&
+                        !DuckDbResourcePolicy.hasInteractiveWaiters()) {
+                    List<ArchiveCatalog.CompactionWindowCandidate> defragCandidates =
+                            catalog.findEligibleMonthlyGenerationsForDefrag(
+                                    now, observationTable, MONTHLY_DEFRAG_OVERLAY_THRESHOLD, remainingMonthlyBudget);
+                    for (ArchiveCatalog.CompactionWindowCandidate candidate : defragCandidates) {
+                        if (defragmented > 0 && DuckDbResourcePolicy.hasInteractiveWaiters())
+                            break;
+                        if (defragmentMonthlyGeneration(candidate, now))
+                            defragmented++;
+                        else if (lastJobDeferredBusy || lastJobDeferredLowDisk)
+                            break;
+                    }
+                }
+            }
+
+            int drainedAfter = drainDeletingGenerations(now);
+            recordCycleSuccess(now);
+            return new CompactionCycleSummary(
+                    daysCompacted,
+                    monthsConsolidated,
+                    defragmented,
+                    drainedBefore + drainedAfter);
+        } catch (RuntimeException | Error err) {
+            recordCycleFailure(err, now);
+            throw err;
+        }
     }
 
     public boolean compactUtcDay(ArchiveCatalog.CompactionWindowCandidate dayCandidate, Instant now) {
         List<ArchiveGeneration> sources = dayCandidate.sourceGenerations();
         if (sources.isEmpty())
+            return false;
+        if (!hasSufficientDiskHeadroom(sources, dayCandidate.windowStart(), dayCandidate.windowEnd()))
             return false;
         List<UUID> sourceIds = sources.stream().map(ArchiveGeneration::id).toList();
         ArchiveCatalog.CompactionSchemaCatalog schemaCatalog =
@@ -248,6 +456,8 @@ public final class ArchiveCompactionManager {
             ArchiveCatalog.CompactionWindowCandidate candidate, Instant now) {
         List<ArchiveGeneration> sources = candidate.sourceGenerations();
         if (sources.isEmpty())
+            return false;
+        if (!hasSufficientDiskHeadroom(sources, candidate.windowStart(), candidate.windowEnd()))
             return false;
         List<UUID> sourceIds = sources.stream().map(ArchiveGeneration::id).toList();
         ArchiveCatalog.CompactionSchemaCatalog schemaCatalog =
@@ -400,6 +610,9 @@ public final class ArchiveCompactionManager {
             List<ProfileTargetSpec> profileSpecs,
             Instant now) {
         List<UUID> sourceIds = sources.stream().map(ArchiveGeneration::id).toList();
+        if (!hasSufficientDiskHeadroom(sources, jobWindowStart, jobWindowEnd)) {
+            return false;
+        }
         List<Path> publishedFilesToRollback = new ArrayList<>();
         List<PublishedFileBundle> allBundles = new ArrayList<>();
         boolean swapAttempted = false;
