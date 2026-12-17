@@ -4008,6 +4008,7 @@ public class TestMultiTierParquetCompactionIntegration {
             eventIds.add(store.add(eventOccupancyObs(
                     occStream, pt, pt, "evt-day-" + i, true, false, 200.0 + i, 1.0, 0, 0)));
         }
+        commitStore(store);
         store.archiveWindow(dayStart, dayStart.plus(30, ChronoUnit.MINUTES), TieredArchiveConfig.PROFILE_RAW_EVENTS)
                 .orElseThrow();
         store.maintainArchiveLifecycle();
