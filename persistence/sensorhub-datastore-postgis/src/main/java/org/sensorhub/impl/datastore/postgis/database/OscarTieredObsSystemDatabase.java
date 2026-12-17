@@ -151,11 +151,13 @@ public class OscarTieredObsSystemDatabase extends PostgisObsSystemDatabase {
         try {
             var compactionSummary = store.runCompactionCycle(Instant.now());
             if (compactionSummary.daysCompacted() > 0 ||
+                    compactionSummary.dailyGenerationsDefragmented() > 0 ||
                     compactionSummary.monthsConsolidated() > 0 ||
                     compactionSummary.monthlyGenerationsDefragmented() > 0 ||
                     compactionSummary.deletingGenerationsDrained() > 0) {
-                getLogger().info("OSCAR archive compaction cycle: days={}, months={}, defrag={}, drained={}",
+                getLogger().info("OSCAR archive compaction cycle: days={}, dailyDefrag={}, months={}, monthlyDefrag={}, drained={}",
                         compactionSummary.daysCompacted(),
+                        compactionSummary.dailyGenerationsDefragmented(),
                         compactionSummary.monthsConsolidated(),
                         compactionSummary.monthlyGenerationsDefragmented(),
                         compactionSummary.deletingGenerationsDrained());

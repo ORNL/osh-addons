@@ -33,6 +33,7 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Map;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
@@ -1203,5 +1204,208 @@ public class TestYear10ScaleHardeningUnit {
             assertTrue(expected.getMessage().contains("symbolic link"));
         }
         assertTrue("Outside file must remain intact", Files.exists(outsideFile));
+    }
+
+    @Test
+    public void analyzeCatalogTablesWithMissingStatsAnalyzesOnlyPopulatedStaleTables() throws Exception {
+        Path root = temporary.newFolder("missing-pgstat-root").toPath();
+        Path duckTmp = temporary.getRoot().toPath().resolve("missing-pgstat-ducktmp");
+        TieredArchiveConfig config = testArchiveConfig(root, duckTmp, 2, 128);
+
+        // Case 1: Crash-recovered / snapshot-restored DB returning populated core tables with NULL last_analyze
+        List<String> staleRows = new ArrayList<>(List.of(
+                "oscar_event_locator",
+                "oscar_archive_generation",
+                "unexpected_table; DROP TABLE users"));
+        java.util.Iterator<String> rowIter = staleRows.iterator();
+        java.util.concurrent.atomic.AtomicReference<String> currentRow = new java.util.concurrent.atomic.AtomicReference<>();
+        List<String> executedStatements = new ArrayList<>();
+        java.util.concurrent.atomic.AtomicBoolean autoCommitState = new java.util.concurrent.atomic.AtomicBoolean(false);
+
+        ResultSet mockRs = (ResultSet) Proxy.newProxyInstance(
+                ResultSet.class.getClassLoader(),
+                new Class<?>[]{ResultSet.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "next" -> {
+                        if (rowIter.hasNext()) {
+                            currentRow.set(rowIter.next());
+                            yield true;
+                        }
+                        yield false;
+                    }
+                    case "getString" -> currentRow.get();
+                    case "close" -> null;
+                    default -> null;
+                });
+        java.sql.Array mockArray = (java.sql.Array) Proxy.newProxyInstance(
+                java.sql.Array.class.getClassLoader(),
+                new Class<?>[]{java.sql.Array.class},
+                (proxy, method, args) -> null);
+        PreparedStatement mockPs = (PreparedStatement) Proxy.newProxyInstance(
+                PreparedStatement.class.getClassLoader(),
+                new Class<?>[]{PreparedStatement.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "executeQuery" -> mockRs;
+                    case "setArray", "setInt", "close" -> null;
+                    default -> null;
+                });
+        java.sql.Statement mockStmt = (java.sql.Statement) Proxy.newProxyInstance(
+                java.sql.Statement.class.getClassLoader(),
+                new Class<?>[]{java.sql.Statement.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "execute" -> {
+                        executedStatements.add((String) args[0]);
+                        yield false;
+                    }
+                    case "close" -> null;
+                    default -> null;
+                });
+        Connection mockConn = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[]{Connection.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getAutoCommit" -> autoCommitState.get();
+                    case "setAutoCommit" -> {
+                        autoCommitState.set((Boolean) args[0]);
+                        yield null;
+                    }
+                    case "createArrayOf" -> mockArray;
+                    case "prepareStatement" -> mockPs;
+                    case "createStatement" -> mockStmt;
+                    case "close" -> null;
+                    default -> null;
+                });
+
+        ArchiveCatalog catalog = new ArchiveCatalog(() -> mockConn, "obs", 4, config);
+        List<String> analyzed = catalog.analyzeCatalogTablesWithMissingStats();
+        assertEquals(List.of("oscar_event_locator", "oscar_archive_generation"), analyzed);
+        assertEquals(List.of("ANALYZE oscar_event_locator", "ANALYZE oscar_archive_generation"), executedStatements);
+        assertFalse("Original autoCommit=false must be restored", autoCommitState.get());
+
+        // Case 2: Steady-state DB with all stats populated -> zero ANALYZE commands executed
+        executedStatements.clear();
+        List<String> steadyAnalyzed = catalog.analyzeCatalogTablesWithMissingStats();
+        assertTrue("Steady-state DB should analyze 0 tables", steadyAnalyzed.isEmpty());
+        assertTrue("Steady-state DB should execute 0 ANALYZE statements", executedStatements.isEmpty());
+    }
+
+    @Test
+    public void mutatedIdsSnapshotCacheEliminatesRepeatedQueriesInvalidatesOnEpochAndFallsBackOnOverflow()
+            throws Exception {
+        Path root = temporary.newFolder("mutated-cache-root").toPath();
+        Path duckTmp = temporary.getRoot().toPath().resolve("mutated-cache-ducktmp");
+        TieredArchiveConfig config = testArchiveConfig(root, duckTmp, 2, 128);
+
+        UUID mutatedGen = UUID.randomUUID();
+        UUID cleanGen1 = UUID.randomUUID();
+        UUID cleanGen2 = UUID.randomUUID();
+        List<Object[]> currentSnapshotRows = new ArrayList<>();
+        currentSnapshotRows.add(new Object[]{mutatedGen, 101L});
+        currentSnapshotRows.add(new Object[]{mutatedGen, 102L});
+
+        List<String> executedQueries = new ArrayList<>();
+        java.util.concurrent.atomic.AtomicInteger snapshotSqlCount = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger batchedSqlCount = new java.util.concurrent.atomic.AtomicInteger();
+
+        java.sql.Array mockArray = (java.sql.Array) Proxy.newProxyInstance(
+                java.sql.Array.class.getClassLoader(),
+                new Class<?>[]{java.sql.Array.class},
+                (proxy, method, args) -> null);
+
+        Connection mockConn = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[]{Connection.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "isReadOnly" -> true;
+                    case "setReadOnly", "close" -> null;
+                    case "createArrayOf" -> mockArray;
+                    case "prepareStatement" -> {
+                        String sql = (String) args[0];
+                        executedQueries.add(sql);
+                        boolean isSnapshot = sql.contains(") mutated LIMIT ?");
+                        boolean isBatched = sql.contains("WITH target_gen(id) AS (SELECT unnest(?::uuid[]))");
+                        if (isSnapshot) snapshotSqlCount.incrementAndGet();
+                        if (isBatched) batchedSqlCount.incrementAndGet();
+                        List<Object[]> rowsForThisCall = new ArrayList<>(currentSnapshotRows);
+                        yield (PreparedStatement) Proxy.newProxyInstance(
+                                PreparedStatement.class.getClassLoader(),
+                                new Class<?>[]{PreparedStatement.class},
+                                (psProxy, psMethod, psArgs) -> switch (psMethod.getName()) {
+                                    case "executeQuery" -> {
+                                        java.util.Iterator<Object[]> iter = rowsForThisCall.iterator();
+                                        java.util.concurrent.atomic.AtomicReference<Object[]> cur = new java.util.concurrent.atomic.AtomicReference<>();
+                                        yield (ResultSet) Proxy.newProxyInstance(
+                                                ResultSet.class.getClassLoader(),
+                                                new Class<?>[]{ResultSet.class},
+                                                (rsProxy, rsMethod, rsArgs) -> switch (rsMethod.getName()) {
+                                                    case "next" -> {
+                                                        if (iter.hasNext()) {
+                                                            cur.set(iter.next());
+                                                            yield true;
+                                                        }
+                                                        yield false;
+                                                    }
+                                                    case "getObject" -> cur.get()[(Integer) rsArgs[0] - 1];
+                                                    case "getLong" -> (Long) cur.get()[(Integer) rsArgs[0] - 1];
+                                                    case "close" -> null;
+                                                    default -> null;
+                                                });
+                                    }
+                                    case "setString", "setInt", "setArray", "close" -> null;
+                                    default -> null;
+                                });
+                    }
+                    default -> null;
+                });
+
+        ArchiveCatalog catalog = new ArchiveCatalog(() -> mockConn, "obs_cache_test", 4, config);
+
+        // 1. First call populates snapshot (1 SQL query); second call hits in-memory cache (0 new SQL queries)
+        Map<UUID, Set<Long>> first = catalog.mutatedObservationIdsByGeneration(List.of(mutatedGen, cleanGen1, cleanGen2));
+        assertEquals(Map.of(mutatedGen, Set.of(101L, 102L)), first);
+        assertEquals(1, snapshotSqlCount.get());
+        assertEquals(0, batchedSqlCount.get());
+
+        Map<UUID, Set<Long>> second = catalog.mutatedObservationIdsByGeneration(List.of(mutatedGen, cleanGen1));
+        assertEquals(Map.of(mutatedGen, Set.of(101L, 102L)), second);
+        assertEquals("Warm cache must serve repeated calls without hitting PostgreSQL", 1, snapshotSqlCount.get());
+
+        // 2. Unmutated generations short-circuit completely with ZERO SQL across all three helpers
+        assertEquals(Map.of(), catalog.mutatedObservationIdsByGeneration(List.of(cleanGen1, cleanGen2)));
+        assertEquals(Set.of(), catalog.mutatedObservationIdsInGenerations(List.of(cleanGen1, cleanGen2), Set.of(7L)));
+        assertEquals(Map.of(), catalog.loadMutatedBaseSummariesByGeneration(List.of(cleanGen1, cleanGen2)));
+        assertEquals(1, snapshotSqlCount.get());
+        assertEquals(0, batchedSqlCount.get());
+
+        // 3. Mutation invalidation immediately clears snapshot so new overlay is visible on next read
+        currentSnapshotRows.add(new Object[]{cleanGen1, 203L});
+        catalog.invalidateMutationBreakdownCache();
+        Map<UUID, Set<Long>> afterMutation = catalog.mutatedObservationIdsByGeneration(List.of(mutatedGen, cleanGen1));
+        assertEquals(Map.of(mutatedGen, Set.of(101L, 102L), cleanGen1, Set.of(203L)), afterMutation);
+        assertEquals(2, snapshotSqlCount.get());
+
+        // 4. Generation invalidation also forces fresh snapshot load
+        catalog.invalidateGenerationCaches();
+        catalog.mutatedObservationIdsByGeneration(List.of(mutatedGen));
+        assertEquals(3, snapshotSqlCount.get());
+
+        // 5. Overflow (> maxEntries) falls back cleanly to batched WITH target_gen SQL and remembers overflow within TTL
+        catalog.setMutatedIdsCacheMaxEntriesForTesting(2); // currentSnapshotRows has 3 rows -> triggers overflow
+        Map<UUID, Set<Long>> overflowResult = catalog.mutatedObservationIdsByGeneration(List.of(mutatedGen, cleanGen1));
+        assertEquals(4, snapshotSqlCount.get());
+        assertEquals(1, batchedSqlCount.get());
+        assertTrue(overflowResult.containsKey(mutatedGen));
+
+        // Second call within TTL skips repeated snapshot probe and goes straight to batched SQL
+        catalog.mutatedObservationIdsByGeneration(List.of(mutatedGen));
+        assertEquals("Cached overflow marker must skip repeated full snapshot probe within TTL", 4, snapshotSqlCount.get());
+        assertEquals(2, batchedSqlCount.get());
+
+        // Verify CompactionCycleSummary 4-arg backwards compatibility and defrag constants
+        ArchiveCompactionManager.CompactionCycleSummary legacySummary =
+                new ArchiveCompactionManager.CompactionCycleSummary(2, 1, 1, 3);
+        assertEquals(0, legacySummary.dailyGenerationsDefragmented());
+        assertEquals(128, ArchiveCompactionManager.DAILY_DEFRAG_OVERLAY_THRESHOLD);
+        assertEquals(java.time.Duration.ofHours(24), ArchiveCompactionManager.DEFRAG_OVERLAY_SETTLED_AGE);
     }
 }

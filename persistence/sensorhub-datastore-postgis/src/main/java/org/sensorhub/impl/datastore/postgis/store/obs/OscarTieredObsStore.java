@@ -112,6 +112,7 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
     private static final Duration MINIMUM_ARCHIVE_WINDOW = Duration.ofSeconds(1);
     private static final Duration IMMUTABLE_RANGE_THROTTLE_WINDOW = Duration.ofSeconds(55);
     private static final Duration MUTABLE_INDEX_REINDEX_INTERVAL = Duration.ofDays(7);
+    private static final Duration CATALOG_STATS_AUDIT_INTERVAL = Duration.ofHours(6);
     private static final int INITIAL_CANDIDATE_CLUSTER_BATCH = 64;
     private static final int COLD_CHUNK_SMALL_LIMIT = 32;
     private static final int COLD_CHUNK_STANDARD_LIMIT = 64;
@@ -179,6 +180,8 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
             new ThreadLocal<>();
     private final java.util.concurrent.atomic.AtomicLong lastMutableReindexEpochMillis =
             new java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis());
+    private final java.util.concurrent.atomic.AtomicLong lastCatalogStatsAuditEpochMillis =
+            new java.util.concurrent.atomic.AtomicLong(0L);
 
     public OscarTieredObsStore(String url, String dbName, String login, String password, String dataStoreName,
                                int idScope, IdProviderType idProviderType, TieredArchiveConfig archiveConfig) {
@@ -468,6 +471,19 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
         archiveCatalog.migrateLegacyOverlaySchemas(250);
         backfillLegacyTombstoneDataStreams(500);
         long now = System.currentTimeMillis();
+        long previousStatsAudit = lastCatalogStatsAuditEpochMillis.get();
+        if ((previousStatsAudit == 0L || now - previousStatsAudit >= CATALOG_STATS_AUDIT_INTERVAL.toMillis()) &&
+                lastCatalogStatsAuditEpochMillis.compareAndSet(previousStatsAudit, now)) {
+            try {
+                List<String> analyzedTables = archiveCatalog.analyzeCatalogTablesWithMissingStats();
+                if (!analyzedTables.isEmpty()) {
+                    LOG.info("Refreshed missing PostgreSQL planner statistics via non-blocking ANALYZE on {}",
+                            analyzedTables);
+                }
+            } catch (RuntimeException statsErr) {
+                LOG.warn("Best-effort catalog statistics audit failed; will retry on next interval", statsErr);
+            }
+        }
         long previous = lastMutableReindexEpochMillis.get();
         if (now - previous >= MUTABLE_INDEX_REINDEX_INTERVAL.toMillis() &&
                 lastMutableReindexEpochMillis.compareAndSet(previous, now)) {
