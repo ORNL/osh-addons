@@ -3060,6 +3060,79 @@ public final class ArchiveCatalog {
         return false;
     }
 
+    private static final List<String> CORE_CATALOG_STATS_TABLES = List.of(
+            "oscar_archive_generation",
+            "oscar_archive_object",
+            "oscar_archive_schema",
+            "oscar_event_locator",
+            "oscar_obs_overlay",
+            "oscar_obs_latest",
+            "oscar_obs_stage_owner"
+    );
+    private static final int MISSING_STATS_MIN_RELPAGES = 16;
+
+    /**
+     * Detects populated core catalog tables whose PostgreSQL planner/activity
+     * statistics were wiped (for example, after an unclean power loss / crash
+     * recovery or offline filesystem snapshot restore where {@code last_analyze}
+     * and {@code last_autoanalyze} are both {@code NULL} while {@code relpages > 16})
+     * and runs non-blocking {@code ANALYZE} on only those tables.
+     *
+     * <p>During normal steady-state operation every populated table has a
+     * non-null analyze timestamp and this check returns immediately with zero
+     * {@code ANALYZE} work and zero table locks.</p>
+     *
+     * @return the list of catalog tables analyzed during this call
+     */
+    public List<String> analyzeCatalogTablesWithMissingStats() {
+        List<String> analyzed = new ArrayList<>();
+        try (Connection connection = connections.open()) {
+            boolean oldAutoCommit = connection.getAutoCommit();
+            if (!oldAutoCommit)
+                connection.setAutoCommit(true);
+            try {
+                List<String> staleTables = new ArrayList<>();
+                java.sql.Array tableArray = connection.createArrayOf(
+                        "text", CORE_CATALOG_STATS_TABLES.toArray(String[]::new));
+                try (PreparedStatement query = connection.prepareStatement(
+                        "SELECT t.tbl " +
+                                "FROM unnest(?::text[]) AS t(tbl) " +
+                                "JOIN pg_class c ON c.oid = to_regclass(t.tbl) " +
+                                "JOIN pg_stat_user_tables s ON s.relid = c.oid " +
+                                "WHERE c.relpages > ? " +
+                                "AND s.last_analyze IS NULL " +
+                                "AND s.last_autoanalyze IS NULL")) {
+                    query.setArray(1, tableArray);
+                    query.setInt(2, MISSING_STATS_MIN_RELPAGES);
+                    try (ResultSet rs = query.executeQuery()) {
+                        while (rs.next()) {
+                            String tableName = rs.getString(1);
+                            if (tableName != null && CORE_CATALOG_STATS_TABLES.contains(tableName)) {
+                                staleTables.add(tableName);
+                            }
+                        }
+                    }
+                } finally {
+                    tableArray.free();
+                }
+                if (!staleTables.isEmpty()) {
+                    try (Statement statement = connection.createStatement()) {
+                        for (String tableName : staleTables) {
+                            statement.execute("ANALYZE " + safeIdentifier(tableName));
+                            analyzed.add(tableName);
+                        }
+                    }
+                }
+            } finally {
+                if (!oldAutoCommit)
+                    connection.setAutoCommit(false);
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot audit or analyze core OSCAR catalog table statistics", e);
+        }
+        return List.copyOf(analyzed);
+    }
+
     /**
      * Rebuilds B-tree indexes online on the mutable observation parent table
      * and its companion datastream metadata table so multi-year DELETE/UPDATE

@@ -1204,4 +1204,87 @@ public class TestYear10ScaleHardeningUnit {
         }
         assertTrue("Outside file must remain intact", Files.exists(outsideFile));
     }
+
+    @Test
+    public void analyzeCatalogTablesWithMissingStatsAnalyzesOnlyPopulatedStaleTables() throws Exception {
+        Path root = temporary.newFolder("missing-pgstat-root").toPath();
+        Path duckTmp = temporary.getRoot().toPath().resolve("missing-pgstat-ducktmp");
+        TieredArchiveConfig config = testArchiveConfig(root, duckTmp, 2, 128);
+
+        // Case 1: Crash-recovered / snapshot-restored DB returning populated core tables with NULL last_analyze
+        List<String> staleRows = new ArrayList<>(List.of(
+                "oscar_event_locator",
+                "oscar_archive_generation",
+                "unexpected_table; DROP TABLE users"));
+        java.util.Iterator<String> rowIter = staleRows.iterator();
+        java.util.concurrent.atomic.AtomicReference<String> currentRow = new java.util.concurrent.atomic.AtomicReference<>();
+        List<String> executedStatements = new ArrayList<>();
+        java.util.concurrent.atomic.AtomicBoolean autoCommitState = new java.util.concurrent.atomic.AtomicBoolean(false);
+
+        ResultSet mockRs = (ResultSet) Proxy.newProxyInstance(
+                ResultSet.class.getClassLoader(),
+                new Class<?>[]{ResultSet.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "next" -> {
+                        if (rowIter.hasNext()) {
+                            currentRow.set(rowIter.next());
+                            yield true;
+                        }
+                        yield false;
+                    }
+                    case "getString" -> currentRow.get();
+                    case "close" -> null;
+                    default -> null;
+                });
+        java.sql.Array mockArray = (java.sql.Array) Proxy.newProxyInstance(
+                java.sql.Array.class.getClassLoader(),
+                new Class<?>[]{java.sql.Array.class},
+                (proxy, method, args) -> null);
+        PreparedStatement mockPs = (PreparedStatement) Proxy.newProxyInstance(
+                PreparedStatement.class.getClassLoader(),
+                new Class<?>[]{PreparedStatement.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "executeQuery" -> mockRs;
+                    case "setArray", "setInt", "close" -> null;
+                    default -> null;
+                });
+        java.sql.Statement mockStmt = (java.sql.Statement) Proxy.newProxyInstance(
+                java.sql.Statement.class.getClassLoader(),
+                new Class<?>[]{java.sql.Statement.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "execute" -> {
+                        executedStatements.add((String) args[0]);
+                        yield false;
+                    }
+                    case "close" -> null;
+                    default -> null;
+                });
+        Connection mockConn = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[]{Connection.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getAutoCommit" -> autoCommitState.get();
+                    case "setAutoCommit" -> {
+                        autoCommitState.set((Boolean) args[0]);
+                        yield null;
+                    }
+                    case "createArrayOf" -> mockArray;
+                    case "prepareStatement" -> mockPs;
+                    case "createStatement" -> mockStmt;
+                    case "close" -> null;
+                    default -> null;
+                });
+
+        ArchiveCatalog catalog = new ArchiveCatalog(() -> mockConn, "obs", 4, config);
+        List<String> analyzed = catalog.analyzeCatalogTablesWithMissingStats();
+        assertEquals(List.of("oscar_event_locator", "oscar_archive_generation"), analyzed);
+        assertEquals(List.of("ANALYZE oscar_event_locator", "ANALYZE oscar_archive_generation"), executedStatements);
+        assertFalse("Original autoCommit=false must be restored", autoCommitState.get());
+
+        // Case 2: Steady-state DB with all stats populated -> zero ANALYZE commands executed
+        executedStatements.clear();
+        List<String> steadyAnalyzed = catalog.analyzeCatalogTablesWithMissingStats();
+        assertTrue("Steady-state DB should analyze 0 tables", steadyAnalyzed.isEmpty());
+        assertTrue("Steady-state DB should execute 0 ANALYZE statements", executedStatements.isEmpty());
+    }
 }
