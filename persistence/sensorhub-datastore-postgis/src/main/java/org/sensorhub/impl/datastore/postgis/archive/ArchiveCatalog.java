@@ -97,11 +97,19 @@ public final class ArchiveCatalog {
     private static final int LATEST_WINDOW_END_CACHE_MAX_ENTRIES = 16_384;
     private static final long MUTATION_BREAKDOWN_CACHE_TTL_NANOS = TimeUnit.SECONDS.toNanos(2);
     private static final int MUTATION_BREAKDOWN_CACHE_MAX_ENTRIES = 128;
+    private static final long MUTATED_IDS_CACHE_TTL_NANOS = TimeUnit.SECONDS.toNanos(2);
+    static final int MUTATED_IDS_CACHE_MAX_ENTRIES = 65_536;
     private static final Set<Long> ALL_STREAMS_CACHE_KEY = Set.of();
 
     private record NamespaceKey(String storeKey, int idScope) {}
     private record CachedWindowEnd(Optional<Instant> value, long epoch, long expiresAtNanos) {}
     private record CachedMutationCounts(MutationCounts counts, long epoch, long expiresAtNanos) {}
+    private record CachedMutatedIdsSnapshot(
+            Map<UUID, Set<Long>> byGeneration,
+            boolean overflow,
+            long mutationEpoch,
+            long generationEpoch,
+            long expiresAtNanos) {}
     private record BackfillCursor(Instant windowEnd, UUID id) {}
 
     private static final ConcurrentHashMap<NamespaceKey, AtomicLong> NAMESPACE_GENERATION_EPOCH =
@@ -129,6 +137,8 @@ public final class ArchiveCatalog {
     private volatile BackfillCursor extendedSummaryCursor;
     private volatile int backfillScanBatchSize = BACKFILL_SCAN_BATCH_SIZE;
     private final ConcurrentHashMap<Set<Long>, CachedMutationCounts> mutationBreakdownCache = new ConcurrentHashMap<>();
+    private volatile CachedMutatedIdsSnapshot mutatedIdsSnapshotCache;
+    private volatile int mutatedIdsCacheMaxEntries = MUTATED_IDS_CACHE_MAX_ENTRIES;
     private static final int SIDECAR_SCHEMA_CACHE_MAX_GENERATIONS = 64;
     private final Map<UUID, Map<Long, SchemaReference>> sidecarSchemasCache = Collections.synchronizedMap(
             new LinkedHashMap<>(SIDECAR_SCHEMA_CACHE_MAX_GENERATIONS, 0.75f, true) {
@@ -202,17 +212,25 @@ public final class ArchiveCatalog {
                 .incrementAndGet();
         latestWindowEndByStreamCache.clear();
         globalLatestWindowEndCache = null;
+        mutatedIdsSnapshotCache = null;
     }
 
     /**
-     * Invalidates cached {@link #countObservationMutationBreakdown(Set)} entries
-     * across all {@link ArchiveCatalog} instances sharing this store namespace.
+     * Invalidates cached {@link #countObservationMutationBreakdown(Set)} and
+     * active mutated observation ID snapshot entries across all
+     * {@link ArchiveCatalog} instances sharing this store namespace.
      */
     public void invalidateMutationBreakdownCache() {
         NAMESPACE_MUTATION_EPOCH
                 .computeIfAbsent(namespaceKey, ignored -> new AtomicLong())
                 .incrementAndGet();
         mutationBreakdownCache.clear();
+        mutatedIdsSnapshotCache = null;
+    }
+
+    void setMutatedIdsCacheMaxEntriesForTesting(int maxEntries) {
+        this.mutatedIdsCacheMaxEntries = Math.max(1, maxEntries);
+        this.mutatedIdsSnapshotCache = null;
     }
 
     /**
@@ -6826,12 +6844,112 @@ public final class ArchiveCatalog {
     }
 
     /**
+     * Returns an immutable snapshot of all active/sealed mutated (overlaid or
+     * tombstoned) observation IDs grouped by generation for this store namespace,
+     * cached for a short 2-second TTL and invalidated immediately across all
+     * {@link ArchiveCatalog} instances whenever any overlay, tombstone, or
+     * generation mutation commits. Returns {@code null} when active mutated rows
+     * exceed {@link #mutatedIdsCacheMaxEntries} so callers fall back seamlessly
+     * to batched SQL.
+     */
+    private Map<UUID, Set<Long>> getOrLoadMutatedIdsSnapshot() {
+        long mutEpochBefore = mutationEpoch();
+        long genEpochBefore = generationEpoch();
+        long nowNanos = System.nanoTime();
+        CachedMutatedIdsSnapshot cached = mutatedIdsSnapshotCache;
+        if (cached != null
+                && cached.mutationEpoch() == mutEpochBefore
+                && cached.generationEpoch() == genEpochBefore
+                && nowNanos < cached.expiresAtNanos()) {
+            return cached.overflow() ? null : cached.byGeneration();
+        }
+        int maxEntries = mutatedIdsCacheMaxEntries;
+        String sql = "SELECT generation_id, observation_id FROM (" +
+                "SELECT overlay_row.generation_id, overlay_row.observation_id " +
+                "FROM oscar_obs_overlay overlay_row " +
+                "JOIN oscar_archive_generation generation ON generation.id=overlay_row.generation_id " +
+                "WHERE overlay_row.store_key=? AND overlay_row.id_scope=? " +
+                "AND generation.store_key=overlay_row.store_key AND generation.id_scope=overlay_row.id_scope " +
+                "AND generation.state IN ('ACTIVE','SEALED') " +
+                "UNION " +
+                "SELECT tombstone.generation_id, tombstone.subject_id::bigint AS observation_id " +
+                "FROM oscar_tombstone tombstone " +
+                "JOIN oscar_archive_generation generation ON generation.id=tombstone.generation_id " +
+                "WHERE tombstone.store_key=? AND tombstone.id_scope=? " +
+                "AND tombstone.subject_type='OBSERVATION' AND tombstone.subject_id ~ '^[0-9]+$' " +
+                "AND generation.store_key=tombstone.store_key AND generation.id_scope=tombstone.id_scope " +
+                "AND generation.state IN ('ACTIVE','SEALED')" +
+                ") mutated LIMIT ?";
+        Map<UUID, Set<Long>> loaded = new HashMap<>();
+        int count = 0;
+        boolean overflow = false;
+        try (Connection connection = connections.open()) {
+            connection.setReadOnly(true);
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setString(1, storeKey);
+                statement.setInt(2, idScope);
+                statement.setString(3, storeKey);
+                statement.setInt(4, idScope);
+                statement.setInt(5, maxEntries + 1);
+                try (ResultSet result = statement.executeQuery()) {
+                    while (result.next()) {
+                        count++;
+                        if (count > maxEntries) {
+                            overflow = true;
+                            break;
+                        }
+                        UUID genId = result.getObject(1, UUID.class);
+                        long obsId = result.getLong(2);
+                        loaded.computeIfAbsent(genId, ignored -> new HashSet<>()).add(obsId);
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Cannot load active mutated observation IDs snapshot", e);
+        }
+        Map<UUID, Set<Long>> immutable;
+        if (overflow) {
+            immutable = Map.of();
+        } else if (loaded.isEmpty()) {
+            immutable = Map.of();
+        } else {
+            Map<UUID, Set<Long>> frozen = new HashMap<>(loaded.size());
+            for (Map.Entry<UUID, Set<Long>> entry : loaded.entrySet()) {
+                frozen.put(entry.getKey(), Set.copyOf(entry.getValue()));
+            }
+            immutable = Map.copyOf(frozen);
+        }
+        if (mutationEpoch() == mutEpochBefore && generationEpoch() == genEpochBefore) {
+            mutatedIdsSnapshotCache = new CachedMutatedIdsSnapshot(
+                    immutable,
+                    overflow,
+                    mutEpochBefore,
+                    genEpochBefore,
+                    System.nanoTime() + MUTATED_IDS_CACHE_TTL_NANOS);
+        }
+        return overflow ? null : immutable;
+    }
+
+    /**
      * Returns mutated (overlaid or tombstoned) observation IDs grouped by
      * owning generation for the given candidate generation set.
      */
     public Map<UUID, Set<Long>> mutatedObservationIdsByGeneration(Collection<UUID> generationIds) {
         if (generationIds == null || generationIds.isEmpty())
             return Map.of();
+        Map<UUID, Set<Long>> snapshot = getOrLoadMutatedIdsSnapshot();
+        if (snapshot != null) {
+            if (snapshot.isEmpty())
+                return Map.of();
+            Map<UUID, Set<Long>> filtered = new HashMap<>();
+            for (UUID genId : generationIds) {
+                Set<Long> ids = snapshot.get(genId);
+                if (ids != null) {
+                    filtered.put(genId, ids);
+                }
+            }
+            return filtered;
+        }
         String sql = "WITH target_gen(id) AS (SELECT unnest(?::uuid[])) " +
                 "SELECT overlay_row.generation_id, overlay_row.observation_id " +
                 "FROM oscar_obs_overlay overlay_row " +
@@ -6893,7 +7011,32 @@ public final class ArchiveCatalog {
         if (generationIds == null || generationIds.isEmpty() ||
                 (dataStreams != null && dataStreams.isEmpty()))
             return Set.of();
-        boolean filterStreams = dataStreams != null;
+        if (dataStreams == null) {
+            Map<UUID, Set<Long>> byGen = mutatedObservationIdsByGeneration(generationIds);
+            if (byGen.isEmpty())
+                return Set.of();
+            Set<Long> flattened = new HashSet<>();
+            for (Set<Long> ids : byGen.values()) {
+                flattened.addAll(ids);
+            }
+            return flattened;
+        }
+        Collection<UUID> effectiveGenerationIds = generationIds;
+        Map<UUID, Set<Long>> snapshot = getOrLoadMutatedIdsSnapshot();
+        if (snapshot != null) {
+            if (snapshot.isEmpty())
+                return Set.of();
+            List<UUID> pruned = new ArrayList<>();
+            for (UUID genId : generationIds) {
+                if (snapshot.containsKey(genId)) {
+                    pruned.add(genId);
+                }
+            }
+            if (pruned.isEmpty())
+                return Set.of();
+            effectiveGenerationIds = pruned;
+        }
+        boolean filterStreams = true;
         String sql = "WITH target_gen(id) AS (SELECT unnest(?::uuid[])) " +
                 "SELECT overlay_row.observation_id " +
                 "FROM oscar_obs_overlay overlay_row " +
@@ -6916,7 +7059,7 @@ public final class ArchiveCatalog {
         Set<Long> mutated = new HashSet<>();
         try (Connection connection = connections.open()) {
             connection.setReadOnly(true);
-            java.sql.Array genArray = connection.createArrayOf("uuid", generationIds.toArray());
+            java.sql.Array genArray = connection.createArrayOf("uuid", effectiveGenerationIds.toArray());
             java.sql.Array streamArray = filterStreams
                     ? connection.createArrayOf("bigint", dataStreams.toArray(Long[]::new))
                     : null;
@@ -7620,6 +7763,21 @@ public final class ArchiveCatalog {
             Collection<UUID> generationIds) {
         if (generationIds == null || generationIds.isEmpty())
             return Map.of();
+        Collection<UUID> effectiveGenerationIds = generationIds;
+        Map<UUID, Set<Long>> snapshot = getOrLoadMutatedIdsSnapshot();
+        if (snapshot != null) {
+            if (snapshot.isEmpty())
+                return Map.of();
+            List<UUID> pruned = new ArrayList<>();
+            for (UUID genId : generationIds) {
+                if (snapshot.containsKey(genId)) {
+                    pruned.add(genId);
+                }
+            }
+            if (pruned.isEmpty())
+                return Map.of();
+            effectiveGenerationIds = pruned;
+        }
         String sql = "WITH target_gen(id) AS (SELECT unnest(?::uuid[])), " +
                 "raw_mutated AS (" +
                 "  SELECT ov.generation_id, ov.observation_id, ov.base_generation_sha256 AS gen_sha, " +
@@ -7650,7 +7808,7 @@ public final class ArchiveCatalog {
         try (Connection connection = connections.open()) {
             boolean oldReadOnly = connection.isReadOnly();
             connection.setReadOnly(true);
-            java.sql.Array genArray = connection.createArrayOf("uuid", generationIds.toArray());
+            java.sql.Array genArray = connection.createArrayOf("uuid", effectiveGenerationIds.toArray());
             try (PreparedStatement statement = connection.prepareStatement(sql)) {
                 statement.setArray(1, genArray);
                 statement.setString(2, storeKey);
@@ -8851,12 +9009,35 @@ public final class ArchiveCatalog {
         }
     }
 
+    public List<CompactionWindowCandidate> findEligibleDailyGenerationsForDefrag(
+            Instant now, String observationTable, int minSettledOverlays, int maxGenerations) {
+        return findEligibleGenerationsForDefrag(
+                TieredArchiveConfig.PROFILE_DAILY_EVENTS,
+                now,
+                observationTable,
+                ArchiveCompactionManager.DEFRAG_OVERLAY_SETTLED_AGE,
+                minSettledOverlays,
+                maxGenerations);
+    }
+
     public List<CompactionWindowCandidate> findEligibleMonthlyGenerationsForDefrag(
             Instant now, String observationTable, int minSettledOverlays, int maxGenerations) {
+        return findEligibleGenerationsForDefrag(
+                TieredArchiveConfig.PROFILE_MONTHLY_EVENTS,
+                now,
+                observationTable,
+                ArchiveCompactionManager.DEFRAG_OVERLAY_SETTLED_AGE,
+                minSettledOverlays,
+                maxGenerations);
+    }
+
+    private List<CompactionWindowCandidate> findEligibleGenerationsForDefrag(
+            String profile, Instant now, String observationTable,
+            java.time.Duration overlaySettledAge, int minSettledOverlays, int maxGenerations) {
         if (maxGenerations <= 0 || minSettledOverlays <= 0)
             return List.of();
         Instant minAgeCutoff = now.minus(2, java.time.temporal.ChronoUnit.HOURS);
-        Instant overlaySettledCutoff = now.minus(7, java.time.temporal.ChronoUnit.DAYS);
+        Instant overlaySettledCutoff = now.minus(overlaySettledAge);
         try (Connection connection = connections.open()) {
             boolean oldReadOnly = connection.isReadOnly();
             connection.setReadOnly(true);
@@ -8866,35 +9047,40 @@ public final class ArchiveCatalog {
                         : null;
                 boolean hasStageOwnerTable = relationExists(connection, "oscar_obs_stage_owner");
                 String blockedExpr = buildSourceBlockedPredicate("g", safeObs, hasStageOwnerTable);
-                String sql = "SELECT g.id, g.profile, g.window_start, g.window_end, g.object_path, g.sha256, " +
-                        "g.row_count, g.min_id, g.max_id, g.state, g.parity_verified, " +
-                        "g.max_result_time, g.min_result_time " +
-                        "FROM oscar_archive_generation g " +
-                        "WHERE g.store_key = ? AND g.id_scope = ? AND g.profile = 'MONTHLY_EVENTS' " +
-                        "AND g.state = 'SEALED' AND g.parity_verified = true " +
-                        "AND NOT " + blockedExpr + " " +
-                        "AND (" +
-                        "  SELECT count(*) FROM oscar_obs_overlay ov " +
-                        "  WHERE ov.store_key = g.store_key AND ov.id_scope = g.id_scope " +
-                        "    AND ov.generation_id = g.id " +
+                String sql = "WITH candidate_counts AS (" +
+                        "  SELECT ov.generation_id, count(*) AS settled_count " +
+                        "  FROM oscar_obs_overlay ov " +
+                        "  JOIN oscar_archive_generation g0 ON g0.id = ov.generation_id " +
+                        "  WHERE ov.store_key = ? AND ov.id_scope = ? " +
+                        "    AND g0.store_key = ov.store_key AND g0.id_scope = ov.id_scope " +
+                        "    AND g0.profile = ? AND g0.state = 'SEALED' AND g0.parity_verified = true " +
                         "    AND ov.updated_at <= ? " +
                         "    AND ov.phenomenon_time IS NOT NULL " +
-                        "    AND ov.phenomenon_time >= g.window_start AND ov.phenomenon_time < g.window_end " +
+                        "    AND ov.phenomenon_time >= g0.window_start AND ov.phenomenon_time < g0.window_end " +
                         "    AND NOT EXISTS (SELECT 1 FROM oscar_tombstone tb " +
                         "      WHERE tb.subject_type = 'OBSERVATION' AND tb.store_key = ov.store_key " +
-                        "        AND tb.id_scope = ov.id_scope AND tb.subject_id = ov.observation_id::text)" +
-                        ") >= ? " +
-                        "ORDER BY g.window_start ASC, g.id ASC LIMIT ?";
+                        "        AND tb.id_scope = ov.id_scope AND tb.subject_id = ov.observation_id::text) " +
+                        "  GROUP BY ov.generation_id " +
+                        "  HAVING count(*) >= ?" +
+                        ") " +
+                        "SELECT g.id, g.profile, g.window_start, g.window_end, g.object_path, g.sha256, " +
+                        "g.row_count, g.min_id, g.max_id, g.state, g.parity_verified, " +
+                        "g.max_result_time, g.min_result_time " +
+                        "FROM candidate_counts cc " +
+                        "JOIN oscar_archive_generation g ON g.id = cc.generation_id " +
+                        "WHERE NOT " + blockedExpr + " " +
+                        "ORDER BY cc.settled_count DESC, g.window_start ASC, g.id ASC LIMIT ?";
 
                 List<CompactionWindowCandidate> out = new ArrayList<>();
                 try (PreparedStatement stmt = connection.prepareStatement(sql)) {
                     int p = 1;
                     stmt.setString(p++, storeKey);
                     stmt.setInt(p++, idScope);
-                    UtcJdbcTime.setInstant(stmt, p++, minAgeCutoff);
-                    UtcJdbcTime.setInstant(stmt, p++, now);
+                    stmt.setString(p++, profile);
                     UtcJdbcTime.setInstant(stmt, p++, overlaySettledCutoff);
                     stmt.setInt(p++, minSettledOverlays);
+                    UtcJdbcTime.setInstant(stmt, p++, minAgeCutoff);
+                    UtcJdbcTime.setInstant(stmt, p++, now);
                     stmt.setInt(p, maxGenerations);
                     try (ResultSet rs = stmt.executeQuery()) {
                         while (rs.next()) {
@@ -8908,7 +9094,7 @@ public final class ArchiveCatalog {
                 connection.setReadOnly(oldReadOnly);
             }
         } catch (SQLException e) {
-            throw new IllegalStateException("Cannot discover monthly generations for defragmentation", e);
+            throw new IllegalStateException("Cannot discover " + profile + " generations for defragmentation", e);
         }
     }
 

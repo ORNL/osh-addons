@@ -3988,6 +3988,127 @@ public class TestMultiTierParquetCompactionIntegration {
                 refreshed.resolveAllowedProfilesForQuery(null, unscopedAlarmFilter.getCQLFilter()));
     }
 
+    @Test
+    public void dailyEventsDefragmentationFoldsSettledOverlaysAtTwentyFourHoursAndPreservesRecent()
+            throws Exception {
+        Path archiveRoot = temporary.newFolder("daily-defrag-archive").toPath();
+        Path spillRoot = archiveRoot.resolveSibling("daily-defrag-spill");
+        String table = uniqueTableName("compact_daily_defrag");
+        TieredArchiveConfig cfg = parquetPrimaryConfig(archiveRoot, spillRoot, List.of("occupancy"));
+        cfg.compactionUnlinkGraceMinutes = 0;
+        OscarTieredObsStore store = openStore(table, cfg);
+
+        BigId occStream = addEventOccupancyStream(store, 401L, "occupancy");
+        Instant dayStart = Instant.parse("2026-09-02T00:00:00Z");
+        Instant now = Instant.parse("2026-09-05T12:00:00Z");
+
+        List<BigId> eventIds = new ArrayList<>();
+        for (int i = 0; i < 135; i++) {
+            Instant pt = dayStart.plusSeconds(60L + i * 5L);
+            eventIds.add(store.add(eventOccupancyObs(
+                    occStream, pt, pt, "evt-day-" + i, true, false, 200.0 + i, 1.0, 0, 0)));
+        }
+        store.archiveWindow(dayStart, dayStart.plus(30, ChronoUnit.MINUTES), TieredArchiveConfig.PROFILE_RAW_EVENTS)
+                .orElseThrow();
+        store.maintainArchiveLifecycle();
+
+        try (Connection conn = openPg();
+             PreparedStatement ps = conn.prepareStatement(
+                     "UPDATE oscar_archive_generation SET activated_at = ? WHERE store_key = ?")) {
+            UtcJdbcTime.setInstant(ps, 1, dayStart.plus(3, ChronoUnit.HOURS));
+            ps.setString(2, table);
+            assertEquals(1, ps.executeUpdate());
+        }
+
+        // Cycle 1: RAW_EVENTS -> DAILY_EVENTS
+        ArchiveCompactionManager.CompactionCycleSummary cycle1 = store.runCompactionCycle(now);
+        assertEquals(1, cycle1.daysCompacted());
+        assertEquals(0, cycle1.dailyGenerationsDefragmented());
+
+        UUID initialDailyGenId;
+        try (Connection conn = openPg();
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT id FROM oscar_archive_generation WHERE store_key = ? AND profile = 'DAILY_EVENTS' AND state = 'SEALED'")) {
+            ps.setString(1, table);
+            try (ResultSet rs = ps.executeQuery()) {
+                assertTrue(rs.next());
+                initialDailyGenId = rs.getObject(1, UUID.class);
+            }
+        }
+
+        // Overlay 130 events (aged 25h -> settled >= 24h) and 3 events (aged 1h -> recent < 24h).
+        for (int i = 0; i < 133; i++) {
+            BigId targetId = eventIds.get(i);
+            IObsData existing = store.get(targetId);
+            assertNotNull(existing);
+            store.put(targetId, eventOccupancyObs(
+                    occStream, existing.getPhenomenonTime(), existing.getResultTime(),
+                    "evt-day-adj-" + i, true, false, 700.0 + i, 2.0, 4, 1));
+        }
+
+        try (Connection conn = openPg()) {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "UPDATE oscar_archive_generation SET activated_at = ? WHERE id = ?")) {
+                UtcJdbcTime.setInstant(ps, 1, now.minus(48, ChronoUnit.HOURS));
+                ps.setObject(2, initialDailyGenId);
+                assertEquals(1, ps.executeUpdate());
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "UPDATE oscar_obs_overlay SET updated_at = ? WHERE store_key = ? AND observation_id <= ?")) {
+                UtcJdbcTime.setInstant(ps, 1, now.minus(25, ChronoUnit.HOURS));
+                ps.setString(2, table);
+                ps.setLong(3, eventIds.get(129).getIdAsLong());
+                assertEquals(130, ps.executeUpdate());
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "UPDATE oscar_obs_overlay SET updated_at = ? WHERE store_key = ? AND observation_id > ?")) {
+                UtcJdbcTime.setInstant(ps, 1, now.minus(1, ChronoUnit.HOURS));
+                ps.setString(2, table);
+                ps.setLong(3, eventIds.get(129).getIdAsLong());
+                assertEquals(3, ps.executeUpdate());
+            }
+        }
+
+        // Cycle 2: DAILY_EVENTS defragmentation folds all 130 settled (>=24h) overlays and re-parents the 3 recent ones.
+        ArchiveCompactionManager.CompactionCycleSummary cycle2 = store.runCompactionCycle(now);
+        assertEquals(0, cycle2.daysCompacted());
+        assertEquals(1, cycle2.dailyGenerationsDefragmented());
+        assertEquals(0, cycle2.monthsConsolidated());
+
+        try (Connection conn = openPg()) {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT count(*) FROM oscar_obs_overlay WHERE store_key = ?")) {
+                ps.setString(1, table);
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertEquals("Exactly the 3 recent (<24h) overlays should remain in oscar_obs_overlay",
+                            3L, rs.getLong(1));
+                }
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT id FROM oscar_archive_generation WHERE store_key = ? AND profile = 'DAILY_EVENTS' AND state = 'SEALED'")) {
+                ps.setString(1, table);
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertTrue(rs.next());
+                    UUID newDailyGenId = rs.getObject(1, UUID.class);
+                    assertFalse("DAILY_EVENTS defrag must swap to a new generation ID",
+                            initialDailyGenId.equals(newDailyGenId));
+                    assertFalse(rs.next());
+                }
+            }
+            assertEquals(135L, querySumRowCount(conn, table));
+            assertArchiveVerifyClean(conn, table, archiveRoot);
+        }
+
+        ObsFilter adjFilter = new ObsFilter.Builder()
+                .withDataStreams(occStream)
+                .withCQLFilter("adjudicationCode = 4 AND adjudicatedIdsCount = 1")
+                .build();
+        assertEquals(133L, store.countMatchingEntries(adjFilter));
+        assertEquals("evt-day-adj-129", store.get(eventIds.get(129)).getResult().getStringValue(0));
+        assertEquals("evt-day-adj-132", store.get(eventIds.get(132)).getResult().getStringValue(0));
+    }
+
     private static BigId addScalarTextStream(
             OscarTieredObsStore store, long sysNum, String outputName, String componentName) throws Exception {
         SWEHelper swe = new SWEHelper();

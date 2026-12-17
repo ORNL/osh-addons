@@ -70,7 +70,10 @@ public final class ArchiveCompactionManager {
 
     public static final int DEFAULT_MAX_UTC_DAYS_PER_CYCLE = 4;
     public static final int DEFAULT_MAX_MONTHLY_JOBS_PER_CYCLE = 1;
+    public static final int DEFAULT_MAX_DAILY_DEFRAG_JOBS_PER_CYCLE = 2;
+    public static final int DAILY_DEFRAG_OVERLAY_THRESHOLD = 128;
     public static final int MONTHLY_DEFRAG_OVERLAY_THRESHOLD = 64;
+    public static final Duration DEFRAG_OVERLAY_SETTLED_AGE = Duration.ofHours(24);
     public static final int DEFAULT_MAX_SOURCE_FILES_PER_CYCLE = 512;
     public static final long DEFAULT_MAX_SOURCE_BYTES_PER_CYCLE = 512L * 1024L * 1024L;
     public static final long MIN_COMPACTION_FREE_BYTES = 256L * 1024L * 1024L;
@@ -150,7 +153,16 @@ public final class ArchiveCompactionManager {
             int daysCompacted,
             int monthsConsolidated,
             int monthlyGenerationsDefragmented,
-            int deletingGenerationsDrained) {}
+            int deletingGenerationsDrained,
+            int dailyGenerationsDefragmented) {
+        public CompactionCycleSummary(
+                int daysCompacted,
+                int monthsConsolidated,
+                int monthlyGenerationsDefragmented,
+                int deletingGenerationsDrained) {
+            this(daysCompacted, monthsConsolidated, monthlyGenerationsDefragmented, deletingGenerationsDrained, 0);
+        }
+    }
 
     public record TelemetryPressureResult(
             int usagePercent,
@@ -340,6 +352,7 @@ public final class ArchiveCompactionManager {
         try {
             int drainedBefore = drainDeletingGenerations(now);
             int daysCompacted = 0;
+            int dailyDefragmented = 0;
             int monthsConsolidated = 0;
             int defragmented = 0;
             int sourceFilesProcessed = 0;
@@ -361,6 +374,28 @@ public final class ArchiveCompactionManager {
                         sourceBytesProcessed += estimateSourceBytes(day.sourceGenerations());
                     } else if (lastJobDeferredBusy || lastJobDeferredLowDisk) {
                         break;
+                    }
+                }
+                int remainingDailyDefragBudget = Math.min(
+                        DEFAULT_MAX_DAILY_DEFRAG_JOBS_PER_CYCLE,
+                        Math.max(0, maxUtcDays - daysCompacted));
+                if (!lastJobDeferredBusy &&
+                        !lastJobDeferredLowDisk &&
+                        remainingDailyDefragBudget > 0 &&
+                        !DuckDbResourcePolicy.hasInteractiveWaiters() &&
+                        System.nanoTime() - cycleStartNanos < MAX_COMPACTION_CYCLE_NANOS) {
+                    List<ArchiveCatalog.CompactionWindowCandidate> dailyDefragCandidates =
+                            catalog.findEligibleDailyGenerationsForDefrag(
+                                    now, observationTable, DAILY_DEFRAG_OVERLAY_THRESHOLD, remainingDailyDefragBudget);
+                    for (ArchiveCatalog.CompactionWindowCandidate candidate : dailyDefragCandidates) {
+                        if (dailyDefragmented > 0 &&
+                                (DuckDbResourcePolicy.hasInteractiveWaiters() ||
+                                 System.nanoTime() - cycleStartNanos >= MAX_COMPACTION_CYCLE_NANOS))
+                            break;
+                        if (defragmentDailyGeneration(candidate, now))
+                            dailyDefragmented++;
+                        else if (lastJobDeferredBusy || lastJobDeferredLowDisk)
+                            break;
                     }
                 }
             }
@@ -404,7 +439,8 @@ public final class ArchiveCompactionManager {
                     daysCompacted,
                     monthsConsolidated,
                     defragmented,
-                    drainedBefore + drainedAfter);
+                    drainedBefore + drainedAfter,
+                    dailyDefragmented);
         } catch (RuntimeException | Error err) {
             recordCycleFailure(err, now);
             throw err;
@@ -444,6 +480,39 @@ public final class ArchiveCompactionManager {
                 now);
     }
 
+    public boolean defragmentDailyGeneration(ArchiveCatalog.CompactionWindowCandidate candidate, Instant now) {
+        List<ArchiveGeneration> sources = candidate.sourceGenerations();
+        if (sources.isEmpty())
+            return false;
+        if (!hasSufficientDiskHeadroom(sources, candidate.windowStart(), candidate.windowEnd()))
+            return false;
+        List<UUID> sourceIds = sources.stream().map(ArchiveGeneration::id).toList();
+        ArchiveCatalog.CompactionSchemaCatalog schemaCatalog =
+                catalog.loadCompactionSchemas(sourceIds, dataStreamTable);
+        Instant settledOverlayCutoff = now.minus(DEFRAG_OVERLAY_SETTLED_AGE);
+        Map<Long, ArchiveCatalog.FoldedOverlayCandidate> settledOverlays =
+                catalog.loadSettledOverlaysForFolding(
+                        sourceIds, settledOverlayCutoff, candidate.windowStart(), candidate.windowEnd());
+        Set<Long> preReferencedIds = catalog.loadReferencedObservationIdsOnGenerations(sourceIds);
+
+        LocalDate partitionDate = candidate.windowStart().atZone(ZoneOffset.UTC).toLocalDate();
+        List<ProfileTargetSpec> specs = List.of(new ProfileTargetSpec(
+                TieredArchiveConfig.PROFILE_DAILY_EVENTS,
+                null,
+                partitionDate,
+                true,
+                DAILY_EVENTS_ROW_GROUP_SIZE));
+        return executeCompactionJob(
+                candidate.windowStart(),
+                candidate.windowEnd(),
+                sources,
+                schemaCatalog,
+                settledOverlays,
+                preReferencedIds,
+                specs,
+                now);
+    }
+
     public boolean consolidateUtcMonth(ArchiveCatalog.CompactionWindowCandidate monthCandidate, Instant now) {
         return consolidateOrDefragMonthly(monthCandidate, now);
     }
@@ -462,7 +531,7 @@ public final class ArchiveCompactionManager {
         List<UUID> sourceIds = sources.stream().map(ArchiveGeneration::id).toList();
         ArchiveCatalog.CompactionSchemaCatalog schemaCatalog =
                 catalog.loadCompactionSchemas(sourceIds, dataStreamTable);
-        Instant settledOverlayCutoff = now.minus(7, ChronoUnit.DAYS);
+        Instant settledOverlayCutoff = now.minus(DEFRAG_OVERLAY_SETTLED_AGE);
         Map<Long, ArchiveCatalog.FoldedOverlayCandidate> settledOverlays =
                 catalog.loadSettledOverlaysForFolding(
                         sourceIds, settledOverlayCutoff, candidate.windowStart(), candidate.windowEnd());
