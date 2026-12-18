@@ -9015,7 +9015,7 @@ public final class ArchiveCatalog {
                 TieredArchiveConfig.PROFILE_DAILY_EVENTS,
                 now,
                 observationTable,
-                ArchiveCompactionManager.DEFRAG_OVERLAY_SETTLED_AGE,
+                ArchiveCompactionManager.DAILY_DEFRAG_OVERLAY_SETTLED_AGE,
                 minSettledOverlays,
                 maxGenerations);
     }
@@ -9026,11 +9026,20 @@ public final class ArchiveCatalog {
                 TieredArchiveConfig.PROFILE_MONTHLY_EVENTS,
                 now,
                 observationTable,
-                ArchiveCompactionManager.DEFRAG_OVERLAY_SETTLED_AGE,
+                ArchiveCompactionManager.MONTHLY_DEFRAG_OVERLAY_SETTLED_AGE,
                 minSettledOverlays,
                 maxGenerations);
     }
 
+    // INVARIANT (ORNL/osh-addons #24, #25, #53):
+    // 1. Do NOT gate defrag eligibility on PostgreSQL wall-clock `g0.activated_at <= now - ...`:
+    //    `activated_at` uses DB clock time, which diverges from injected Java `Instant now` in
+    //    deterministic time-travel tests and freshly consolidated generations.
+    // 2. Do NOT gate defrag eligibility on `MAX(ov.updated_at) <= cutoff`:
+    //    even 1 trickling adjudication per day permanently starves a month from ever folding
+    //    previously settled overlays.
+    // Instead, bound write amplification strictly via `overlaySettledAge` (24h daily / 7d monthly)
+    // and `minSettledOverlays` (128 daily / 256 monthly).
     private List<CompactionWindowCandidate> findEligibleGenerationsForDefrag(
             String profile, Instant now, String observationTable,
             java.time.Duration overlaySettledAge, int minSettledOverlays, int maxGenerations) {
@@ -9815,7 +9824,15 @@ public final class ArchiveCatalog {
         }
     }
 
-    private static void ensureAutovacuumReloptions(Statement statement) throws SQLException {
+    static void ensureAutovacuumReloptions(Statement statement) throws SQLException {
+        // INVARIANT (ORNL/osh-addons #24, #25, #53):
+        // Tighten per-table autovacuum reloptions STRICTLY on these 3 small/hot catalog tables
+        // (17-60 MB steady state). Intentionally EXCLUDE `oscar_event_locator`!
+        // `oscar_event_locator` is a 10-year 800 MB-2 GB (3.67M+ rows, 324 MB PK index) table:
+        // setting `autovacuum_vacuum_scale_factor = 0.05` on it triggers 4x more frequent
+        // full-index vacuum sweeps, amplifying NVMe wear, WAL/USB-backup delta volume, and
+        // Windows WSL 2 VHDX slack. Dead-tuple spikes on `oscar_event_locator` are a symptom
+        // of excessive MONTHLY_EVENTS defrag churn, NOT autovacuum misconfiguration.
         ensureTableReloptions(statement, "oscar_archive_schema",
                 "autovacuum_vacuum_scale_factor=0.02",
                 "autovacuum_vacuum_scale_factor = 0.02, autovacuum_analyze_scale_factor = 0.02");

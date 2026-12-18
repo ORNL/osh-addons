@@ -70,10 +70,19 @@ public final class ArchiveCompactionManager {
 
     public static final int DEFAULT_MAX_UTC_DAYS_PER_CYCLE = 4;
     public static final int DEFAULT_MAX_MONTHLY_JOBS_PER_CYCLE = 1;
+    // INVARIANT (ORNL/osh-addons #24, #25, #53):
+    // Keep DAILY_EVENTS defrag at 24h / 128 overlays so active operational adjudications
+    // fold promptly, but keep MONTHLY_EVENTS defrag strictly bounded (>= 256 overlays and
+    // >= 72h / 7d settled age). Lowering monthly defrag to 64 overlays at 24h caused
+    // ~2,750x write amplification (rewriting a 176,000-row / 31,000-locator monthly
+    // Parquet file twice in 2.5h) and spiked oscar_event_locator dead tuples from ~50k
+    // to ~578k. Do NOT tighten autovacuum_vacuum_scale_factor on oscar_event_locator to
+    // mask monthly defrag churn; keep monthly rewrites bounded here instead.
     public static final int DEFAULT_MAX_DAILY_DEFRAG_JOBS_PER_CYCLE = 2;
     public static final int DAILY_DEFRAG_OVERLAY_THRESHOLD = 128;
-    public static final int MONTHLY_DEFRAG_OVERLAY_THRESHOLD = 64;
-    public static final Duration DEFRAG_OVERLAY_SETTLED_AGE = Duration.ofHours(24);
+    public static final int MONTHLY_DEFRAG_OVERLAY_THRESHOLD = 256;
+    public static final Duration DAILY_DEFRAG_OVERLAY_SETTLED_AGE = Duration.ofHours(24);
+    public static final Duration MONTHLY_DEFRAG_OVERLAY_SETTLED_AGE = Duration.ofDays(7);
     public static final int DEFAULT_MAX_SOURCE_FILES_PER_CYCLE = 512;
     public static final long DEFAULT_MAX_SOURCE_BYTES_PER_CYCLE = 512L * 1024L * 1024L;
     public static final long MIN_COMPACTION_FREE_BYTES = 256L * 1024L * 1024L;
@@ -489,7 +498,7 @@ public final class ArchiveCompactionManager {
         List<UUID> sourceIds = sources.stream().map(ArchiveGeneration::id).toList();
         ArchiveCatalog.CompactionSchemaCatalog schemaCatalog =
                 catalog.loadCompactionSchemas(sourceIds, dataStreamTable);
-        Instant settledOverlayCutoff = now.minus(DEFRAG_OVERLAY_SETTLED_AGE);
+        Instant settledOverlayCutoff = now.minus(DAILY_DEFRAG_OVERLAY_SETTLED_AGE);
         Map<Long, ArchiveCatalog.FoldedOverlayCandidate> settledOverlays =
                 catalog.loadSettledOverlaysForFolding(
                         sourceIds, settledOverlayCutoff, candidate.windowStart(), candidate.windowEnd());
@@ -514,15 +523,15 @@ public final class ArchiveCompactionManager {
     }
 
     public boolean consolidateUtcMonth(ArchiveCatalog.CompactionWindowCandidate monthCandidate, Instant now) {
-        return consolidateOrDefragMonthly(monthCandidate, now);
+        return consolidateOrDefragMonthly(monthCandidate, now, DAILY_DEFRAG_OVERLAY_SETTLED_AGE);
     }
 
     public boolean defragmentMonthlyGeneration(ArchiveCatalog.CompactionWindowCandidate candidate, Instant now) {
-        return consolidateOrDefragMonthly(candidate, now);
+        return consolidateOrDefragMonthly(candidate, now, MONTHLY_DEFRAG_OVERLAY_SETTLED_AGE);
     }
 
     private boolean consolidateOrDefragMonthly(
-            ArchiveCatalog.CompactionWindowCandidate candidate, Instant now) {
+            ArchiveCatalog.CompactionWindowCandidate candidate, Instant now, Duration overlaySettledAge) {
         List<ArchiveGeneration> sources = candidate.sourceGenerations();
         if (sources.isEmpty())
             return false;
@@ -531,7 +540,7 @@ public final class ArchiveCompactionManager {
         List<UUID> sourceIds = sources.stream().map(ArchiveGeneration::id).toList();
         ArchiveCatalog.CompactionSchemaCatalog schemaCatalog =
                 catalog.loadCompactionSchemas(sourceIds, dataStreamTable);
-        Instant settledOverlayCutoff = now.minus(DEFRAG_OVERLAY_SETTLED_AGE);
+        Instant settledOverlayCutoff = now.minus(overlaySettledAge);
         Map<Long, ArchiveCatalog.FoldedOverlayCandidate> settledOverlays =
                 catalog.loadSettledOverlaysForFolding(
                         sourceIds, settledOverlayCutoff, candidate.windowStart(), candidate.windowEnd());
