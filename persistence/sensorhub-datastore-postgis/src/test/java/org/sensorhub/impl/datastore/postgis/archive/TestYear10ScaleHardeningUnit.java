@@ -1406,6 +1406,64 @@ public class TestYear10ScaleHardeningUnit {
                 new ArchiveCompactionManager.CompactionCycleSummary(2, 1, 1, 3);
         assertEquals(0, legacySummary.dailyGenerationsDefragmented());
         assertEquals(128, ArchiveCompactionManager.DAILY_DEFRAG_OVERLAY_THRESHOLD);
-        assertEquals(java.time.Duration.ofHours(24), ArchiveCompactionManager.DEFRAG_OVERLAY_SETTLED_AGE);
+        assertEquals(java.time.Duration.ofHours(24), ArchiveCompactionManager.DAILY_DEFRAG_OVERLAY_SETTLED_AGE);
+    }
+
+    @Test
+    public void monthlyDefragAndAutovacuumReloptionsEnforceWriteAmplificationInvariants() throws Exception {
+        // Mechanical CI guard (ORNL/osh-addons #24, #25, #53): prevent regressing MONTHLY_EVENTS
+        // defrag back to low-threshold/24h rewrites (2,750x write amplification).
+        assertTrue(
+                "MONTHLY_DEFRAG_OVERLAY_THRESHOLD must stay >= 256 to prevent same-day monthly rewrite storms",
+                ArchiveCompactionManager.MONTHLY_DEFRAG_OVERLAY_THRESHOLD >= 256);
+        assertTrue(
+                "MONTHLY_DEFRAG_OVERLAY_SETTLED_AGE must stay >= 72h to prevent rapid monthly rewrite churn",
+                ArchiveCompactionManager.MONTHLY_DEFRAG_OVERLAY_SETTLED_AGE.compareTo(java.time.Duration.ofHours(72)) >= 0);
+        assertEquals(java.time.Duration.ofDays(7), ArchiveCompactionManager.MONTHLY_DEFRAG_OVERLAY_SETTLED_AGE);
+        assertEquals(java.time.Duration.ofHours(24), ArchiveCompactionManager.DAILY_DEFRAG_OVERLAY_SETTLED_AGE);
+        assertEquals(128, ArchiveCompactionManager.DAILY_DEFRAG_OVERLAY_THRESHOLD);
+        assertEquals(2, ArchiveCompactionManager.DEFAULT_MAX_DAILY_DEFRAG_JOBS_PER_CYCLE);
+
+        // Mechanical CI guard: ensureAutovacuumReloptions configures strictly the 3 small/hot
+        // tables and NEVER sets tightened autovacuum_vacuum_scale_factor on oscar_event_locator.
+        List<String> executedSql = new ArrayList<>();
+        java.sql.Statement mockStatement = (java.sql.Statement) Proxy.newProxyInstance(
+                java.sql.Statement.class.getClassLoader(),
+                new Class<?>[]{java.sql.Statement.class},
+                (proxy, method, args) -> {
+                    String name = method.getName();
+                    if ("executeQuery".equals(name)) {
+                        executedSql.add((String) args[0]);
+                        java.util.concurrent.atomic.AtomicBoolean first = new java.util.concurrent.atomic.AtomicBoolean(true);
+                        return (ResultSet) Proxy.newProxyInstance(
+                                ResultSet.class.getClassLoader(),
+                                new Class<?>[]{ResultSet.class},
+                                (rsProxy, rsMethod, rsArgs) -> switch (rsMethod.getName()) {
+                                    case "next" -> first.getAndSet(false);
+                                    case "getString" -> "";
+                                    case "close" -> null;
+                                    default -> null;
+                                });
+                    }
+                    if ("execute".equals(name)) {
+                        executedSql.add((String) args[0]);
+                        return false;
+                    }
+                    return null;
+                });
+
+        ArchiveCatalog.ensureAutovacuumReloptions(mockStatement);
+
+        List<String> alterStatements = executedSql.stream()
+                .filter(s -> s.startsWith("ALTER TABLE "))
+                .toList();
+        assertEquals("Expected tightened autovacuum reloptions on exactly 3 small/hot tables",
+                3, alterStatements.size());
+        assertTrue(alterStatements.stream().anyMatch(s -> s.startsWith("ALTER TABLE oscar_archive_schema SET ")));
+        assertTrue(alterStatements.stream().anyMatch(s -> s.startsWith("ALTER TABLE oscar_obs_overlay SET ")));
+        assertTrue(alterStatements.stream().anyMatch(s -> s.startsWith("ALTER TABLE oscar_obs_stage_owner SET ")));
+        assertFalse(
+                "oscar_event_locator must NEVER receive tightened autovacuum_vacuum_scale_factor reloptions",
+                executedSql.stream().anyMatch(s -> s.toLowerCase(java.util.Locale.ROOT).contains("oscar_event_locator")));
     }
 }

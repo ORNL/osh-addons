@@ -657,7 +657,7 @@ public class TestMultiTierParquetCompactionIntegration {
     }
 
     @Test
-    public void monthlyConsolidationAndSixtyFourOverlayDefragmentationKeepTelemetryUntouched()
+    public void monthlyConsolidationAndBoundedOverlayDefragmentationKeepTelemetryUntouched()
             throws Exception {
         Path archiveRoot = temporary.newFolder("monthly-defrag-archive").toPath();
         Path spillRoot = archiveRoot.resolveSibling("monthly-defrag-spill");
@@ -679,15 +679,15 @@ public class TestMultiTierParquetCompactionIntegration {
         List<UUID> rawTelemetryGenIds = new ArrayList<>();
         for (int day = 0; day < 3; day++) {
             Instant dayStart = julyStart.plus(day * 5L, ChronoUnit.DAYS);
-            for (int i = 0; i < 25; i++) {
-                Instant t = dayStart.plusSeconds(30L + i * 30L);
+            for (int i = 0; i < 90; i++) {
+                Instant t = dayStart.plusSeconds(30L + i * 10L);
                 BigId occId = store.add(eventOccupancyObs(
                         occStream, t, t, "evt-july-" + day + "-" + i,
                         i % 5 == 0, false, 95.0 + i, 1.0, -1, 0));
                 julyEventObsIds.add(occId);
             }
             for (int i = 0; i < 5; i++) {
-                Instant t = dayStart.plusSeconds(900L + i * 30L);
+                Instant t = dayStart.plusSeconds(1_000L + i * 30L);
                 store.add(vehicleOcrObs(ocrStream, t, t, "occ-j-" + day + "-" + i, "TGHU777" + day + i + "01"));
             }
             for (int i = 0; i < 6; i++) {
@@ -703,7 +703,7 @@ public class TestMultiTierParquetCompactionIntegration {
             rawTelemetryGenIds.add(telGen.id());
         }
 
-        long expectedTotal = 75L + 15L + 18L;
+        long expectedTotal = 270L + 15L + 18L;
 
         store.maintainArchiveLifecycle();
         assertTrue(store.getImmutableStagePartitions().isEmpty());
@@ -761,7 +761,7 @@ public class TestMultiTierParquetCompactionIntegration {
             }
         }
 
-        // Apply 65 (>= 64 threshold) overlays onto July MONTHLY_EVENTS observations.
+        // Apply 65 (< 256 threshold) settled overlays first and confirm MONTHLY_EVENTS defrag does NOT trigger.
         for (int i = 0; i < 65; i++) {
             BigId targetId = julyEventObsIds.get(i);
             IObsData existing = store.get(targetId);
@@ -786,7 +786,42 @@ public class TestMultiTierParquetCompactionIntegration {
             }
         }
 
-        // Cycle 3: Periodic MONTHLY_EVENTS defragmentation folds all 65 settled overlays into a new MONTHLY_EVENTS file.
+        ArchiveCompactionManager.CompactionCycleSummary belowThresholdCycle = store.runCompactionCycle(now);
+        assertEquals("65 overlays must not trigger MONTHLY_EVENTS defrag (threshold=256)",
+                0, belowThresholdCycle.monthlyGenerationsDefragmented());
+
+        // Apply remaining 192 overlays (total 257 >= 256 threshold) aged only 25h (< 7d monthly settled age).
+        for (int i = 65; i < 257; i++) {
+            BigId targetId = julyEventObsIds.get(i);
+            IObsData existing = store.get(targetId);
+            assertNotNull(existing);
+            store.put(targetId, eventOccupancyObs(
+                    occStream, existing.getPhenomenonTime(), existing.getResultTime(),
+                    "evt-defrag-" + i, true, false, 500.0 + i, 2.0, 4, 1));
+        }
+
+        try (Connection conn = openPg();
+             PreparedStatement ps = conn.prepareStatement(
+                     "UPDATE oscar_obs_overlay SET updated_at = ? WHERE store_key = ?")) {
+            UtcJdbcTime.setInstant(ps, 1, now.minus(25, ChronoUnit.HOURS));
+            ps.setString(2, table);
+            assertEquals(257, ps.executeUpdate());
+        }
+
+        ArchiveCompactionManager.CompactionCycleSummary tooRecentCycle = store.runCompactionCycle(now);
+        assertEquals("257 overlays aged 25h (< 7d) must not trigger MONTHLY_EVENTS defrag",
+                0, tooRecentCycle.monthlyGenerationsDefragmented());
+
+        // Age all 257 overlays past MONTHLY_DEFRAG_OVERLAY_SETTLED_AGE (8d >= 7d).
+        try (Connection conn = openPg();
+             PreparedStatement ps = conn.prepareStatement(
+                     "UPDATE oscar_obs_overlay SET updated_at = ? WHERE store_key = ?")) {
+            UtcJdbcTime.setInstant(ps, 1, now.minus(8, ChronoUnit.DAYS));
+            ps.setString(2, table);
+            assertEquals(257, ps.executeUpdate());
+        }
+
+        // Cycle 3: Periodic MONTHLY_EVENTS defragmentation folds all 257 settled overlays into a new MONTHLY_EVENTS file.
         ArchiveCompactionManager.CompactionCycleSummary cycle3 = store.runCompactionCycle(now);
         assertEquals(1, cycle3.monthlyGenerationsDefragmented());
 
@@ -796,7 +831,7 @@ public class TestMultiTierParquetCompactionIntegration {
                 ps.setString(1, table);
                 try (ResultSet rs = ps.executeQuery()) {
                     assertTrue(rs.next());
-                    assertEquals("All 65 settled overlays must be folded and removed from oscar_obs_overlay",
+                    assertEquals("All 257 settled overlays must be folded and removed from oscar_obs_overlay",
                             0L, rs.getLong(1));
                 }
             }
@@ -819,11 +854,11 @@ public class TestMultiTierParquetCompactionIntegration {
                 .withDataStreams(occStream)
                 .withCQLFilter("adjudicationCode = 4 AND adjudicatedIdsCount = 1")
                 .build();
-        assertEquals(65L, store.countMatchingEntries(foldedAdjFilter));
-        IObsData sampleFolded = store.get(julyEventObsIds.get(64));
+        assertEquals(257L, store.countMatchingEntries(foldedAdjFilter));
+        IObsData sampleFolded = store.get(julyEventObsIds.get(256));
         assertNotNull(sampleFolded);
-        assertEquals("evt-defrag-64", sampleFolded.getResult().getStringValue(0));
-        assertEquals(564.0, sampleFolded.getResult().getDoubleValue(3), 1e-6);
+        assertEquals("evt-defrag-256", sampleFolded.getResult().getStringValue(0));
+        assertEquals(756.0, sampleFolded.getResult().getDoubleValue(3), 1e-6);
     }
 
     @Test
