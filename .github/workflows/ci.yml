@@ -83,6 +83,10 @@ jobs:
             --tests org.sensorhub.impl.datastore.postgis.archive.TestCqlMutatedGenerationCountCache \
             --tests org.sensorhub.impl.datastore.postgis.archive.TestSpatialEnvelopeExtractor \
             --tests org.sensorhub.impl.datastore.postgis.archive.TestYear10ScaleHardeningUnit \
+            --tests org.sensorhub.impl.datastore.postgis.archive.TestCompactionHealthAndHeadroom \
+            --tests org.sensorhub.impl.datastore.postgis.archive.TestParquetArchiveReaderCharacterization \
+            --tests org.sensorhub.impl.datastore.postgis.archive.TestArchiveCatalogCharacterization \
+            --tests org.sensorhub.impl.datastore.postgis.store.obs.TestOscarTieredObsStoreCharacterization \
             --tests org.sensorhub.impl.datastore.postgis.SerializerUtilsSchemaEvolutionTest \
             --tests org.sensorhub.impl.datastore.postgis.PostgisConfigI18nTest \
             :sensorhub-service-mqtt-hivemq:test \
