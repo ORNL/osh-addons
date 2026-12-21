@@ -90,11 +90,13 @@ jobs:
         shell: bash
         run: |
           ./gradlew --no-parallel --no-daemon \
+            :sensorhub-process-ffmpeg:compileJava \
+            :sensorhub-driver-videocam:compileJava \
             :sensorhub-datastore-postgis:compileJava \
+            :sensorhub-service-fileserver:compileJava \
             :sensorhub-service-mqtt-hivemq:compileJava \
             :sensorhub-service-consys-mqtt:compileJava \
-            :sensorhub-comm-rtsp:compileJava \
-            :sensorhub-driver-onvif:compileJava
+            :sensorhub-comm-mqtt:compileJava
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4
