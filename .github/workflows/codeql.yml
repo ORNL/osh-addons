@@ -1,0 +1,102 @@
+name: "CodeQL Advanced"
+
+on:
+  push:
+    branches: [ "OSCAR" ]
+  pull_request:
+    branches: [ "OSCAR" ]
+  schedule:
+    - cron: '30 17 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: codeql-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      security-events: write
+      packages: read
+      actions: read
+      contents: read
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: actions
+            build-mode: none
+          - language: java-kotlin
+            build-mode: manual
+
+    steps:
+      - name: Checkout repository (Actions analysis)
+        if: matrix.language == 'actions'
+        uses: actions/checkout@v7
+
+      - name: Resolve matching ORNL/oscar branch
+        if: matrix.language == 'java-kotlin'
+        id: oscar_ref
+        env:
+          CANDIDATE_REF: ${{ github.head_ref || github.ref_name }}
+        run: |
+          candidate="$CANDIDATE_REF"
+          case "$candidate" in
+            ""|-*|*..*|*[^A-Za-z0-9._/-]*)
+              printf 'ref=main\n' >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+          esac
+          if git ls-remote --exit-code --heads https://github.com/ORNL/oscar.git -- "refs/heads/$candidate" >/dev/null 2>&1; then
+            printf 'ref=%s\n' "$candidate" >> "$GITHUB_OUTPUT"
+          else
+            printf 'ref=main\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout ORNL/oscar build root
+        if: matrix.language == 'java-kotlin'
+        uses: actions/checkout@v7
+        with:
+          repository: ORNL/oscar
+          ref: ${{ steps.oscar_ref.outputs.ref }}
+          submodules: recursive
+
+      - name: Overlay tested osh-addons revision
+        if: matrix.language == 'java-kotlin'
+        uses: actions/checkout@v7
+        with:
+          path: include/osh-addons
+
+      - name: Set up JDK 25
+        if: matrix.language == 'java-kotlin'
+        uses: actions/setup-java@v6
+        with:
+          java-version: '25'
+          distribution: 'zulu'
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+          source-root: ${{ matrix.language == 'java-kotlin' && 'include/osh-addons' || '.' }}
+
+      - name: Build active osh-addons Java modules for CodeQL
+        if: matrix.build-mode == 'manual'
+        shell: bash
+        run: |
+          ./gradlew --no-parallel --no-daemon \
+            :sensorhub-datastore-postgis:compileJava \
+            :sensorhub-service-mqtt-hivemq:compileJava \
+            :sensorhub-service-consys-mqtt:compileJava \
+            :sensorhub-comm-rtsp:compileJava \
+            :sensorhub-driver-onvif:compileJava
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: "/language:${{ matrix.language }}"
