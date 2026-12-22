@@ -2387,9 +2387,9 @@ public final class JsonCqlEvaluator {
             String scalarRhs = matchingCase ? "?" : "lower(?)";
             String arrayStringsExpr = matchingCase
                     ? "list_transform(list_filter(TRY_CAST(json_extract(" + column + ", " + jsonPath +
-                            ") AS JSON[]), _e -> json_type(_e) = 'VARCHAR'), _e -> json_extract_string(_e, '$'))"
+                            ") AS JSON[]), lambda _e: json_type(_e) = 'VARCHAR'), lambda _e: json_extract_string(_e, '$'))"
                     : "list_transform(list_filter(TRY_CAST(json_extract(" + column + ", " + jsonPath +
-                            ") AS JSON[]), _e -> json_type(_e) = 'VARCHAR'), _e -> lower(json_extract_string(_e, '$')))";
+                            ") AS JSON[]), lambda _e: json_type(_e) = 'VARCHAR'), lambda _e: lower(json_extract_string(_e, '$')))";
             String arrayContainsExpr = "COALESCE(list_contains(" + arrayStringsExpr + ", " + scalarRhs + "), FALSE)";
 
             String body = isEq
