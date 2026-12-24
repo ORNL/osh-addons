@@ -2,9 +2,16 @@ version: 2
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
+    target-branch: "OSCAR"
     schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
+      interval: "monthly"
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+    open-pull-requests-limit: 3
     commit-message:
       prefix: "chore(ci)"
 
@@ -16,8 +23,11 @@ updates:
       - "/sensors/video/*"
       - "/processing/*"
       - "/comm/*"
+    target-branch: "OSCAR"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore(deps)"
