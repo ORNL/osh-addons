@@ -7,7 +7,6 @@ on:
   push:
     branches:
       - OSCAR
-  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -44,19 +43,19 @@ jobs:
           fi
 
       - name: Checkout ORNL/oscar build root
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: ORNL/oscar
           ref: ${{ steps.oscar_ref.outputs.ref }}
           submodules: recursive
 
       - name: Overlay tested osh-addons revision
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: include/osh-addons
 
       - name: Set up JDK
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           java-version: ${{ env.JAVA_VERSION }}
           distribution: zulu
@@ -130,19 +129,19 @@ jobs:
           fi
 
       - name: Checkout ORNL/oscar build root
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: ORNL/oscar
           ref: ${{ steps.oscar_ref.outputs.ref }}
           submodules: recursive
 
       - name: Overlay tested osh-addons revision
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: include/osh-addons
 
       - name: Set up JDK
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           java-version: ${{ env.JAVA_VERSION }}
           distribution: zulu
