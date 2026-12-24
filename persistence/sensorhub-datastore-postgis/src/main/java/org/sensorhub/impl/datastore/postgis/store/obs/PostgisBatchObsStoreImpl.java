@@ -69,6 +69,8 @@ public class PostgisBatchObsStoreImpl extends PostgisObsStoreImpl {
 
         BigId requestedId = BigId.fromLong(idScope, idProvider.newInternalID(obs));
         BigId acceptedId = requestedId;
+        PreparedObservation queuedSnapshot = null;
+        boolean flushedBatch = false;
         try {
             // Serialize now. Drivers frequently reuse mutable DataBlock
             // instances, so retaining the IObsData object until the next timed
@@ -111,15 +113,29 @@ public class PostgisBatchObsStoreImpl extends PostgisObsStoreImpl {
                 pending.put(naturalKey, snapshot);
                 pendingIds.add(snapshot.id);
                 advanceHighWater(snapshot);
-                if (pending.size() >= BATCH_SIZE)
+                queuedSnapshot = snapshot;
+                if (pending.size() >= BATCH_SIZE) {
                     flushPendingLocked();
+                    flushedBatch = true;
+                }
             } finally {
                 pendingLock.unlock();
             }
         } catch (Exception e) {
             throw new IllegalStateException("Cannot queue observation " + requestedId, e);
         }
+        if (!flushedBatch && queuedSnapshot != null) {
+            afterObservationQueued(queuedSnapshot);
+        }
         return acceptedId;
+    }
+
+    /**
+     * Hook invoked strictly outside {@code pendingLock} after an observation is
+     * queued in memory without triggering an immediate full-batch flush.
+     */
+    protected void afterObservationQueued(PreparedObservation snapshot) {
+        // Default no-op
     }
 
     private boolean mayAlreadyBeStored(PreparedObservation observation) {

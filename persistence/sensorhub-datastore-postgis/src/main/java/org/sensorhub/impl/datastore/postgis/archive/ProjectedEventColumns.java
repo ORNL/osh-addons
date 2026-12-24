@@ -16,7 +16,7 @@ import com.google.gson.JsonParser;
  * enabling row-group min/max page indexes and Split-Block Bloom filters on
  * {@code ocr_norm}, {@code occ_obs_id}, and {@code event_id}.</p>
  */
-final class ProjectedEventColumns {
+public final class ProjectedEventColumns {
 
     static final ProjectedEventColumns EMPTY = new ProjectedEventColumns(
             null, null, null, null, null, null, null, null, null);
@@ -86,6 +86,26 @@ final class ProjectedEventColumns {
 
     Double maxNeutron() {
         return maxNeutron;
+    }
+
+    /**
+     * Fast-path alarm predicate used to wake coalesced observation batch commits
+     * for alarming occupancy observations without allocating full column projections
+     * on non-alarming records.
+     */
+    public static boolean hasAlarmFlag(String resultJson) {
+        if (resultJson == null || !resultJson.contains("Alarm"))
+            return false;
+        try {
+            JsonElement parsed = JsonParser.parseString(resultJson);
+            if (!parsed.isJsonObject())
+                return false;
+            JsonObject obj = parsed.getAsJsonObject();
+            return Boolean.TRUE.equals(extractJsonBoolean(obj, "gammaAlarm"))
+                    || Boolean.TRUE.equals(extractJsonBoolean(obj, "neutronAlarm"));
+        } catch (RuntimeException ignored) {
+            return false;
+        }
     }
 
     static ProjectedEventColumns extract(String resultJson) {

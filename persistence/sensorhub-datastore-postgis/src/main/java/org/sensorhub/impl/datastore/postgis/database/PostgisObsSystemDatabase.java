@@ -36,9 +36,12 @@ import org.sensorhub.impl.datastore.postgis.store.feature.PostgisProcedureStoreI
 import org.sensorhub.impl.datastore.postgis.store.feature.PostgisSystemDescStoreImpl;
 import org.sensorhub.impl.module.AbstractModule;
 
-import java.util.Timer;
-import java.util.TimerTask;
 import java.util.concurrent.Callable;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 
 /**
@@ -67,8 +70,11 @@ public class PostgisObsSystemDatabase extends AbstractModule<PostgisObsSystemDat
     protected PostgisSystemDescStoreImpl systemDescStore;
     protected PostgisDeploymentStoreImpl deploymentStore;
 
-    protected TimerTask timerTask;
-    protected Timer commitTimer;
+    private static final long URGENT_COMMIT_COALESCE_DELAY_MS = 25L;
+
+    protected ScheduledExecutorService commitExecutor;
+    private final AtomicBoolean urgentCommitScheduled = new AtomicBoolean(false);
+    private volatile boolean commitSchedulerActive = false;
 
     @Override
     protected void beforeInit() throws SensorHubException {
@@ -103,28 +109,57 @@ public class PostgisObsSystemDatabase extends AbstractModule<PostgisObsSystemDat
             obsStore.linkTo(systemDescStore);
             commandStore.getCommandStreams().linkTo(systemDescStore);
 
-            if(config.useBatch) {
-                commitTimer = new Timer("postgis-observation-batch-commit", true);
-                timerTask = new TimerTask() {
-                    @Override
-                    public void run() {
-                        try {
-                            obsStore.commit();
-                            foiStore.commit();
-                        } catch (Exception e) {
-                            // A Timer dies permanently when its task throws.
-                            // Keep retrying bounded pending batches while
-                            // surfacing the database outage to operators.
-                            getLogger().error("PostGIS observation batch commit failed; pending observations retained for retry", e);
-                        }
-                    }
-                };
-
-                commitTimer.scheduleAtFixedRate(timerTask, 0, config.autoCommitPeriod * 1000L);
+            if (config.useBatch) {
+                startBatchCommitScheduler();
             }
 
         } catch (Exception e) {
             throw new DataStoreException("Error while starting Postgis connector", e);
+        }
+    }
+
+    protected void startBatchCommitScheduler() {
+        commitSchedulerActive = true;
+        urgentCommitScheduled.set(false);
+        commitExecutor = Executors.newSingleThreadScheduledExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "postgis-observation-batch-commit");
+            thread.setDaemon(true);
+            return thread;
+        });
+        long periodMs = Math.max(1L, config.autoCommitPeriod) * 1000L;
+        commitExecutor.scheduleAtFixedRate(this::runBatchCommitSafely, 0L, periodMs, TimeUnit.MILLISECONDS);
+    }
+
+    protected void runBatchCommitSafely() {
+        try {
+            obsStore.commit();
+            foiStore.commit();
+        } catch (Throwable e) {
+            // Keep periodic and urgent retries alive across transient DB errors
+            // while surfacing the database outage to operators.
+            getLogger().error("PostGIS observation batch commit failed; pending observations retained for retry", e);
+        }
+    }
+
+    /**
+     * Schedules a single coalesced non-blocking commit on the dedicated
+     * batch-commit executor thread. Concurrent alarms coalesce into one batch,
+     * and any alarm arriving mid-commit schedules one follow-up flush.
+     */
+    protected void requestUrgentObsCommit() {
+        ScheduledExecutorService executor = this.commitExecutor;
+        if (!commitSchedulerActive || executor == null || executor.isShutdown())
+            return;
+        if (urgentCommitScheduled.compareAndSet(false, true)) {
+            try {
+                executor.schedule(() -> {
+                    urgentCommitScheduled.set(false);
+                    if (commitSchedulerActive)
+                        runBatchCommitSafely();
+                }, URGENT_COMMIT_COALESCE_DELAY_MS, TimeUnit.MILLISECONDS);
+            } catch (RejectedExecutionException ignored) {
+                urgentCommitScheduled.set(false);
+            }
         }
     }
 
@@ -149,12 +184,18 @@ public class PostgisObsSystemDatabase extends AbstractModule<PostgisObsSystemDat
                     "PostGIS shutdown aborted because pending observations could not be committed", ex);
         }
 
-        if (timerTask != null)
-            timerTask.cancel();
-        if (commitTimer != null) {
-            commitTimer.cancel();
-            commitTimer.purge();
-            commitTimer = null;
+        commitSchedulerActive = false;
+        urgentCommitScheduled.set(false);
+        if (commitExecutor != null) {
+            commitExecutor.shutdown();
+            try {
+                if (!commitExecutor.awaitTermination(5, TimeUnit.SECONDS))
+                    commitExecutor.shutdownNow();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                commitExecutor.shutdownNow();
+            }
+            commitExecutor = null;
         }
 
         // Try to close every non-observation store separately.
@@ -184,8 +225,6 @@ public class PostgisObsSystemDatabase extends AbstractModule<PostgisObsSystemDat
 
         if (hasParentHub() && config.databaseNum != null)
             getParentHub().getDatabaseRegistry().unregister(this);
-
-        timerTask = null;
     }
 
     protected void closeStore() {

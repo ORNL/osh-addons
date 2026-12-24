@@ -86,6 +86,7 @@ final class TieredQuerySupport {
     private final Map<Long, Boolean> immutableDataStreamCache = new ConcurrentHashMap<>();
     private final Map<Long, Boolean> liveOnlyDataStreams = new ConcurrentHashMap<>();
     private final Map<Long, Boolean> eventOnlyProfileStreamCache = new ConcurrentHashMap<>();
+    private final Map<Long, Boolean> occupancyDataStreamCache = new ConcurrentHashMap<>();
     private final AtomicLong dataStreamCacheVersion = new AtomicLong();
     private volatile List<DataStreamSchemaSnapshot> cachedDataStreamSchemas;
     private final ThreadLocal<Map<Long, IDataStreamInfo>> pinnedDataStreamSchemas =
@@ -142,6 +143,7 @@ final class TieredQuerySupport {
         liveOnlyDataStreams.remove(dataStreamId);
         immutableDataStreamCache.remove(dataStreamId);
         eventOnlyProfileStreamCache.remove(dataStreamId);
+        occupancyDataStreamCache.remove(dataStreamId);
         liveOverlaySchemas.invalidate(dataStreamId);
         dataStreamCacheVersion.incrementAndGet();
         cachedDataStreamSchemas = null;
@@ -151,6 +153,7 @@ final class TieredQuerySupport {
         liveOnlyDataStreams.clear();
         immutableDataStreamCache.clear();
         eventOnlyProfileStreamCache.clear();
+        occupancyDataStreamCache.clear();
         liveOverlaySchemas.invalidateAll();
         dataStreamCacheVersion.incrementAndGet();
         cachedDataStreamSchemas = null;
@@ -173,6 +176,18 @@ final class TieredQuerySupport {
         boolean liveOnly = archiveConfig.isLiveOnlyOutput(info.getOutputName());
         liveOnlyDataStreams.putIfAbsent(streamId, liveOnly);
         return liveOnly;
+    }
+
+    boolean isOccupancyDataStream(long dataStreamId) {
+        Boolean occupancy = occupancyDataStreamCache.get(dataStreamId);
+        if (occupancy == null) {
+            IDataStreamInfo info = getDataStreamInfo(BigId.fromLong(idScope, dataStreamId));
+            if (info == null)
+                return false;
+            occupancy = "occupancy".equals(info.getOutputName());
+            occupancyDataStreamCache.putIfAbsent(dataStreamId, occupancy);
+        }
+        return occupancy;
     }
 
     boolean isImmutableDataStream(long dataStreamId) {

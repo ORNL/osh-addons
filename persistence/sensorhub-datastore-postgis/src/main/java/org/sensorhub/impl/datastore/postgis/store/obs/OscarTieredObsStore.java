@@ -16,6 +16,7 @@ import org.sensorhub.impl.datastore.postgis.archive.ArchiveGeneration;
 import org.sensorhub.impl.datastore.postgis.archive.ArchiveLifecycleManager;
 import org.sensorhub.impl.datastore.postgis.archive.ImmutableObservationStageManager;
 import org.sensorhub.impl.datastore.postgis.archive.ParquetArchiveReader;
+import org.sensorhub.impl.datastore.postgis.archive.ProjectedEventColumns;
 import org.sensorhub.impl.datastore.postgis.archive.TieredArchiveConfig;
 import org.sensorhub.impl.datastore.postgis.archive.UtcJdbcTime;
 import org.sensorhub.impl.datastore.postgis.builder.QueryBuilderObsStore;
@@ -80,6 +81,7 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
     private final TieredArchiveWindowSizer archiveWindowSizer;
 
     private final AtomicBoolean storeClosed = new AtomicBoolean();
+    private volatile Runnable urgentCommitHook;
     private final Map<Long, PersistedStreamRange> persistedImmutableRanges = new ConcurrentHashMap<>();
     private final ThreadLocal<PendingWriteContext> activeWriteContext = new ThreadLocal<>();
     private final AtomicLong lastMutableReindexEpochMillis =
@@ -382,11 +384,35 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
         mergeCoordinator.clearDataStreamCaches();
     }
 
+    /**
+     * Registers an optional non-blocking coalesced commit wakeup invoked outside
+     * {@code pendingLock} when an alarming occupancy observation is queued.
+     */
+    public void setUrgentCommitHook(Runnable urgentCommitHook) {
+        this.urgentCommitHook = urgentCommitHook;
+    }
+
     @Override
     public BigId add(IObsData obs) {
         if (obs != null && querySupport.isLiveOnlyDataStream(obs.getDataStreamID()))
             return null;
         return super.add(obs);
+    }
+
+    @Override
+    protected void afterObservationQueued(PreparedObservation snapshot) {
+        Runnable hook = this.urgentCommitHook;
+        if (hook == null || snapshot == null || storeClosed.get())
+            return;
+        if (!querySupport.isOccupancyDataStream(snapshot.dataStreamId))
+            return;
+        if (ProjectedEventColumns.hasAlarmFlag(snapshot.resultJson)) {
+            try {
+                hook.run();
+            } catch (RuntimeException e) {
+                LOG.warn("Urgent alarm batch-commit wakeup failed; periodic batch commit will flush", e);
+            }
+        }
     }
 
     /**

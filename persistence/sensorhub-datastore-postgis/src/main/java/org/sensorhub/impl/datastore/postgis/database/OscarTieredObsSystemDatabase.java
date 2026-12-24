@@ -33,6 +33,14 @@ public class OscarTieredObsSystemDatabase extends PostgisObsSystemDatabase {
     }
 
     @Override
+    protected void doStart() throws SensorHubException {
+        super.doStart();
+        if (config.useBatch && obsStore instanceof OscarTieredObsStore tieredStore) {
+            tieredStore.setUrgentCommitHook(this::requestUrgentObsCommit);
+        }
+    }
+
+    @Override
     protected void afterStart() {
         super.afterStart();
         TieredArchiveConfig archive = archiveConfig();
