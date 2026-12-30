@@ -867,10 +867,18 @@ final class ArchiveCatalogSchemaMigrator {
             "oscar_archive_generation",
             "oscar_archive_object",
             "oscar_archive_schema",
+            "oscar_archive_schema_blob",
+            "oscar_archive_job",
+            "oscar_archive_verification",
+            "oscar_archive_id_block",
+            "oscar_backup_epoch",
             "oscar_event_locator",
             "oscar_obs_overlay",
             "oscar_obs_latest",
-            "oscar_obs_stage_owner"
+            "oscar_obs_stage_owner",
+            "obs",
+            "cmd",
+            "commandstatus"
     );
     private static final int MISSING_STATS_MIN_RELPAGES = 16;
 
