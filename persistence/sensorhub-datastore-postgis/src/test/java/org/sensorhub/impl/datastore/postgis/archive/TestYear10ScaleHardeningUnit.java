@@ -1216,9 +1216,14 @@ public class TestYear10ScaleHardeningUnit {
         List<String> staleRows = new ArrayList<>(List.of(
                 "oscar_event_locator",
                 "oscar_archive_generation",
+                "oscar_archive_job",
+                "oscar_archive_schema_blob",
+                "obs",
+                "commandstatus",
                 "unexpected_table; DROP TABLE users"));
         java.util.Iterator<String> rowIter = staleRows.iterator();
         java.util.concurrent.atomic.AtomicReference<String> currentRow = new java.util.concurrent.atomic.AtomicReference<>();
+        List<String> requestedAllowlist = new ArrayList<>();
         List<String> executedStatements = new ArrayList<>();
         java.util.concurrent.atomic.AtomicBoolean autoCommitState = new java.util.concurrent.atomic.AtomicBoolean(false);
 
@@ -1269,7 +1274,15 @@ public class TestYear10ScaleHardeningUnit {
                         autoCommitState.set((Boolean) args[0]);
                         yield null;
                     }
-                    case "createArrayOf" -> mockArray;
+                    case "createArrayOf" -> {
+                        if (args != null && args.length >= 2 && args[1] instanceof Object[] elements) {
+                            requestedAllowlist.clear();
+                            for (Object element : elements) {
+                                requestedAllowlist.add(String.valueOf(element));
+                            }
+                        }
+                        yield mockArray;
+                    }
                     case "prepareStatement" -> mockPs;
                     case "createStatement" -> mockStmt;
                     case "close" -> null;
@@ -1278,8 +1291,37 @@ public class TestYear10ScaleHardeningUnit {
 
         ArchiveCatalog catalog = new ArchiveCatalog(() -> mockConn, "obs", 4, config);
         List<String> analyzed = catalog.analyzeCatalogTablesWithMissingStats();
-        assertEquals(List.of("oscar_event_locator", "oscar_archive_generation"), analyzed);
-        assertEquals(List.of("ANALYZE oscar_event_locator", "ANALYZE oscar_archive_generation"), executedStatements);
+        assertTrue("Allowlist must cover archive/command/obs tables healed after crash recovery",
+                requestedAllowlist.containsAll(List.of(
+                        "oscar_archive_generation",
+                        "oscar_archive_object",
+                        "oscar_archive_schema",
+                        "oscar_archive_schema_blob",
+                        "oscar_archive_job",
+                        "oscar_archive_verification",
+                        "oscar_archive_id_block",
+                        "oscar_backup_epoch",
+                        "oscar_event_locator",
+                        "oscar_obs_overlay",
+                        "oscar_obs_latest",
+                        "oscar_obs_stage_owner",
+                        "obs",
+                        "cmd",
+                        "commandstatus")));
+        assertEquals(List.of(
+                "oscar_event_locator",
+                "oscar_archive_generation",
+                "oscar_archive_job",
+                "oscar_archive_schema_blob",
+                "obs",
+                "commandstatus"), analyzed);
+        assertEquals(List.of(
+                "ANALYZE oscar_event_locator",
+                "ANALYZE oscar_archive_generation",
+                "ANALYZE oscar_archive_job",
+                "ANALYZE oscar_archive_schema_blob",
+                "ANALYZE obs",
+                "ANALYZE commandstatus"), executedStatements);
         assertFalse("Original autoCommit=false must be restored", autoCommitState.get());
 
         // Case 2: Steady-state DB with all stats populated -> zero ANALYZE commands executed
