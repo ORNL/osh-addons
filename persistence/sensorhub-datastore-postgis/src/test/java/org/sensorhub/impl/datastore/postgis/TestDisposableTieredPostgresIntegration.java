@@ -6242,6 +6242,59 @@ public class TestDisposableTieredPostgresIntegration extends TestPostgisObsStore
         }
     }
 
+    @Test
+    public void analyzeOnlyObsSkipsInheritanceChildrenWhileAnalyzingParent() throws Exception {
+        String childTable = "osg_analyze_only_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        boolean createdObs = false;
+        try (Connection connection = open(); Statement st = connection.createStatement()) {
+            try (ResultSet rs = st.executeQuery("SELECT to_regclass('obs')")) {
+                createdObs = rs.next() && rs.getObject(1) == null;
+            }
+            if (createdObs) {
+                st.execute("CREATE TABLE obs (id bigserial PRIMARY KEY, payload text)");
+                st.execute("INSERT INTO obs (payload) SELECT repeat('x', 512) FROM generate_series(1, 400)");
+            }
+            st.execute("CREATE TABLE " + childTable + " () INHERITS (obs)");
+            st.execute("INSERT INTO " + childTable + " (payload) SELECT repeat('y', 512) FROM generate_series(1, 400)");
+            // Reset single-relation stats so both parent and child start with NULL last_analyze
+            st.execute("SELECT pg_stat_reset_single_table_counters(to_regclass('obs'))");
+            st.execute("SELECT pg_stat_reset_single_table_counters(to_regclass('" + childTable + "'))");
+            st.execute("SELECT pg_stat_force_next_flush()");
+
+            ArchiveCatalog catalog = new ArchiveCatalog(() -> {
+                try {
+                    return open();
+                } catch (Exception e) {
+                    throw new IllegalStateException("Failed to open test connection", e);
+                }
+            }, TABLE, DATABASE_NUM, archiveConfig);
+            ArchiveCatalog.CatalogStatsAuditResult audit = catalog.auditCatalogTablesWithMissingStats();
+            assertTrue("obs parent with >128 KiB relation size must be analyzed",
+                    audit.analyzedTables().contains("obs"));
+            assertTrue("No per-table errors expected", audit.failedTables().isEmpty());
+
+            st.execute("SELECT pg_stat_force_next_flush()");
+            try (ResultSet rs = st.executeQuery(
+                    "SELECT relname, last_analyze FROM pg_stat_user_tables WHERE relname IN ('obs', '" + childTable + "')")) {
+                java.util.Map<String, Object> analyzeMap = new java.util.HashMap<>();
+                while (rs.next()) {
+                    analyzeMap.put(rs.getString(1), rs.getObject(2));
+                }
+                assertNotNull("Parent obs must have non-null last_analyze after ANALYZE ONLY obs",
+                        analyzeMap.get("obs"));
+                assertNull("Inheritance child must NOT be analyzed by ANALYZE ONLY obs",
+                        analyzeMap.get(childTable));
+            }
+        } finally {
+            try (Connection connection = open(); Statement st = connection.createStatement()) {
+                st.execute("DROP TABLE IF EXISTS " + childTable);
+                if (createdObs) {
+                    st.execute("DROP TABLE IF EXISTS obs");
+                }
+            }
+        }
+    }
+
     private static String toPostgresPositionalSql(String jdbcSql) {
         StringBuilder out = new StringBuilder();
         int index = 1;

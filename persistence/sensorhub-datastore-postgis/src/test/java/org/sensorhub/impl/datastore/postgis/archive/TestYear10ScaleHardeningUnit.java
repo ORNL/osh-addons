@@ -1219,13 +1219,23 @@ public class TestYear10ScaleHardeningUnit {
                 "oscar_archive_job",
                 "oscar_archive_schema_blob",
                 "obs",
+                "obs_datastreams",
+                "cmd_commandstreams",
                 "commandstatus",
+                "sys",
+                "foi",
+                "oscar_tombstone",
+                "oscar_retention_hold",
+                "oscar_deletion_ledger",
                 "unexpected_table; DROP TABLE users"));
         java.util.Iterator<String> rowIter = staleRows.iterator();
         java.util.concurrent.atomic.AtomicReference<String> currentRow = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<String> preparedSql = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicLong sizeThresholdBytes = new java.util.concurrent.atomic.AtomicLong(-1L);
         List<String> requestedAllowlist = new ArrayList<>();
         List<String> executedStatements = new ArrayList<>();
         java.util.concurrent.atomic.AtomicBoolean autoCommitState = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicReference<String> failOnSql = new java.util.concurrent.atomic.AtomicReference<>();
 
         ResultSet mockRs = (ResultSet) Proxy.newProxyInstance(
                 ResultSet.class.getClassLoader(),
@@ -1251,6 +1261,10 @@ public class TestYear10ScaleHardeningUnit {
                 new Class<?>[]{PreparedStatement.class},
                 (proxy, method, args) -> switch (method.getName()) {
                     case "executeQuery" -> mockRs;
+                    case "setLong" -> {
+                        sizeThresholdBytes.set((Long) args[1]);
+                        yield null;
+                    }
                     case "setArray", "setInt", "close" -> null;
                     default -> null;
                 });
@@ -1259,7 +1273,11 @@ public class TestYear10ScaleHardeningUnit {
                 new Class<?>[]{java.sql.Statement.class},
                 (proxy, method, args) -> switch (method.getName()) {
                     case "execute" -> {
-                        executedStatements.add((String) args[0]);
+                        String sql = (String) args[0];
+                        executedStatements.add(sql);
+                        if (sql.equals(failOnSql.get())) {
+                            throw new java.sql.SQLException("Simulated transient lock error on " + sql);
+                        }
                         yield false;
                     }
                     case "close" -> null;
@@ -1274,6 +1292,7 @@ public class TestYear10ScaleHardeningUnit {
                         autoCommitState.set((Boolean) args[0]);
                         yield null;
                     }
+                    case "isClosed" -> false;
                     case "createArrayOf" -> {
                         if (args != null && args.length >= 2 && args[1] instanceof Object[] elements) {
                             requestedAllowlist.clear();
@@ -1283,20 +1302,27 @@ public class TestYear10ScaleHardeningUnit {
                         }
                         yield mockArray;
                     }
-                    case "prepareStatement" -> mockPs;
+                    case "prepareStatement" -> {
+                        preparedSql.set((String) args[0]);
+                        yield mockPs;
+                    }
                     case "createStatement" -> mockStmt;
                     case "close" -> null;
                     default -> null;
                 });
 
         ArchiveCatalog catalog = new ArchiveCatalog(() -> mockConn, "obs", 4, config);
-        List<String> analyzed = catalog.analyzeCatalogTablesWithMissingStats();
-        assertTrue("Allowlist must cover archive/command/obs tables healed after crash recovery",
+        ArchiveCatalog.CatalogStatsAuditResult result = catalog.auditCatalogTablesWithMissingStats();
+        assertTrue("Query must evaluate GREATEST(relpages*8192, pg_relation_size)",
+                preparedSql.get().contains("GREATEST(c.relpages::bigint * 8192, pg_relation_size(c.oid)) > ?"));
+        assertEquals(131_072L, sizeThresholdBytes.get());
+        assertTrue("Allowlist must cover all 22+ core OSCAR/metadata/lifecycle tables healed after crash recovery",
                 requestedAllowlist.containsAll(List.of(
                         "oscar_archive_generation",
                         "oscar_archive_object",
                         "oscar_archive_schema",
                         "oscar_archive_schema_blob",
+                        "oscar_archive_stream_catalog",
                         "oscar_archive_job",
                         "oscar_archive_verification",
                         "oscar_archive_id_block",
@@ -1305,23 +1331,50 @@ public class TestYear10ScaleHardeningUnit {
                         "oscar_obs_overlay",
                         "oscar_obs_latest",
                         "oscar_obs_stage_owner",
+                        "oscar_obs_stage_partition",
+                        "oscar_tombstone",
+                        "oscar_retention_hold",
+                        "oscar_deletion_plan",
+                        "oscar_deletion_plan_item",
+                        "oscar_deletion_ledger",
+                        "oscar_media_manifest",
+                        "oscar_media_asset",
                         "obs",
+                        "obs_datastreams",
                         "cmd",
-                        "commandstatus")));
+                        "cmd_commandstreams",
+                        "commandstatus",
+                        "sys",
+                        "foi")));
         assertEquals(List.of(
                 "oscar_event_locator",
                 "oscar_archive_generation",
                 "oscar_archive_job",
                 "oscar_archive_schema_blob",
                 "obs",
-                "commandstatus"), analyzed);
+                "obs_datastreams",
+                "cmd_commandstreams",
+                "commandstatus",
+                "sys",
+                "foi",
+                "oscar_tombstone",
+                "oscar_retention_hold",
+                "oscar_deletion_ledger"), result.analyzedTables());
+        assertTrue(result.failedTables().isEmpty());
         assertEquals(List.of(
                 "ANALYZE oscar_event_locator",
                 "ANALYZE oscar_archive_generation",
                 "ANALYZE oscar_archive_job",
                 "ANALYZE oscar_archive_schema_blob",
-                "ANALYZE obs",
-                "ANALYZE commandstatus"), executedStatements);
+                "ANALYZE ONLY obs",
+                "ANALYZE obs_datastreams",
+                "ANALYZE cmd_commandstreams",
+                "ANALYZE commandstatus",
+                "ANALYZE sys",
+                "ANALYZE foi",
+                "ANALYZE oscar_tombstone",
+                "ANALYZE oscar_retention_hold",
+                "ANALYZE oscar_deletion_ledger"), executedStatements);
         assertFalse("Original autoCommit=false must be restored", autoCommitState.get());
 
         // Case 2: Steady-state DB with all stats populated -> zero ANALYZE commands executed
@@ -1329,6 +1382,57 @@ public class TestYear10ScaleHardeningUnit {
         List<String> steadyAnalyzed = catalog.analyzeCatalogTablesWithMissingStats();
         assertTrue("Steady-state DB should analyze 0 tables", steadyAnalyzed.isEmpty());
         assertTrue("Steady-state DB should execute 0 ANALYZE statements", executedStatements.isEmpty());
+
+        // Case 3: Per-table SQLException isolation -> single table failure does not abort remaining tables
+        List<String> partialRows = new ArrayList<>(List.of("obs", "obs_datastreams", "sys"));
+        java.util.Iterator<String> partialIter = partialRows.iterator();
+        ResultSet partialRs = (ResultSet) Proxy.newProxyInstance(
+                ResultSet.class.getClassLoader(),
+                new Class<?>[]{ResultSet.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "next" -> {
+                        if (partialIter.hasNext()) {
+                            currentRow.set(partialIter.next());
+                            yield true;
+                        }
+                        yield false;
+                    }
+                    case "getString" -> currentRow.get();
+                    case "close" -> null;
+                    default -> null;
+                });
+        PreparedStatement partialPs = (PreparedStatement) Proxy.newProxyInstance(
+                PreparedStatement.class.getClassLoader(),
+                new Class<?>[]{PreparedStatement.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "executeQuery" -> partialRs;
+                    case "setArray", "setLong", "setInt", "close" -> null;
+                    default -> null;
+                });
+        Connection partialConn = (Connection) Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[]{Connection.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getAutoCommit" -> autoCommitState.get();
+                    case "setAutoCommit" -> {
+                        autoCommitState.set((Boolean) args[0]);
+                        yield null;
+                    }
+                    case "isClosed" -> false;
+                    case "createArrayOf" -> mockArray;
+                    case "prepareStatement" -> partialPs;
+                    case "createStatement" -> mockStmt;
+                    case "close" -> null;
+                    default -> null;
+                });
+        executedStatements.clear();
+        failOnSql.set("ANALYZE ONLY obs");
+        ArchiveCatalog partialCatalog = new ArchiveCatalog(() -> partialConn, "obs", 4, config);
+        ArchiveCatalog.CatalogStatsAuditResult partialResult = partialCatalog.auditCatalogTablesWithMissingStats();
+        assertEquals(List.of("obs_datastreams", "sys"), partialResult.analyzedTables());
+        assertEquals(List.of("obs"), partialResult.failedTables());
+        assertEquals(List.of("ANALYZE ONLY obs", "ANALYZE obs_datastreams", "ANALYZE sys"), executedStatements);
+        assertFalse("Original autoCommit=false must still be restored after partial failure", autoCommitState.get());
     }
 
     @Test
