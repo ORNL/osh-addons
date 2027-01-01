@@ -12,12 +12,15 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * DDL migration, autovacuum reloption tuning, and bloat-gated table maintenance
  * for {@link ArchiveCatalog}.
  */
 final class ArchiveCatalogSchemaMigrator {
+    private static final Logger LOG = LoggerFactory.getLogger(ArchiveCatalogSchemaMigrator.class);
     private static final int PREVIOUS_SCHEMA_VERSION = 4;
     private static final String PREVIOUS_SCHEMA_CHECKSUM =
             "sha256:7aa2b6dd22cbed4499eb9fb16966323bbf90d14bff4d35e03a1670868fb2f8e8";
@@ -868,6 +871,7 @@ final class ArchiveCatalogSchemaMigrator {
             "oscar_archive_object",
             "oscar_archive_schema",
             "oscar_archive_schema_blob",
+            "oscar_archive_stream_catalog",
             "oscar_archive_job",
             "oscar_archive_verification",
             "oscar_archive_id_block",
@@ -876,27 +880,47 @@ final class ArchiveCatalogSchemaMigrator {
             "oscar_obs_overlay",
             "oscar_obs_latest",
             "oscar_obs_stage_owner",
+            "oscar_obs_stage_partition",
+            "oscar_tombstone",
+            "oscar_retention_hold",
+            "oscar_deletion_plan",
+            "oscar_deletion_plan_item",
+            "oscar_deletion_ledger",
+            "oscar_media_manifest",
+            "oscar_media_asset",
             "obs",
+            "obs_datastreams",
             "cmd",
-            "commandstatus"
+            "cmd_commandstreams",
+            "commandstatus",
+            "sys",
+            "foi"
     );
-    private static final int MISSING_STATS_MIN_RELPAGES = 16;
+    private static final long MISSING_STATS_MIN_RELATION_BYTES = 131_072L;
 
     /**
      * Detects populated core catalog tables whose PostgreSQL planner/activity
      * statistics were wiped (for example, after an unclean power loss / crash
      * recovery or offline filesystem snapshot restore where {@code last_analyze}
-     * and {@code last_autoanalyze} are both {@code NULL} while {@code relpages > 16})
-     * and runs non-blocking {@code ANALYZE} on only those tables.
+     * and {@code last_autoanalyze} are both {@code NULL} while on-disk size
+     * exceeds {@code 128 KiB}) and runs non-blocking {@code ANALYZE} on only
+     * those tables.
      *
      * <p>During normal steady-state operation every populated table has a
      * non-null analyze timestamp and this check returns immediately with zero
-     * {@code ANALYZE} work and zero table locks.</p>
+     * {@code ANALYZE} work and zero table locks. For {@code obs}, uses
+     * {@code ANALYZE ONLY obs} so inheritance children ({@code osg_*}) do not
+     * take {@code ShareUpdateExclusiveLock} during stage partition sealing.</p>
      *
      * @return the list of catalog tables analyzed during this call
      */
     List<String> analyzeCatalogTablesWithMissingStats() {
+        return auditCatalogTablesWithMissingStats().analyzedTables();
+    }
+
+    ArchiveCatalog.CatalogStatsAuditResult auditCatalogTablesWithMissingStats() {
         List<String> analyzed = new ArrayList<>();
+        List<String> failed = new ArrayList<>();
         try (Connection connection = connections.open()) {
             boolean oldAutoCommit = connection.getAutoCommit();
             if (!oldAutoCommit)
@@ -910,11 +934,11 @@ final class ArchiveCatalogSchemaMigrator {
                                 "FROM unnest(?::text[]) AS t(tbl) " +
                                 "JOIN pg_class c ON c.oid = to_regclass(t.tbl) " +
                                 "JOIN pg_stat_user_tables s ON s.relid = c.oid " +
-                                "WHERE c.relpages > ? " +
+                                "WHERE GREATEST(c.relpages::bigint * 8192, pg_relation_size(c.oid)) > ? " +
                                 "AND s.last_analyze IS NULL " +
                                 "AND s.last_autoanalyze IS NULL")) {
                     query.setArray(1, tableArray);
-                    query.setInt(2, MISSING_STATS_MIN_RELPAGES);
+                    query.setLong(2, MISSING_STATS_MIN_RELATION_BYTES);
                     try (ResultSet rs = query.executeQuery()) {
                         while (rs.next()) {
                             String tableName = rs.getString(1);
@@ -928,20 +952,47 @@ final class ArchiveCatalogSchemaMigrator {
                 }
                 if (!staleTables.isEmpty()) {
                     try (Statement statement = connection.createStatement()) {
-                        for (String tableName : staleTables) {
-                            statement.execute("ANALYZE " + ArchiveCatalogSqlSupport.safeIdentifier(tableName));
-                            analyzed.add(tableName);
+                        for (int i = 0; i < staleTables.size(); i++) {
+                            String tableName = staleTables.get(i);
+                            String sql = ("obs".equals(tableName) ? "ANALYZE ONLY " : "ANALYZE ")
+                                    + ArchiveCatalogSqlSupport.safeIdentifier(tableName);
+                            try {
+                                statement.execute(sql);
+                                analyzed.add(tableName);
+                            } catch (SQLException tableErr) {
+                                failed.add(tableName);
+                                LOG.warn("Best-effort {} failed; continuing remaining catalog tables",
+                                        sql, tableErr);
+                                boolean closed = false;
+                                try {
+                                    closed = connection.isClosed();
+                                } catch (SQLException ignored) {
+                                    closed = true;
+                                }
+                                if (closed) {
+                                    for (int j = i + 1; j < staleTables.size(); j++) {
+                                        failed.add(staleTables.get(j));
+                                    }
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
             } finally {
-                if (!oldAutoCommit)
-                    connection.setAutoCommit(false);
+                if (!oldAutoCommit) {
+                    try {
+                        if (!connection.isClosed())
+                            connection.setAutoCommit(false);
+                    } catch (SQLException ignored) {
+                        // Best-effort restore when connection dropped mid-audit.
+                    }
+                }
             }
         } catch (SQLException e) {
             throw new IllegalStateException("Cannot audit or analyze core OSCAR catalog table statistics", e);
         }
-        return List.copyOf(analyzed);
+        return new ArchiveCatalog.CatalogStatsAuditResult(List.copyOf(analyzed), List.copyOf(failed));
     }
 
     /**

@@ -64,6 +64,7 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
     private static final Duration IMMUTABLE_RANGE_THROTTLE_WINDOW = Duration.ofSeconds(55);
     private static final Duration MUTABLE_INDEX_REINDEX_INTERVAL = Duration.ofDays(7);
     private static final Duration CATALOG_STATS_AUDIT_INTERVAL = Duration.ofHours(6);
+    private static final Duration CATALOG_STATS_RETRY_COOLDOWN = Duration.ofMinutes(10);
 
     private final TieredArchiveConfig archiveConfig;
     private final ArchiveCatalog archiveCatalog;
@@ -452,14 +453,27 @@ public class OscarTieredObsStore extends PostgisBatchObsStoreImpl {
         long previousStatsAudit = lastCatalogStatsAuditEpochMillis.get();
         if ((previousStatsAudit == 0L || now - previousStatsAudit >= CATALOG_STATS_AUDIT_INTERVAL.toMillis()) &&
                 lastCatalogStatsAuditEpochMillis.compareAndSet(previousStatsAudit, now)) {
+            boolean needsRetryCooldown = false;
             try {
-                List<String> analyzedTables = archiveCatalog.analyzeCatalogTablesWithMissingStats();
-                if (!analyzedTables.isEmpty()) {
+                ArchiveCatalog.CatalogStatsAuditResult auditResult =
+                        archiveCatalog.auditCatalogTablesWithMissingStats();
+                if (!auditResult.analyzedTables().isEmpty()) {
                     LOG.info("Refreshed missing PostgreSQL planner statistics via non-blocking ANALYZE on {}",
-                            analyzedTables);
+                            auditResult.analyzedTables());
+                }
+                if (!auditResult.failedTables().isEmpty()) {
+                    LOG.warn("Best-effort catalog statistics audit had per-table failures on {}; retrying after cooldown",
+                            auditResult.failedTables());
+                    needsRetryCooldown = true;
                 }
             } catch (RuntimeException statsErr) {
-                LOG.warn("Best-effort catalog statistics audit failed; will retry on next interval", statsErr);
+                LOG.warn("Best-effort catalog statistics audit failed; retrying after cooldown", statsErr);
+                needsRetryCooldown = true;
+            }
+            if (needsRetryCooldown) {
+                long retryMarker = Math.max(1L,
+                        now - CATALOG_STATS_AUDIT_INTERVAL.toMillis() + CATALOG_STATS_RETRY_COOLDOWN.toMillis());
+                lastCatalogStatsAuditEpochMillis.compareAndSet(now, retryMarker);
             }
         }
         long previous = lastMutableReindexEpochMillis.get();

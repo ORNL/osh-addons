@@ -706,8 +706,14 @@ public final class ArchiveCatalog {
         return ArchiveCatalogSchemaMigrator.shouldMaintainOverlayTable(totalBytes, deadTuples, liveTuples);
     }
 
+    public record CatalogStatsAuditResult(List<String> analyzedTables, List<String> failedTables) {}
+
     public List<String> analyzeCatalogTablesWithMissingStats() {
         return schemaMigrator.analyzeCatalogTablesWithMissingStats();
+    }
+
+    public CatalogStatsAuditResult auditCatalogTablesWithMissingStats() {
+        return schemaMigrator.auditCatalogTablesWithMissingStats();
     }
 
     public void reindexMutableTables(String observationTable, String dataStreamTable) {
